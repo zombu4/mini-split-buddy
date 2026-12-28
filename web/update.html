@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mini Split Buddy update</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-page="update">
+<header class="top">
+  <a class="brand" href="/">Mini Split Buddy</a>
+  <nav class="tabs" aria-label="Pages">
+    <a href="/">Control</a>
+    <a href="/settings">Settings</a>
+    <a href="/update" aria-current="page">Update</a>
+    <a href="/log">Log</a>
+  </nav>
+</header>
+
+<main class="wrap narrow">
+  <div class="head"><h1>Update</h1></div>
+  <section class="card">
+    <h2>Install new firmware</h2>
+    <p class="lead2" id="which">Choose the file <b>firmware.bin.gz</b> from the release.</p>
+    <label class="drop" id="drop" for="file">
+      <input type="file" id="file" accept=".gz,.bin">
+      <span class="dropbig" id="droptext">Drop the file here or choose it</span>
+      <span class="help" id="space">&nbsp;</span>
+    </label>
+    <div class="bar" id="bar" hidden><span id="barfill"></span></div>
+    <p class="msg ok" id="msg" role="status" hidden></p>
+    <div class="acts"><button type="button" class="btn" id="install" disabled>Install</button></div>
+    <p class="help">Keep the dongle powered until it has restarted. The air conditioner keeps running on its own meanwhile.</p>
+    <p class="help">Also possible: ArduinoOTA on port 8266 with espota.py -f firmware.bin.gz. PlatformIO's upload sends the raw firmware.bin, which does not fit beside version 2.0.0; use it for flashing over serial only.</p>
+  </section>
+  <section class="card about">
+    <h2>About this firmware</h2>
+    <dl class="kv" id="about"></dl>
+    <p class="fine" id="copy"></p>
+    <p class="fine" id="lib"></p>
+  </section>
+</main>
+<script src="common.js"></script>
+<script src="update.js"></script>
+</body>
+</html>

@@ -1,0 +1,103 @@
+Mini Split Buddy Firmware License 1.0
+
+Copyright (c) 2026 the Mini Split Buddy authors.
+
+This is a source-available license. It is not an open-source license.
+
+It has two parts: the Additional terms, and below them the text of the PolyForm Strict License 1.0.0. In them "the
+software" means everything the authors publish in this project: firmware source and binaries, scripts, hardware case
+files and documentation. "The licensor" means the authors, who hold the copyright.
+
+## Additional terms
+
+These terms are part of the license. Where they differ from the PolyForm Strict text below, these terms apply. Apart
+from the permissions in terms 5 and 6, they only narrow that text and grant nothing that it does not grant.
+
+1. The only permitted purpose is personal, non-commercial use by an individual, as far as the text below and term 5
+   allow it.
+2. No company or other organization may use the software, and no one may use it for or on behalf of one. This holds
+   for every kind of organization, including those named under "Noncommercial Organizations" below.
+3. Without the copyright holders' prior written authorization no one may:
+   - sell or resell the software;
+   - bundle it with hardware or with any other product, preinstall it, or supply it with a product or a service;
+   - redistribute it, modified or not, as source, as a binary or inside a device.
+4. Written authorization is a written permission from the copyright holders that names who receives it and what it
+   permits. Silence, a public copy of the software or a copy obtained from someone else is not authorization.
+5. Despite what the text below says about changes and new works, an individual may, for their own personal,
+   non-commercial use: create the site configuration file `src/secrets.h`; set in it the site values that `README.md`
+   documents for it; build the software; and install the result on their own devices. This term permits no other change
+   to the software, and no distribution of the built image or of changed files.
+6. Anyone who receives a compiled image of the software from the copyright holders or from an authorized distributor
+   may modify the software in it for their own use, and may reverse-engineer it for debugging such modifications. The
+   image is linked with libraries under the GNU Lesser General Public License 2.1
+   (`licenses/LGPL-2.1.txt`), and section 6 of that license requires that the terms of such a work "permit
+   modification of the work for the customer's own use and reverse engineering for debugging such modifications".
+   Terms 1 to 3, and what the text below says about changes and new works, do not take this away. This term permits no
+   distribution.
+
+## Third-party components
+
+This license covers the software of this project only. A firmware image built from it also contains the ESP8266
+Arduino core (LGPL-2.1-or-later), the libraries and vendor SDK that come with that core, and PubSubClient (MIT). Each
+of these stays under its own license, and nothing in this license limits a right that such a license gives.
+`THIRD-PARTY.md` lists them, with their copyright lines and license texts.
+
+## PolyForm Strict License 1.0.0
+
+<https://polyformproject.org/licenses/strict/1.0.0>
+
+## Acceptance
+
+In order to get any license under these terms, you must agree to them as both strict obligations and conditions to all your licenses.
+
+## Copyright License
+
+The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose, other than distributing the software or making changes or new works based on the software.
+
+## Patent License
+
+The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
+
+## Noncommercial Purposes
+
+Any noncommercial purpose is a permitted purpose.
+
+## Personal Uses
+
+Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
+
+## Noncommercial Organizations
+
+Use by any charitable organization, educational institution, public research organization, public safety or health organization, environmental protection organization, or government institution is use for a permitted purpose regardless of the source of funding or obligations resulting from the funding.
+
+## Fair Use
+
+You may have "fair use" rights for the software under the law. These terms do not limit them.
+
+## No Other Rights
+
+These terms do not allow you to sublicense or transfer any of your licenses to anyone else, or prevent the licensor from granting licenses to anyone else.  These terms do not imply any other licenses.
+
+## Patent Defense
+
+If you make any written claim that the software infringes or contributes to infringement of any patent, your patent license for the software granted under these terms ends immediately. If your company makes such a claim, your patent license ends immediately for work on behalf of your company.
+
+## Violations
+
+The first time you are notified in writing that you have violated any of these terms, or done anything with the software not covered by your licenses, your licenses can nonetheless continue if you come into full compliance with these terms, and take practical steps to correct past violations, within 32 days of receiving notice.  Otherwise, all your licenses end immediately.
+
+## No Liability
+
+***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+
+## Definitions
+
+The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+
+**You** refers to the individual or entity agreeing to these terms.
+
+**Your company** is any legal entity, sole proprietorship, or other kind of organization that you work for, plus all organizations that have control over, are under the control of, or are under common control with that organization.  **Control** means ownership of substantially all the assets of an entity, or the power to direct its management and policies by vote, contract, or otherwise.  Control can be direct or indirect.
+
+**Your licenses** are all the licenses granted to you for the software under these terms.
+
+**Use** means anything you do with the software requiring one of your licenses.

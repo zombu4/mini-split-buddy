@@ -1,0 +1,97 @@
+<!doctype html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mini Split Buddy</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-page="control">
+<header class="top">
+  <a class="brand" href="/">Mini Split Buddy</a>
+  <nav class="tabs" aria-label="Pages">
+    <a href="/" aria-current="page">Control</a>
+    <a href="/settings">Settings</a>
+    <a href="/update">Update</a>
+    <a href="/log">Log</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <div class="head">
+    <h1 id="name">Air conditioner</h1>
+    <span class="pill" id="linkpill">Connecting</span>
+  </div>
+  <p class="banner" id="banner" hidden></p>
+
+  <section class="hero" id="hero" data-mode="off" aria-label="Set point">
+    <div class="hero-top">
+      <div>
+        <p class="eyebrow" id="state">Connecting to the dongle</p>
+        <div class="sp"><output id="sp" class="fig" aria-live="polite">--</output><span class="deg" id="unit">°C</span></div>
+        <p class="sending" id="sending" hidden>Sending</p>
+      </div>
+      <button type="button" class="btn ghost power" id="power" aria-pressed="false">Turn on</button>
+    </div>
+
+    <div class="scale" id="scale" role="slider" tabindex="0" aria-label="Set point" aria-valuemin="16" aria-valuemax="32" aria-valuenow="23.5">
+      <div class="track" id="track">
+        <div class="gap" id="gap"></div>
+        <div class="mark room" id="mroom"><span>Room</span></div>
+        <div class="mark set" id="mset"></div>
+      </div>
+      <div class="ticks" id="ticks" aria-hidden="true"></div>
+    </div>
+
+    <div class="hero-panel">
+      <div class="step">
+        <button type="button" class="stepbtn" id="dn" aria-label="Lower the set point">−</button>
+        <button type="button" class="stepbtn" id="up" aria-label="Raise the set point">+</button>
+      </div>
+      <label class="spin">Set to <input type="number" id="spin" step="any" inputmode="decimal" disabled><span id="spinunit">°C</span></label>
+      <dl class="air">
+        <div><dt>Room</dt><dd id="room">--</dd></div>
+        <div id="outbox"><dt>Outside</dt><dd id="outdoor">--</dd></div>
+      </dl>
+    </div>
+    <p class="msg heromsg" id="msg" role="status"></p>
+  </section>
+
+  <section class="card ops" aria-label="Operation">
+    <div class="op"><span class="lbl" id="l-mode">Mode</span><div class="seg" id="mode" role="radiogroup" aria-labelledby="l-mode"></div></div>
+    <div class="op"><span class="lbl" id="l-fan">Fan</span><div class="seg" id="fan" role="radiogroup" aria-labelledby="l-fan"></div></div>
+    <div class="op"><span class="lbl" id="l-swing">Swing</span><div class="seg" id="swing" role="radiogroup" aria-labelledby="l-swing"></div></div>
+  </section>
+
+  <div class="cols">
+    <section class="card" aria-labelledby="h-unit">
+      <h2 id="h-unit">Unit settings</h2>
+      <div id="extras" class="rows"></div>
+      <dl class="kv" id="flags"></dl>
+    </section>
+    <section class="card side" id="readcard" aria-labelledby="h-read">
+      <h2 id="h-read">Readings</h2>
+      <dl class="kv" id="readings"></dl>
+    </section>
+  </div>
+
+  <section class="card wide" aria-labelledby="h-dongle">
+    <h2 id="h-dongle">Dongle</h2>
+    <dl class="kv" id="dongle"></dl>
+    <div class="acts">
+      <button type="button" class="btn quiet" id="detect">Detect protocol</button>
+      <button type="button" class="btn quiet" id="restart">Restart</button>
+      <button type="button" class="btn quiet" id="safemode">Restart in safe mode</button>
+      <button type="button" class="btn quiet" id="reset">Reset all settings</button>
+      <a class="btn quiet" id="backup" href="/api/config" download="minisplit-settings.json">Download settings backup</a>
+    </div>
+    <div class="confirm" id="confirm" role="group" aria-label="Confirm" hidden></div>
+    <p class="msg" id="actmsg" role="status" hidden></p>
+  </section>
+</main>
+<script src="common.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

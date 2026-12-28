@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mini Split Buddy log</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-page="log" data-raw="0">
+<header class="top">
+  <a class="brand" href="/">Mini Split Buddy</a>
+  <nav class="tabs" aria-label="Pages">
+    <a href="/">Control</a>
+    <a href="/settings">Settings</a>
+    <a href="/update">Update</a>
+    <a href="/log" aria-current="page">Log</a>
+  </nav>
+</header>
+
+<main class="wrap narrow">
+  <div class="head"><h1>Log</h1><span class="pill" id="count">Loading</span></div>
+  <section class="card">
+    <div class="loghead"><h2>Frames on the unit's line</h2>
+      <label class="inline"><span class="sw"><input type="checkbox" id="live" role="switch" checked><span></span></span> Live</label></div>
+    <p class="help">Newest first. R received from the unit, T sent to it, B passed through the TCP bridge, E an error.</p>
+    <ol class="log" id="log"></ol>
+  </section>
+  <section class="card" id="rawcard" hidden>
+    <h2>Send a raw frame</h2>
+    <p class="help">AUX only. The dongle adds the header and checksum and sends the frame as it is. Use this only if you know what the bytes do.</p>
+    <div class="rawrow">
+      <label for="rt">Type</label><input type="text" id="rt" value="06" spellcheck="false" autocapitalize="off">
+      <label for="rb">Body</label><input type="text" id="rb" value="21 01" spellcheck="false" autocapitalize="off">
+      <button type="button" class="btn" id="rawsend">Send</button>
+    </div>
+    <p class="msg" id="rawmsg" role="status" hidden></p>
+  </section>
+</main>
+<script src="common.js"></script>
+<script src="log.js"></script>
+</body>
+</html>

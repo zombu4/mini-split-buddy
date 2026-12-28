@@ -1,0 +1,97 @@
+// Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
+// acaux.h - AUX air-conditioner UART protocol engine (spec: reference/AUX_SPEC.md).
+// Frame: BB 00 TYPE WIFI X 00 LEN 00 | body[LEN] | CRC16 hi lo.
+#pragma once
+#include <Arduino.h>
+#include "proto/protocol.h"  // CleanSend
+
+// Values as they appear on the wire (AUX_SPEC.md 3.3).
+enum AcMode : uint8_t { MODE_AUTO = 0x00, MODE_COOL = 0x20, MODE_DRY = 0x40, MODE_HEAT = 0x80, MODE_FAN = 0xC0 };
+enum AcFan : uint8_t { FAN_HIGH = 0x20, FAN_MEDIUM = 0x40, FAN_LOW = 0x60, FAN_AUTO = 0xA0 };
+
+struct AcState {
+  // small status (07/11)
+  bool small_valid;
+  uint32_t small_ms;
+  bool power;
+  uint8_t mode;        // AcMode
+  float setpoint;      // degrees C
+  uint8_t fan;         // AcFan
+  bool turbo, mute, sleep, fahrenheit;
+  uint8_t vlouver;     // 0 swing, 1..5 positions, 7 stopped
+  uint8_t hlouver;     // raw bits 5-7: 0x00 swing, 0x20/0xE0 off
+  bool health, health_status, clean, display, mildew;
+  bool powlim_on;
+  uint8_t powlim_val;  // percent
+  uint8_t small_body[15];
+
+  // big status (07/21 or 07/2C)
+  bool big_valid;
+  uint32_t big_ms;
+  bool inverter;
+  float ambient;
+  int8_t t_inbound, t_outdoor, t_outbound, t_compressor;
+  uint8_t inverter_power; // percent
+  uint8_t real_fan;       // 0 off, 1 mute/clean, 2 low, 4 mid, 6 high, 7 turbo
+  bool defrost;
+  uint8_t error_byte;     // big-status packet byte 29 (README: 0x07 while E5 is shown)
+  uint8_t big_len;
+  uint8_t big_body[25];
+};
+
+// A change request; fields left at their "untouched" value are not changed.
+struct AcCommand {
+  int8_t power = -1;          // 0/1
+  int16_t mode = -1;          // AcMode
+  float setpoint = NAN;
+  int16_t fan = -1;           // AcFan
+  int8_t turbo = -1, mute = -1, sleep = -1, fahrenheit = -1;
+  int8_t vlouver = -1;        // 0..5, 7
+  int8_t hswing = -1;         // 1 swing, 0 off
+  int8_t health = -1, clean = -1, display = -1, mildew = -1;
+  int8_t powlim_on = -1;
+  int16_t powlim_val = -1;    // 30..100
+};
+
+struct AcStats {
+  uint32_t rx_frames, rx_crc_errors, rx_timeouts, rx_junk_bytes, tx_frames;
+  uint32_t pings, poll_ok, poll_timeouts, cmd_ok, cmd_failed;
+};
+
+void auxBegin();
+void auxLoop();
+void auxStop();                    // stop sending (OTA, settings change); parser keeps running when UART is open
+bool auxLinkUp();                  // a ping arrived in the last 10 s
+uint32_t auxLastPingMs();
+const AcState &auxState();
+const AcStats &auxStats();
+// Queue a change; queued commands take effect in the order given.
+bool auxQueueCommand(const AcCommand &cmd, String &err);
+// What became of the queued clean = 1 command: pending until its set frame is on the wire or is not going to be.
+CleanSend auxCleanOutcome();
+// auxState() with everything sent but not yet confirmed and everything queued applied to it.
+const AcState &auxPendingState();
+void auxRequestPoll();             // poll small + big status now
+// Builds header + CRC (test packets); false, and nothing kept, while nothing may or can be sent.
+bool auxSendRaw(const uint8_t *body, uint8_t len, uint8_t type);
+void auxSetPaused(bool paused);    // bridge client connected: no transmissions at all
+void auxSetListenOnly(bool on);  // protocol detection: parse only, transmit nothing (no ping replies, no polls)
+uint16_t auxCrc(const uint8_t *data, size_t len);
+// The read-only small-status request (the first step of every poll), written into out; returns its
+// length, 0 if max is too small.
+size_t auxSmallStatusRequest(uint8_t *out, size_t max);
+
+// Frame log (newest last).
+struct AuxLogEntry {
+  uint32_t ms;
+  char dir;      // 'R' received, 'T' sent, 'B' bridge raw TX, 'E' error
+  uint8_t len;
+  uint8_t data[35];
+};
+size_t auxLogCount();
+const AuxLogEntry &auxLogAt(size_t i);  // 0 = oldest
+void auxLogClear();
+void auxLogRaw(char dir, const uint8_t *data, size_t len);
+
+const char *modeName(uint8_t m);
+const char *fanName(uint8_t f);

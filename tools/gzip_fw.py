@@ -1,0 +1,126 @@
+# Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
+# PlatformIO post-build script: writes firmware.bin.gz next to firmware.bin after every build.
+# The ESP8266 eboot bootloader inflates gzip-compressed images during the OTA copy.
+# The gzip header carries an extra field (RFC 1952 section 2.3.1.1) with the length and CRC of the compressed data
+# and the first 4 bytes of the image, which the firmware checks before it installs an upload; the layout is in
+# src/imagecheck.h. The result is an ordinary gzip file.
+# The script also checks that a later image of this size can still be installed over the network, and fails the build
+# if not: the gzip file has to fit the update room of this build, and the raw image has to unpack below the stored
+# upload (src/imagecheck.cpp). What a particular dongle has room for is shown by its own update page and checked by the
+# firmware it runs, which refuses a file that does not fit.
+import os
+import re
+import struct
+import zlib
+
+SECTOR = 0x1000
+APP_START = 0x1000       # tools/sdk/include/spi_flash_geometry.h:11, APP_START_OFFSET
+FLASH_BASE = 0x40200000  # where the flash appears in the address space (cores/esp8266/Esp.cpp:628)
+UPLOAD_OVERHEAD = 1024   # allowance for the multipart boundary and part headers around the file in an upload
+
+
+def crc8266(data):
+    """The CRC of the Arduino core's crc32() (cores/esp8266/crc32.cpp), as in the core's tools/elf2bin.py."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def pack(raw):
+    """The gzip image of the raw firmware image."""
+    if len(raw) < 4 or raw[0] != 0xE9:
+        raise ValueError("not an ESP8266 image")
+    # Updater cannot patch the flash mode inside a gzip image (Updater.cpp:416-417), so it has to be DOUT (3),
+    # which platformio.ini sets with board_build.flash_mode.
+    if raw[2] != 3:
+        raise ValueError("flash mode byte is %d, not 3 (dout)" % raw[2])
+    deflate = zlib.compressobj(9, zlib.DEFLATED, -15)
+    body = deflate.compress(raw) + deflate.flush()
+    body += struct.pack("<II", zlib.crc32(raw), len(raw))
+    covered = bytes(raw[:4]) + body
+    # ID1 ID2 CM=deflate FLG=FEXTRA MTIME=0 XFL=2 (best) OS=255 (unknown) XLEN SI1 SI2 LEN
+    head = struct.pack("<BBBBIBBH2sH", 0x1F, 0x8B, 8, 4, 0, 2, 255, 16, b"MS", 12)
+    return head + struct.pack("<II", len(body), crc8266(covered)) + covered
+
+
+def sectors(n):
+    """n rounded up to whole flash sectors."""
+    return (n + SECTOR - 1) & ~(SECTOR - 1)
+
+
+def sketch_size(raw):
+    """ESP.getSketchSize() of the image firmware.bin (cores/esp8266/Esp.cpp:591-621): the end of the last segment
+    of the application image behind the bootloader, rounded up to 16."""
+    segments = raw[APP_START + 1]
+    pos = APP_START + 8
+    for _ in range(segments):
+        pos += 8 + struct.unpack_from("<I", raw, pos + 4)[0]
+    return (pos + 16) & ~15
+
+
+def update_room(sketch, fs_start):
+    """updateRoom() of src/web.cpp for a running sketch of this size: ESP.getFreeSketchSpace()
+    (cores/esp8266/Esp.cpp:623-634) less one sector, in whole sectors."""
+    free = (fs_start - FLASH_BASE) - sectors(sketch)
+    return (free - SECTOR) & ~(SECTOR - 1)
+
+
+def unpack_limit(gz_len, room, fs_start):
+    """The largest raw image imagecheck takes from an upload of this gzip file: Update.begin() gets the request
+    length, at most the room, and stores the upload that far below the filesystem area (Updater.cpp:122-127)."""
+    return (fs_start - FLASH_BASE) - sectors(min(room, gz_len + UPLOAD_OVERHEAD))
+
+
+def check_room(gz_len, raw, fs_start):
+    """(lines to print, reasons to fail) for this build as the running one."""
+    sketch = sketch_size(raw)
+    room = update_room(sketch, fs_start)
+    limit = unpack_limit(gz_len, room, fs_start)
+    lines = ["update room over this build (sketch %d): %d bytes, gzip image %d, spare %d; unpack limit %d, image %d"
+             % (sketch, room, gz_len, room - gz_len, limit, len(raw))]
+    fails = []
+    if gz_len > room:
+        fails.append("the gzip image does not fit the update room over this build")
+    if len(raw) > limit:
+        fails.append("the image is too large to unpack below the upload over this build")
+    return lines, fails
+
+
+def fs_start_of(ld_script):
+    """_FS_start of a linker script of the core."""
+    with open(ld_script, "r") as f:
+        found = re.search(r"_FS_start\s*=\s*(0x[0-9A-Fa-f]+)", f.read())
+    if not found:
+        raise ValueError("no _FS_start in " + ld_script)
+    return int(found.group(1), 16)
+
+
+def make_gzip(source, target, env):
+    bin_path = target[0].get_abspath()
+    gz_path = bin_path + ".gz"
+    with open(bin_path, "rb") as src:
+        raw = src.read()
+    packed = pack(raw)
+    ld_script = os.path.join(env.PioPlatform().get_package_dir("framework-arduinoespressif8266"), "tools", "sdk",
+                             "ld", env.BoardConfig().get("build.ldscript"))
+    lines, fails = check_room(len(packed), raw, fs_start_of(ld_script))
+    for line in lines:
+        print(line)
+    if fails:
+        if os.path.exists(gz_path):
+            os.remove(gz_path)  # no file that looks ready to upload
+        for why in fails:
+            print("error: " + why)
+        return 1
+    with open(gz_path, "wb") as dst:
+        dst.write(packed)
+    print("gzip image: %s (%d bytes, raw %d bytes)" % (gz_path, len(packed), len(raw)))
+    return 0
+
+
+if "Import" in globals():  # run by PlatformIO; without it the file is only imported for its functions
+    Import("env")  # noqa: F821  (provided by PlatformIO)
+    env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", make_gzip)  # noqa: F821

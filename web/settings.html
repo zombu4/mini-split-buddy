@@ -1,0 +1,53 @@
+<!doctype html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Mini Split Buddy settings</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body data-page="settings">
+<header class="top">
+  <a class="brand" href="/">Mini Split Buddy</a>
+  <nav class="tabs" aria-label="Pages">
+    <a href="/">Control</a>
+    <a href="/settings" aria-current="page">Settings</a>
+    <a href="/update">Update</a>
+    <a href="/log">Log</a>
+  </nav>
+</header>
+
+<main class="wrap narrow">
+  <div class="head"><h1>Settings</h1></div>
+  <p class="banner" id="banner" hidden></p>
+  <nav class="jump" id="jump" aria-label="Sections"></nav>
+  <form id="form" novalidate></form>
+
+  <section class="card" id="maint" aria-labelledby="h-maint">
+    <h2 id="h-maint">Maintenance</h2>
+    <div class="acts">
+      <button type="button" class="btn quiet" id="restart">Restart</button>
+      <button type="button" class="btn quiet" id="safemode">Restart in safe mode</button>
+      <button type="button" class="btn quiet" id="reset">Reset all settings</button>
+      <a class="btn quiet" id="backup" href="/api/config" download="minisplit-settings.json">Download settings backup</a>
+      <label class="btn quiet filebtn">Restore settings from a backup<input type="file" id="restorefile" accept=".json,application/json"></label>
+    </div>
+    <p class="help">A backup holds the settings without passwords. One made while the router assigns the address holds no addresses. Restoring shows every change first.</p>
+    <div class="confirm" id="confirm" role="group" aria-label="Confirm" hidden></div>
+    <p class="msg" id="actmsg" role="status" hidden></p>
+  </section>
+
+  <div class="savebar" id="savebar" hidden>
+    <p class="msg" id="msg" role="status" hidden></p>
+    <span id="savetext">No changes</span>
+    <button type="button" class="btn quiet" id="undo">Undo changes</button>
+    <button type="submit" form="form" class="btn" id="save">Save changes</button>
+    <button type="button" class="btn quiet" id="dismiss" hidden>Dismiss</button>
+  </div>
+</main>
+<script src="common.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>

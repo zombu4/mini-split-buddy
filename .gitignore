@@ -1,0 +1,12 @@
+# build output
+.pio/
+# site values (WiFi credentials, hostname, NTP server)
+src/secrets.h
+# upstream protocol sources (cited by git blob in reference/AUX_SPEC.md, not redistributed)
+reference/aux.h
+reference/auxproto.md
+reference/auxhw.md
+# OS and editor files
+.DS_Store
+.vscode/
+__pycache__/
