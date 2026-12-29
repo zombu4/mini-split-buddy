@@ -39,6 +39,14 @@ struct AcState {
   uint8_t big_body[25];
 };
 
+#ifdef MSB_TELEMETRY
+// Whether what the big status carries is still current: it is no older than three of the engine's polls, one every
+// pollMs (runSequencer() in acaux.cpp).
+inline bool auxBigFresh(const AcState &s, uint32_t now, uint32_t pollMs) {
+  return s.big_valid && now - s.big_ms <= 3 * pollMs;
+}
+#endif
+
 // A change request; fields left at their "untouched" value are not changed.
 struct AcCommand {
   int8_t power = -1;          // 0/1

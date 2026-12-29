@@ -603,6 +603,9 @@ class HaierProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+#ifdef MSB_TELEMETRY
+    neutral_.errorKnown = false;  // read again with the next status
+#endif
     dropKeys();
     clearPending();
     dropClean(CSEND_NO_LINK);
@@ -932,6 +935,9 @@ class HaierProtocol : public AcProtocol {
     neutral_.room = s.room;
     neutral_.outdoor = s.outdoor;
     neutral_.error = s.error;
+#ifdef MSB_TELEMETRY
+    neutral_.errorKnown = hon_;  // hOn reads the unit's error byte (haier_frame.cpp, decodeHon); smartAir2 has none
+#endif
     neutral_.ms = now;
     return true;
   }

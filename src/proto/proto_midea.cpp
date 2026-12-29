@@ -66,6 +66,15 @@ constexpr uint8_t propBit(uint8_t i) { return static_cast<uint8_t>(1u << i); }
 const uint8_t PROP_ALL = (1u << PI_COUNT) - 1;
 // A routine property read takes the place of one request after this many status polls.
 const uint8_t PROP_EVERY = 5;
+#ifdef MSB_TELEMETRY
+// The group queries (midea_frame.h) take routine read slots in turn with the properties (midea-props-design.md,
+// Addendum 22 critique B5). A group that misses this many answers in a row is not asked again before the link is lost
+// or the module starts again.
+const uint8_t GROUP_MISSES = 3;
+// A group's values are left out when three of its rounds have passed without an answer. A round is one slot for each
+// property and group, a slot the status polls and the request that takes their place; the last query has its wait.
+const uint32_t GROUP_STALE_MS = 3UL * (PI_COUNT + MIDEA_GROUP_COUNT) * (PROP_EVERY + 1) * PERIOD_MS + TIMEOUT_MS;
+#endif
 // Breeze away on the wire: 02 on, 01 off (msmart-ng command.py:143-144, 166-167; midea-local message.py:1159-1165).
 // On and off were accepted and read back by the owner's MRCOOL (2026-12-28).
 const uint8_t BREEZE_RAW_ON = 2;
@@ -86,6 +95,9 @@ enum ReqKind : uint8_t {
   RQ_PLAIN,  // status query, set frame, network notify: a status (C0) reply
   RQ_CAPS,   // the capability request: a B5 reply (AirConditioner.cpp:153-155)
   RQ_PROP,   // a property frame: a B1 / B0 reply. Queued empty and filled when it is sent.
+#ifdef MSB_TELEMETRY
+  RQ_GROUP,  // a group query: its C1 reply. Sent once; made from a queued RQ_PROP whose turn goes to a group.
+#endif
 };
 
 // One queued request: frame type and data (with its CRC-8). The frame around it is built when it is sent, with the
@@ -190,6 +202,9 @@ class MideaProtocol : public AcProtocol {
     wireMask_ = 0;
     clearWrites();
     forgetProperties();
+#ifdef MSB_TELEMETRY
+    forgetGroups();
+#endif
     statusOwed_ = false;
     polls_ = 0;
     nextRead_ = 0;
@@ -209,8 +224,12 @@ class MideaProtocol : public AcProtocol {
 
   // One pass in the order of ApplianceBase::loop (src/Appliance/ApplianceBase.cpp:63-91): timers, receive, send.
   void loop() override {
-    if (!running_ || !acUartActive()) return;
+    if (!running_) return;
     uint32_t now = millis();
+#ifdef MSB_TELEMETRY
+    expireGroups(now);
+#endif
+    if (!acUartActive()) return;
 
     if (heard_ && !linkUp()) dropLink();  // silent for LINK_WINDOW_MS
 
@@ -225,6 +244,9 @@ class MideaProtocol : public AcProtocol {
         // alone and the link stays.
         if (req_.kind == RQ_CAPS) capsGivenUp_ = true;
         else if (req_.kind == RQ_PROP) propertyUnanswered();
+#ifdef MSB_TELEMETRY
+        else if (req_.kind == RQ_GROUP) groupUnanswered();  // counted for that group only; the link stays
+#endif
         else dropLink();
         waiting_ = false;
       } else {
@@ -301,6 +323,37 @@ class MideaProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS and no request has been given up since.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+#ifdef MSB_TELEMETRY
+  void readings(UnitReadings &out) const override {
+    if (groupValid_[0]) {  // group 1
+      out.coilIndoor = group_.coilIndoor;
+      out.coilOutdoor = group_.coilOutdoor;
+      out.discharge = group_.discharge;
+      out.compressorHz = group_.compressorHz;
+      out.compressorTargetHz = group_.compressorTargetHz;
+      out.compressorAmps = group_.compressorAmps;
+      if (group_.supplyVolts) out.supplyVolts = group_.supplyVolts;  // 0 = no reading
+    }
+    if (groupValid_[1]) {  // group 2
+      out.indoorFanTargetRpm = group_.indoorFanTargetRpm;
+      out.indoorFanRpm = group_.indoorFanRpm;
+    }
+    if (groupValid_[2]) {  // group 5
+      out.outdoorFanRpm = group_.outdoorFanRpm;
+      out.defrost = group_.defrost;
+      if (group_.humidity >= 1 && group_.humidity <= 100) out.humidity = group_.humidity;  // 0 = no sensor
+    }
+    if (groupValid_[3]) out.outdoorPowerW = group_.outdoorPowerW;  // group 7
+    // What the status carries, while the last one is as young as a group's values have to be. The filter alert and the
+    // target humidity only of a unit whose capability reply offers them.
+    if (fresh_ && millis() - neutral_.ms <= GROUP_STALE_MS) {
+      out.display = st_.display;
+      out.followMe = st_.followMe;
+      if (caps_.filterReminder) out.filterAlert = st_.filterAlert;
+      if (caps_.targetHumidity && st_.targetHumidity > 0) out.targetHumidity = st_.targetHumidity;
+    }
+  }
+#endif
   // A set command queued or on the wire, a property waiting to be written, or a write on the wire (Addendum 17
   // critique B1).
   bool busy() const override {
@@ -438,7 +491,7 @@ class MideaProtocol : public AcProtocol {
   }
 
   bool restoreSupported() const override { return true; }
-  // The MRCOOL's clean took 31 to 33 minutes, polled every 2 minutes (.claude/scope/measured.md 2026-12-27): an end
+  // The MRCOOL's clean took 31 to 33 minutes, polled every 2 minutes (measured on an MRCOOL unit, 2026-12-27): an end
   // before 29 minutes means it was stopped, and none by 50 minutes is given up.
   void cleanDuration(uint32_t &minS, uint32_t &maxS) const override {
     minS = 29 * 60;
@@ -831,6 +884,10 @@ class MideaProtocol : public AcProtocol {
     }
     qLen_ = kept;
     if (waiting_ && req_.kind == RQ_PROP) waiting_ = false;
+#ifdef MSB_TELEMETRY
+    // A group query on the wire is given up with them. It is never queued as one (buildRead).
+    if (waiting_ && req_.kind == RQ_GROUP) waiting_ = false;
+#endif
     readBack_ = false;
     lag_ = 0;
   }
@@ -841,18 +898,63 @@ class MideaProtocol : public AcProtocol {
     if (readBack_) return true;
     if (statusOwed_) return false;
     if (writeWaiting() || (due_ & supported())) return true;
+#ifdef MSB_TELEMETRY
+    return (supported() || anyGroupAsked()) && polls_ >= PROP_EVERY;
+#else
     return supported() && polls_ >= PROP_EVERY;
+#endif
   }
 
-  // Fill req_ for a property turn: the waiting writes as one B0 frame, else one B1 query. sends receives how often it
-  // may be sent. False if there is nothing to send after all.
+#ifdef MSB_TELEMETRY
+  // Whether group i of MIDEA_GROUPS is asked: only after a status on this link and once the capability request is
+  // answered or given up, not once it has missed GROUP_MISSES answers in a row, and not while a self clean runs (every
+  // property slot then reads 0x0039).
+  bool groupAsked(uint8_t i) const {
+    return fresh_ && (capsAnswered_ || capsGivenUp_) && groupMiss_[i] < GROUP_MISSES && !cleaning();
+  }
+  bool anyGroupAsked() const {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++)
+      if (groupAsked(i)) return true;
+    return false;
+  }
+  void forgetGroups() {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++) {
+      groupValid_[i] = false;
+      groupMiss_[i] = 0;
+    }
+  }
+  void expireGroups(uint32_t now) {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++)
+      if (groupValid_[i] && now - groupMs_[i] > GROUP_STALE_MS) groupValid_[i] = false;
+    if (now - neutral_.ms > GROUP_STALE_MS) neutral_.errorKnown = false;  // the status error code ages the same way
+  }
+  void groupUnanswered() {
+    if (++groupMiss_[wireGroup_] >= GROUP_MISSES) groupValid_[wireGroup_] = false;
+  }
+  // The reply to the group query on the wire; false if rx_ holds something else.
+  bool takeGroup(uint32_t now) {
+    if (!mideaParseGroupReply(rx_, rxLen_, MIDEA_GROUPS[wireGroup_], group_)) return false;
+    groupValid_[wireGroup_] = true;
+    groupMs_[wireGroup_] = now;
+    groupMiss_[wireGroup_] = 0;
+    return true;
+  }
+#endif
+
+  // Fill req_ for a property turn: the waiting writes as one B0 frame, else one B1 query or, in a routine slot, a group
+  // query. sends receives how often it may be sent. False if there is nothing to send after all.
   bool buildProperty(uint8_t &sends) {
+#ifdef MSB_TELEMETRY
+    const bool routine = polls_ >= PROP_EVERY;
+#else
+    const bool routine = false;  // no groups are asked
+#endif
     statusOwed_ = true;
     polls_ = 0;
     const bool readBack = readBack_;
     readBack_ = false;
     if (!readBack && buildWrite(sends)) return true;
-    return buildRead(sends);
+    return buildRead(sends, routine);
   }
 
   // A set frame is queued, on the wire or about to be built.
@@ -926,14 +1028,27 @@ class MideaProtocol : public AcProtocol {
     return true;
   }
 
-  // One property query: what is due, self clean first; else the routine read, which is 0x0039 while it reads nonzero
-  // and otherwise the supported properties in turn. Sent once: it is asked again in a later slot.
-  bool buildRead(uint8_t &sends) {
+  // One query: the property that is due, self clean first; else the routine read. Routine reads go round the supported
+  // properties (only 0x0039 while it reads nonzero) and, in a routine slot, the groups. Sent once: it is asked again
+  // in a later slot.
+  bool buildRead(uint8_t &sends, bool routine) {
     const uint8_t have = supported();
-    if (!have) return false;
     uint8_t ix = PI_COUNT;
     for (uint8_t i = 0; i < PI_COUNT && ix == PI_COUNT; i++)
       if (due_ & have & propBit(i)) ix = i;
+#ifdef MSB_TELEMETRY
+    const uint8_t round = PI_COUNT + MIDEA_GROUP_COUNT;  // the properties, then the groups
+    for (uint8_t k = 0; k < round && ix == PI_COUNT; k++) {
+      const uint8_t i = static_cast<uint8_t>((nextRead_ + k) % round);
+      if (i < PI_COUNT ? (cleaning() ? i == PI_CLEAN : (have & propBit(i)) != 0)
+                       : routine && groupAsked(i - PI_COUNT)) {
+        nextRead_ = static_cast<uint8_t>((i + 1) % round);
+        if (i >= PI_COUNT) return buildGroup(i - PI_COUNT, sends);
+        ix = i;
+      }
+    }
+#else
+    (void)routine;
     if (ix == PI_COUNT && cleaning()) ix = PI_CLEAN;
     for (uint8_t k = 0; k < PI_COUNT && ix == PI_COUNT; k++) {
       const uint8_t i = static_cast<uint8_t>((nextRead_ + k) % PI_COUNT);
@@ -942,6 +1057,8 @@ class MideaProtocol : public AcProtocol {
         nextRead_ = static_cast<uint8_t>((i + 1) % PI_COUNT);
       }
     }
+#endif
+    if (ix == PI_COUNT) return false;
     due_ &= static_cast<uint8_t>(~propBit(ix));
     uint8_t f[MIDEA_FRAME_MAX];
     fromFrame(req_, f, mideaBuildPropertyQuery(f, msgId_++, 0, PROP_IDS[ix]), true, false);
@@ -950,6 +1067,18 @@ class MideaProtocol : public AcProtocol {
     sends = 1;
     return true;
   }
+
+#ifdef MSB_TELEMETRY
+  // req_ becomes the query for group i of MIDEA_GROUPS.
+  bool buildGroup(uint8_t i, uint8_t &sends) {
+    uint8_t f[MIDEA_FRAME_MAX];
+    fromFrame(req_, f, mideaBuildGroupQuery(f, msgId_++, 0, MIDEA_GROUPS[i]), true, false);
+    req_.kind = RQ_GROUP;
+    wireGroup_ = i;
+    sends = 1;
+    return true;
+  }
+#endif
 
   // The property frame on the wire has had all its sends without an answer. Values keep what they were.
   void propertyUnanswered() {
@@ -1178,6 +1307,10 @@ class MideaProtocol : public AcProtocol {
     clearPending();
     dropPropertyRequests(CSEND_NO_LINK);
     forgetProperties();
+#ifdef MSB_TELEMETRY
+    forgetGroups();
+    neutral_.errorKnown = false;  // read again with the next status
+#endif
     abandonSet();
     forgetUnansweredCapabilities();
   }
@@ -1351,6 +1484,14 @@ class MideaProtocol : public AcProtocol {
         waiting_ = false;
         return;
       }
+#ifdef MSB_TELEMETRY
+    } else if (waiting_ && req_.kind == RQ_GROUP) {
+      // Only the reply that names the group asked ends the request (critique S4).
+      if (type == req_.type && takeGroup(now)) {
+        waiting_ = false;
+        return;
+      }
+#endif
     } else if (waiting_ && type == req_.type && takeStatus(now)) {
       if (req_.endsControl) sendControl_ = false;  // onSuccess of a set (AirConditioner.cpp:110-113)
       waiting_ = false;
@@ -1389,7 +1530,12 @@ class MideaProtocol : public AcProtocol {
     statusKnown_ = true;
     fresh_ = true;
     uint8_t unknown = 0;
-    if (!mideaDecodeStatus(rx_, rxLen_, neutral_, &unknown)) neutral_.valid = false;
+    if (!mideaDecodeStatus(rx_, rxLen_, neutral_, &unknown)) {
+      neutral_.valid = false;
+#ifdef MSB_TELEMETRY
+      neutral_.errorKnown = false;  // nothing of this status went into the neutral state
+#endif
+    }
     unknownFields += unknown;
     neutral_.ms = now;
     askCapabilities();
@@ -1503,10 +1649,16 @@ class MideaProtocol : public AcProtocol {
     switchOn_ = want.mode != MM_OFF && (switchOn_ || now.mode == MM_OFF);
   }
 
-  // Send req_ framed with the current protocol byte.
+  // Send req_ framed with the current protocol byte. A group query goes with protocol byte 0: those are the frames the
+  // MRCOOL was seen to answer (reference/MIDEA_GROUPS.md).
   void sendRequest(uint32_t now) {
     uint8_t f[MIDEA_FRAME_MAX];
-    size_t n = mideaBuildFrame(f, req_.type, proto_, req_.data, req_.n);
+#ifdef MSB_TELEMETRY
+    const uint8_t proto = req_.kind == RQ_GROUP ? 0 : proto_;
+#else
+    const uint8_t proto = proto_;
+#endif
+    size_t n = mideaBuildFrame(f, req_.type, proto, req_.data, req_.n);
     send(f, n, now);
   }
 
@@ -1590,7 +1742,15 @@ class MideaProtocol : public AcProtocol {
   bool readBack_ = false;     // a write has ended: the next idle request is its read
   bool statusOwed_ = false;   // the last idle request was a property frame
   uint8_t polls_ = 0;         // status polls since the last property frame
-  uint8_t nextRead_ = 0;      // where the routine reads go on
+  uint8_t nextRead_ = 0;      // where the routine reads go on: a property, or PI_COUNT + a group
+#ifdef MSB_TELEMETRY
+  // The group replies, indexed as MIDEA_GROUPS: group_ holds the fields of the groups that are valid.
+  MideaGroupData group_ = {};
+  bool groupValid_[MIDEA_GROUP_COUNT] = {};
+  uint32_t groupMs_[MIDEA_GROUP_COUNT] = {};  // when the group was last answered
+  uint8_t groupMiss_[MIDEA_GROUP_COUNT] = {};
+  uint8_t wireGroup_ = 0;     // the group query on the wire
+#endif
   CleanSend cleanSend_ = CSEND_NONE;
   uint8_t msgId_ = 0;  // FrameData.cpp:15: starts at 0
   Pending pending_ = {-1, NAN, -1, -1, -1, -1, -1, -1, -1};

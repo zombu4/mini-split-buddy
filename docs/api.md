@@ -58,6 +58,62 @@ curl http://<dongle>/api/v1/info
 - `self_clean_schedule.next` and `.last` are local dates or `null`. `last_result` is `none`, `start sent` or one of the
   `skipped: ...` reasons. `restore` says what became of the settings of a unit that was on: `none`, `pending`,
   `restored`, `cancelled by user`, `interrupted`, `failed`, `not restored: restart` or `timed out`.
+- `online` is given by the signed builds only (4 MB and RTL8720CF, 2.4.0 on): `state` is `idle`, `checking`,
+  `downloading`, `restarting` or `error`; `latest` the version the last check found, or `null`; `prerelease` whether
+  that is one; `installable` whether it is newer than the running firmware; `checked_s_ago` seconds since the check;
+  `progress` percent of a download, else `null`; `error` and `note` texts or `null`; `daily` and `offer_pre` the two
+  switches; `install_failed` whether the error is a failed install; `connect_ms` the longest time the last check or
+  download took to open a connection (name lookup, TCP and handshake) and `stack_used` the most bytes of the TLS stack
+  it used (4 MB build), each `null` while there is no reading; `tls_error` the last error of the TLS engine on any
+  connection of the last check or download (BearSSL's number, on ESP8266 as the core's `getLastSSLError()` gives it;
+  `null` for none) and `late_bytes` the bytes of its answers that were read after the server's close had been seen
+  (0 for none). A job that is refused leaves these readings of the one before. `stack_used`, `tls_error` and
+  `late_bytes` are read before the stored image's signature is checked, and, like every member of `online`, are gone
+  after the restart that follows an install.
+- `signature` is given by the signed builds only: `required` is false once "Require signed firmware" has been switched
+  off; `off_step` is `"power_cycle"` (asked for: pull the plug and put it back), `"confirm"` (done: confirm now) or
+  `null`; `seconds_left` of that step, else `null`.
+
+### POST /update/check, /update/online, /update/options
+
+Signed builds only; all need the web login and refuse another site's `Origin`. Answer `{"ok":true}` or
+`{"ok":false,"error":"..."}`.
+
+- `POST /update/check` starts a check for a newer release (status 429 if the last one is less than a minute old). The
+  result appears in `online`. A connection that cannot be opened, closes early, stays silent or gives an answer that is
+  not understood is tried once more after a second (with "Offer pre-releases" on, the tag list and the asset request
+  fall back to the latest full release instead). The error of a request that failed for the last time ends with the
+  `tls_error` number and the `late_bytes` count.
+- `POST /update/online?version=<latest>` installs the release the last check found. It needs a web login to be set
+  and a version newer than the running one (not required while signature checking is off); the dongle restarts when
+  the file has been verified.
+- `POST /update/options?daily=0|1&prerelease=0|1` sets the switches; either may be left out.
+
+While a download is installed, settings saves, restarts, factory reset and `POST /update` answer 409 (RTL8720CF).
+
+**The 4 MB ESP8266 build while a check or an install runs** (and until the restart behind an install) has little free
+memory, and its web server does not take requests then. Every connection is answered and closed:
+
+- `GET /api/v1/info` gives a short document: `name`, `firmware`, `build_id`, `copyright`, `library_notice`, `online`,
+  `signature`, `sketch_size` and `flash_size`, with the names and types above.
+- `GET /update` and the files it loads (`/update.js`, `/common.js`, `/app.css`) are served.
+- Every other request answers 503 with `{"ok":false,"error":"busy with an online update"}` and `Retry-After: 2`:
+  commands, settings, uploads, restarts and `GET /api/v1/state` too. Open event streams are closed. MQTT stays.
+- With a web login set, it is asked for as usual, by HTTP Basic only.
+
+A check takes at most 30 seconds, a download at most 10 minutes. On both signed builds a `clean_schedule` set over MQTT
+is refused during a job, and a factory reset by the button ends the job first.
+
+### POST /update/signing/off, /update/signing/confirm, /update/signing/on
+
+"Require signed firmware" (README, "Online updates and signed files"), signed builds only; all need the web login and
+refuse another site's `Origin`. `off` and `confirm` also need a web login to be set. Answer `{"ok":true}` or
+`{"ok":false,"error":"..."}`.
+
+- `POST /update/signing/off` asks for the check to be switched off. It counts for one start only: the next one, if it
+  is by power-on within 10 minutes.
+- `POST /update/signing/confirm` switches it off, within 10 minutes after that power-on.
+- `POST /update/signing/on` switches it on again.
 
 ### GET /api/v1/state
 
@@ -73,7 +129,12 @@ curl http://<dongle>/api/v1/state
 ```
 
 `link`: the unit is answering. `valid`: it has reported its state. A value it has not reported is `null`. `error` is
-the unit's error code (0 = none). With no protocol active:
+the unit's error code (0 = none), and `null` where the dongle has not read one: TCL and Haier smartAir2 units; a Midea
+unit whose status does not reach the error code, or whose last status is old or lost with the link; and an AUX unit
+without a long status of the last three status intervals (`poll_ms`), where `room` and `outdoor` are `null` too. A Haier
+hOn unit reports it (and `null` once the link to it is lost), as do a Midea and an AUX unit with such a status. The regular 1 MB build reports 0 instead of
+`null` in these cases (none is read from a Midea unit there) and keeps the values of an old AUX long status. With no
+protocol active:
 
 ```json
 {"protocol":null,"link":false,"valid":false,"mode":null,"target":null,"fan":null,"swing":null,"room":null,
@@ -303,9 +364,25 @@ data: {"protocol":"AUX","link":true,"valid":true,"mode":"cool","target":24.0,"fa
 
 Device information, the neutral state under `climate` (as `/api/v1/state`), the self clean schedule, and the
 top-level keys for AUX scripts, the ones firmware 1.0.2 abbreviated spelled out (all of them with AUX; `power`, `mode`, `hvac_mode`, `setpoint`, `fan`, `fan_mode`,
-`swing`, `ambient`, `t_outdoor`, `error_byte` with the other protocols). `pins_ignored` is present only while a
+`swing`, `ambient`, `t_outdoor`, `error_byte` with the other protocols; `error_byte` is `null` where `error` is).
+
+Readings of the unit (4 MB build only, as is the nulling of old AUX keys below) are top-level keys of this document
+only (not of `/api/v1/state`, MQTT discovery or Home Assistant entities), and each Midea reading is present only while
+there is one. With a Midea unit that answers the group queries
+([MIDEA_GROUPS.md](../reference/MIDEA_GROUPS.md)): `t_inbound` (indoor coil), `t_outbound` (outdoor coil),
+`t_discharge` (discharge pipe), all °C in half degrees, `compressor_hz`, `compressor_target_hz`, `compressor_amps`,
+`supply_volts`, `outdoor_fan_rpm`, `outdoor_power_w`, `indoor_fan_rpm`, `indoor_fan_target_rpm`, `defrost`
+(boolean) and `humidity` (percent; only from a unit with the sensor). From a Midea unit's status: `display` and
+`follow_me` (booleans), and `filter_alert` (boolean) and `target_humidity` (percent) only when the unit's capability
+reply offers the filter reminder or a humidity setting. With AUX, the long status keys `inverter`, `ambient`,
+`t_inbound`, `t_outdoor`, `t_outbound`, `t_compressor`, `inverter_power`, `real_fan`, `defrost` and `error_byte` are
+`null` once that status is older than three status intervals (`poll_ms`).
+
+`pins_ignored` is present only while a
 stored LED or button pin is left unused because the swapped UART takes over GPIO1 and GPIO3; it names the pin.
 `crash_count` (crash resets in a row) is present only while `boot_mode` is `safe` or `safe_defaults`.
+`free_heap` is the free memory in bytes; `max_free_block` (4 MB ESP8266 build only) is the largest single free block
+of it.
 `detect` reads `listening only — TCP bridge connected, no probes sent` while a detection sweep runs with a bridge
 client that pauses the module. A sweep that then finds nothing reads `nothing heard while a TCP bridge client was
 connected (no probes sent)`, or `nothing heard; a TCP bridge client stopped the probes` if the client came while
@@ -402,6 +479,11 @@ curl -F "firmware=@firmware.bin.gz" http://<dongle>/update
 
 The 4 MB build refuses an upload while its settings vault cannot be brought up to date; `POST /update?vault=skip`
 uploads all the same.
+
+The signed builds (4 MB and RTL8720CF, 2.4.0 on) take only signed release files, and none older than the running one,
+unless "Require signed firmware" has been switched off (the answer then carries a `detail` that says so).
+A test build is taken only with `POST /update?testbuild=1`. After a pre-release or test build the answer carries a
+`detail` that says so.
 
 The transition firmware (README, "Flash") has only these: `GET /` and `GET /update` (its page), `POST /update` (as
 above, the answer in plain text), `GET /status`, `GET /backup`, `POST /choose` and `POST /reboot`, all behind the

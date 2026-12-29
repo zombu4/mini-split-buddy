@@ -3,8 +3,8 @@
 #pragma once
 #include <cstdint>
 
-// The one wiring of this build: the AC link is off, because the pins the dongle wires to the unit are not known.
-// acuart.cpp refuses to open a port.
+// The one wiring of this board (the original Midea dongle MD_RTL8720_V1.1): UART0, RX on PA13 and TX on PA14, through
+// the dongle's 5 V stage to the USB-A plug. The stored value is 0, which the first image of this board saved.
 enum UartMode : uint8_t {
-  UART_OFF = 0,
+  UART_AC = 0,
 };

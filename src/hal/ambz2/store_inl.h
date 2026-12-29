@@ -8,7 +8,8 @@
 //   0x1D0000  settings copy A
 //   0x1D1000  settings copy B
 //   0x1D2000  boot state (bootstate.h)
-// These three sectors read all 0xFF in the flash dump of the dongle. erase() and write() refuse every other address,
+//   0x1D5000  the two switches of the online update (onlineprefs.h), behind the boot guard's record (guard_rules.h)
+// The first three sectors read all 0xFF in the flash dump of the dongle. erase() and write() refuse every other address,
 // so no settings code can reach the bootloader, the partition table, the system data, an image slot, the vendor's data
 // at 0x1EB000 and 0x1FC000 or the key-value partition.
 #pragma once
@@ -17,10 +18,12 @@
 namespace hal::store {
 static const uint32_t OWN_BEGIN = 0x1D0000, OWN_END = 0x1D3000;
 static const uint32_t BOOT_OFFSET = 0x1D2000;
+static const uint32_t PREFS_OFFSET = 0x1D5000;
 static_assert(OWN_BEGIN % SECTOR_SIZE == 0 && OWN_END % SECTOR_SIZE == 0, "sectors");
 
 HAL_INLINE bool ownRange(uint32_t offset, size_t n) {
-  return offset >= OWN_BEGIN && offset < OWN_END && n <= OWN_END - offset;
+  return (offset >= OWN_BEGIN && offset < OWN_END && n <= OWN_END - offset) ||
+         (offset >= PREFS_OFFSET && offset < PREFS_OFFSET + SECTOR_SIZE && n <= PREFS_OFFSET + SECTOR_SIZE - offset);
 }
 
 HAL_INLINE bool hasCopyB() { return true; }

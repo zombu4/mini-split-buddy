@@ -2,6 +2,9 @@
 // ESP8266 side of ../ota.h.
 #pragma once
 #include <ArduinoOTA.h>
+#ifdef MSB_ONLINE_UPDATE
+void otaEnded();  // upload.h
+#endif
 
 // ArduinoOTA also runs the mDNS responder: begin() starts it with the hostname, handle() updates it.
 namespace hal::ota {
@@ -13,6 +16,9 @@ HAL_INLINE void begin(const char *hostname, const char *password) {
   ArduinoOTA.setRebootOnSuccess(true);
   ArduinoOTA.onStart([]() { Started(ArduinoOTA.getCommand()); });
   ArduinoOTA.onProgress(Progress);
+#ifdef MSB_ONLINE_UPDATE
+  ArduinoOTA.onEnd([]() { otaEnded(); });
+#endif
   ArduinoOTA.onError([](ota_error_t) { Failed(); });
   ArduinoOTA.begin(true);  // also starts mDNS with the hostname
 }

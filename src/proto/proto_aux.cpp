@@ -100,9 +100,15 @@ class AuxProtocol : public AcProtocol {
       n.target = s.setpoint;
     }
     // Room and outdoor temperature and the error byte come with the big status (AUX_SPEC.md 3.4).
-    n.room = s.big_valid ? s.ambient : NAN;
-    n.outdoor = s.big_valid ? static_cast<float>(s.t_outdoor) : NAN;
-    n.error = s.big_valid ? s.error_byte : 0;
+#ifdef MSB_TELEMETRY
+    const bool big = auxBigFresh(s, millis(), cfg.poll_ms);  // an old one is not served as current
+    n.errorKnown = big;
+#else
+    const bool big = s.big_valid;
+#endif
+    n.room = big ? s.ambient : NAN;
+    n.outdoor = big ? static_cast<float>(s.t_outdoor) : NAN;
+    n.error = big ? s.error_byte : 0;
     return neutral_;
   }
 
@@ -124,7 +130,7 @@ class AuxProtocol : public AcProtocol {
   }
   bool restoreSupported() const override { return auxRestoreEnabled; }
   bool cleanNeedsOff() const override { return true; }
-  // The Della unit's clean took 63.1 to 63.9 minutes (.claude/scope/measured.md 2026-12-28): an end before 60 minutes
+  // The Della unit's clean took 63.1 to 63.9 minutes (measured on a Della unit, 2026-12-28): an end before 60 minutes
   // means it was stopped, and none by 95 minutes is given up.
   void cleanDuration(uint32_t &minS, uint32_t &maxS) const override {
     minS = 60 * 60;
@@ -169,7 +175,7 @@ class AuxProtocol : public AcProtocol {
     const float target = snap.data[SN_TARGET] / 2.0f;
     if (snap.data[SN_MODE] != MODE_FAN && target >= 16 && target <= 32) a.setpoint = target;
     // Every setting is set, whatever the status says after the clean (the Della unit reads mildew off then,
-    // .claude/scope/measured.md 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
+    // measured on a Della unit, 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
     const uint8_t fan = snap.data[SN_FAN];
     if (fan == FAN_AUTO || fan == FAN_LOW || fan == FAN_MEDIUM || fan == FAN_HIGH) a.fan = fan;
     a.turbo = (f & SNAP_TURBO) ? 1 : 0;
@@ -349,7 +355,7 @@ AuxProtocol instance;
 
 }  // namespace
 
-// On since the logged clean of the Della unit (.claude/scope/measured.md 2026-12-28).
+// On since the logged clean of the Della unit (measured on a Della unit, 2026-12-28).
 bool auxRestoreEnabled = true;
 
 AcProtocol &auxProtocol() { return instance; }

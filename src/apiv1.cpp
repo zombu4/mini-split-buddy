@@ -13,8 +13,13 @@
 #ifdef MSB_LAYOUT_4M
 #include "vault.h"
 #endif
+#ifdef MSB_ONLINE_UPDATE
+#include "online.h"
+#include "signing.h"
+#endif
 #include "hal/net.h"
 #include "hal/rng.h"
+#include "hal/ota_policy.h"
 #include "hal/sys.h"
 #include "hal/wallclock.h"
 
@@ -195,6 +200,11 @@ void handleInfo() {
   j += ",\"detect\":\"" + apiEscape(detectStatus().c_str()) + "\"";
   j += ",\"last_command_error\":\"" + apiEscape(lastError) + "\"";
   j += ",\"update_free\":" + std::to_string(updateRoom());  // what the upload check takes (upload.cpp)
+  hal::ota_policy::appendInfo(j);
+#ifdef MSB_ONLINE_UPDATE
+  onlineAppendInfo(j);
+  signingAppendInfo(j);
+#endif
   // The running sketch and the real chip size (hal/sys.h).
   j += ",\"sketch_size\":" + std::to_string(hal::sys::sketchSize());
   j += ",\"flash_size\":" + std::to_string(hal::sys::flashChipSize());
@@ -361,6 +371,14 @@ void apiLoop() {
   }
   observeFailures();
   commandSeq.poll(apiProtocol());  // before the events, so that they carry it
+#ifdef MSB_ONLINE_UPDATE
+  // An event is put together with operator new, which restarts the dongle when it fails: while an online job runs the
+  // streams are closed, and a new one is answered 503 (busyweb.h).
+  if (hal::http::TAKES_BUSY_REQUESTS && onlineBusy()) {
+    apiStop();
+    return;
+  }
+#endif
   serveStreams();
 }
 

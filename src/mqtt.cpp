@@ -1,6 +1,9 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // mqtt.cpp - MQTT state publishing, command topics, Home Assistant discovery.
 #include "mqtt.h"
+#ifdef MSB_ONLINE_UPDATE
+#include "online.h"
+#endif
 #include "acaux.h"
 #include "apiv1.h"
 #include "config.h"
@@ -86,6 +89,14 @@ static void onMessage(char *t, uint8_t *payload, unsigned int len) {
   // as it is.
   if (key == "clean_schedule") {
     fields[0].key = "clean_enabled";
+#ifdef MSB_ONLINE_UPDATE
+    // A save takes more memory than an online job leaves to spare (hal/esp8266/tls_budget.h).
+    if (onlineBusy()) {
+      refusal = key + ": busy with an update or a check";
+      pubSoon = true;
+      return;
+    }
+#endif
     std::unique_ptr<Config> n(new Config(cfg));
     const SettingsResult r = settingsApply(cfg, *n, fields, false, LiveNet());
     if (r.error.length()) refusal = key + ": " + r.error.c_str();

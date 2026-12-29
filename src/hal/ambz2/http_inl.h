@@ -14,23 +14,8 @@ template <void (*Note)()> struct RequestNoter : ::RequestHandler {
   }
 };
 
-// This image takes no update over the network (upload.cpp) and drives no AC link (acuart.cpp), so the two requests that
-// start those are answered here as unknown. A handler added before the routes is asked first (Parsing.cpp). It takes no
-// upload: the body of a firmware upload is read and dropped.
-struct NotInThisBuild : ::RequestHandler {
-  bool canHandle(HTTPMethod method, ::String uri) override {
-    return method == HTTP_POST && (uri == "/update" || uri == "/api/detect");
-  }
-  bool handle(::WebServer &server, HTTPMethod method, ::String uri) override {
-    if (!canHandle(method, uri)) return false;
-    server.send(404, "application/json", "{\"ok\":false,\"error\":\"not part of this build\"}");
-    return true;
-  }
-};
-
 template <void (*Note)()> HAL_INLINE void onRequest(Server &s) {
   s.addHandler(new RequestNoter<Note>());
-  s.addHandler(new NotInThisBuild());
 }
 
 // collectHeaders() replaces the list; Authorization is always kept (WebServer.cpp). If-None-Match is read by web.cpp.
@@ -39,6 +24,15 @@ HAL_INLINE void collectOriginHeaders(Server &s) {
   s.collectHeaders(keys, 3);
 }
 
-// LibreTiny's HTTPUpload does not carry the request's length; no upload is taken here (upload.cpp).
+// LibreTiny's HTTPUpload does not carry the request's length; the writer takes the size from the file (ota_slot.h).
 HAL_INLINE uint32_t requestLength(const Upload &) { return 0; }
+
+// The server writes the body in waiting pieces (paced_server.h).
+HAL_INLINE void sendFlashBody(Server &s, int code, const char *type, const uint8_t *data, size_t len) {
+  s.send_P(code, type, reinterpret_cast<PGM_P>(data), len);
+}
+
+// LibreTiny's WebServer goes on serving: its listener is not the caller's to read.
+constexpr bool TAKES_BUSY_REQUESTS = false;
+template <class Answer> HAL_INLINE bool serveBusy(Server &, bool, Answer) { return false; }
 }

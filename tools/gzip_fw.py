@@ -114,24 +114,33 @@ def fs_start_of(ld_script):
     return ld_symbol(ld_script, "_FS_start")
 
 
+def transition_route(direct):
+    """The line that says how a 1 MB dongle gets this 4 MB file."""
+    if direct:
+        return "installable straight from the transition firmware"
+    return ("not installable straight from the transition firmware (it refuses the file): a 1 MB dongle installs "
+            "the 4 MB file of release v2.1.0 first, then this one")
+
+
 def check_layout(env_name, raw, gz_len, ld_script):
     """(lines to print, reasons to fail) for what the layout change needs of this environment's build."""
     lines, fails = [], []
-    four = env_name == "esp8266_4m"
+    four = env_name.startswith("esp8266_4m")
     if raw[3] >> 4 != (CODE_4M if four else CODE_1M):
         fails.append("the image header carries flash size code %d" % (raw[3] >> 4))
     if four:
         for name, value in LAYOUT_4M.items():
             if ld_symbol(ld_script, name) != value:
                 fails.append("%s is not 0x%X: the vault's zone is not kept free" % (name, value))
+        # Whether this file installs straight from the transition firmware. A 1 MB dongle moves in two hops (owner
+        # 2026-12-28): transition, the 4 MB file of release v2.1.0, then the current release. A file that does not
+        # fit is refused by the transition firmware itself before anything is committed (ImageCheck::finish,
+        # src/hal/esp8266/imagecheck.cpp), so this is reported, not a build failure.
         room = update_room(TRANSITION_MAX, FS_START_1M)
         limit = unpack_limit(gz_len, room, FS_START_1M)
         lines.append("from the transition firmware: room %d, gzip image %d, spare %d; unpack limit %d, image %d, "
                      "spare %d" % (room, gz_len, room - gz_len, limit, len(raw), limit - len(raw)))
-        if gz_len > room:
-            fails.append("the gzip image does not fit the update room of the transition firmware")
-        if len(raw) > limit:
-            fails.append("the image is too large to unpack below the upload in the transition firmware")
+        lines.append(transition_route(gz_len <= room and len(raw) <= limit))
     elif ld_symbol(ld_script, "_FS_end") > 0x402FB000:
         fails.append("_FS_end is above 0x402FB000")
     if env_name == "transition" and sketch_size(raw) > TRANSITION_MAX:

@@ -7,6 +7,9 @@
 #include "vault.h"
 #include <memory>
 #include "flashwide.h"
+#ifdef MSB_ONLINE_UPDATE
+#include "hal/esp8266/tls_budget.h"
+#endif
 #include <spi_flash_geometry.h>  // SPI_FLASH_SEC_SIZE
 
 namespace {
@@ -34,6 +37,9 @@ struct Record {
 static_assert(sizeof(Record) % 4 == 0 && sizeof(Record) <= SPI_FLASH_SEC_SIZE, "vault record");
 // A record of another CONFIG_VERSION needs a conversion here.
 static_assert(CONFIG_VERSION == 5, "convert a version-5 vault record");
+#ifdef MSB_ONLINE_UPDATE
+static_assert(sizeof(Record) == tlsbudget::VAULT_RECORD, "vault record size: tls_budget.h");
+#endif
 
 enum { SLOT_NONE = -1, SLOT_NEWER = -2, SLOT_DAMAGED = -3 };
 

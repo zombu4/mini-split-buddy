@@ -1,0 +1,30 @@
+HTTP/1.1 200 OK
+Date: Tue, 29 Dec 2026 04:26:16 GMT
+Content-Type: application/json; charset=utf-8
+Cache-Control: public, max-age=60, s-maxage=60
+Vary: Accept,Accept-Encoding, Accept, X-Requested-With
+ETag: W/"6444445163e4b05e3a2940f3423595003d0ed2a2d18160429c7739ca80554b84"
+Last-Modified: Mon, 28 Dec 2026 01:32:31 GMT
+X-Poll-Interval: 300
+X-GitHub-Media-Type: github.v3; format=json
+x-github-api-version-selected: 2022-11-28
+Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-GitHub-OTP, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Used, X-RateLimit-Resource, X-RateLimit-Reset, X-OAuth-Scopes, X-Accepted-OAuth-Scopes, X-Poll-Interval, X-GitHub-Media-Type, X-GitHub-SSO, X-GitHub-Request-Id, Deprecation, Sunset, Warning
+Access-Control-Allow-Origin: *
+Strict-Transport-Security: max-age=31536000; includeSubdomains; preload
+X-Frame-Options: deny
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 0
+Referrer-Policy: origin-when-cross-origin, strict-origin-when-cross-origin
+Content-Security-Policy: default-src 'none'
+Server: github.com
+Accept-Ranges: bytes
+X-RateLimit-Limit: 60
+X-RateLimit-Remaining: 59
+X-RateLimit-Used: 1
+X-RateLimit-Resource: core
+X-RateLimit-Reset: 1798521976
+Content-Length: 685
+X-GitHub-Request-Id: xxxx:xxxxxx:xxxxxxx:xxxxxxx:xxxxxxxx
+x-github-edge-region: xxx
+
+[{"ref":"refs/tags/v2.0.0","node_id":"REF_kwDOWkT-bLByZWZzL3RhZ3MvdjIuMC4w","url":"https://api.github.com/repos/zombu4/mini-split-buddy/git/refs/tags/v2.0.0","object":{"sha":"94395e9e91c675e0b25db546bc3a90f3e54d4fc8","type":"tag","url":"https://api.github.com/repos/zombu4/mini-split-buddy/git/tags/94395e9e91c675e0b25db546bc3a90f3e54d4fc8"}},{"ref":"refs/tags/v2.1.0","node_id":"REF_kwDOWkT-bLByZWZzL3RhZ3MvdjIuMS4w","url":"https://api.github.com/repos/zombu4/mini-split-buddy/git/refs/tags/v2.1.0","object":{"sha":"5a83274024e31e948bb0651069981651fba5a77c","type":"tag","url":"https://api.github.com/repos/zombu4/mini-split-buddy/git/tags/5a83274024e31e948bb0651069981651fba5a77c"}}]

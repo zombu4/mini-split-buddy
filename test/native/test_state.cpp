@@ -79,6 +79,7 @@ static const std::string &longestClimate() {
     st.swing = CS_HORIZONTAL;
     st.target = st.room = st.outdoor = -100.5f;
     st.error = 255;
+    st.errorKnown = true;
     uint16_t seq[AK_COUNT];
     for (uint16_t &n : seq) n = 65535;
     const std::string extras = "{\"last_error\":\"" + std::string(383 - 17, 'x') + "\"}";
@@ -94,6 +95,8 @@ String climateJson() { return String(currentClimate.c_str()); }
 struct Named : AcProtocol {
   ProtoId pid = PROTO_AUX;
   ClimateState neutral{};
+  UnitReadings sample;
+  void readings(UnitReadings &out) const override { out = sample; }
   ProtoId id() const override { return pid; }
   const char *name() const override { return "Haier"; }
   LineSettings line() const override { return LineSettings{4800, 8, 'E', 1}; }
@@ -197,6 +200,64 @@ static void testStreams() {
   dropStream(t);
 }
 
+// No fake telemetry (midea-props-design.md, Addendum 22): an unknown error code is null, a reading a module does not
+// have is left out, and so are the AUX readings of an old big status.
+static void testReadings() {
+  Named module;
+  module.pid = PROTO_MIDEA;
+  module.neutral.valid = true;
+  active = &module;
+  currentClimate = "{}";
+  auto in = [](const char *part) { return stateJson().s.find(part) != std::string::npos; };
+
+  expect(in("\"error_byte\":null"), "state: error code not known");
+  module.neutral.errorKnown = true;
+  expect(in("\"error_byte\":0,"), "state: error code 0 once read");
+  for (const char *key : {"t_inbound", "t_outbound", "t_discharge", "compressor_", "supply_volts", "outdoor_",
+                          "indoor_fan", "humidity", "defrost", "filter_alert", "target_humidity", "display", "follow_me"})
+    expect(!in((std::string("\"") + key).c_str()), "state: no reading, no key");
+  UnitReadings &r = module.sample;
+  r.coilIndoor = 28.5f;
+  r.coilOutdoor = -5.0f;
+  r.discharge = 39.0f;
+  r.compressorHz = 56;
+  r.compressorTargetHz = 0;
+  r.compressorAmps = 7;
+  r.supplyVolts = 251;
+  r.outdoorFanRpm = 824;
+  r.outdoorPowerW = 65535;
+  expect(in(",\"t_inbound\":28.5,\"t_outbound\":-5.0,\"t_discharge\":39.0,\"compressor_hz\":56,"
+            "\"compressor_target_hz\":0,\"compressor_amps\":7,\"supply_volts\":251,\"outdoor_fan_rpm\":824,"
+            "\"outdoor_power_w\":65535,"),
+         "state: the readings, half degrees kept");
+  r.indoorFanTargetRpm = 840;
+  r.indoorFanRpm = 832;
+  r.humidity = 47;
+  r.defrost = 0;
+  r.filterAlert = 1;
+  r.targetHumidity = 50;
+  r.display = 1;
+  r.followMe = 0;
+  expect(in(",\"indoor_fan_target_rpm\":840,\"indoor_fan_rpm\":832,\"humidity\":47,\"defrost\":false,"
+            "\"filter_alert\":true,\"target_humidity\":50,\"display\":true,\"follow_me\":false,"),
+         "state: indoor fan, humidity, defrost and the status fields");
+
+  module.pid = PROTO_AUX;
+  const uint32_t poll = cfg.poll_ms;
+  cfg.poll_ms = 7000;
+  state.big_valid = true;
+  state.big_ms = fake_ms - 21000;
+  expect(in("\"inverter\":") && in("\"t_inbound\":") && in("\"t_compressor\":") && in("\"defrost\":"),
+         "state: AUX readings three polls old");
+  state.big_ms = fake_ms - 21001;
+  expect(in("\"inverter\":null,\"ambient\":null,\"t_inbound\":null,\"t_outdoor\":null,\"t_outbound\":null,"
+            "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null,"),
+         "state: older ones are null");
+  expect(in("\"big_age_s\":21,") && !in("\"compressor_hz\":"), "state: the age stays");
+  cfg.poll_ms = poll;
+  active = nullptr;
+}
+
 // stateJson() with and without a module, AUX and another, with and without its status, in normal and safe mode.
 static void dumpStates() {
   Named module;
@@ -204,6 +265,11 @@ static void dumpStates() {
   snprintf(cfg.hostname, sizeof(cfg.hostname), "a\"b");
   memset(&stats, 0x5A, sizeof(stats));
   currentClimate = longestClimate();
+  cfg.poll_ms = 7000;
+  state.big_ms = fake_ms;
+  module.sample.coilIndoor = -5.5f;
+  module.sample.compressorHz = 56;
+  module.sample.outdoorPowerW = 65535;
   for (int v = 0; v < 64; v++) {
     active = v & 1 ? nullptr : &module;
     module.pid = v & 2 ? PROTO_AUX : PROTO_HAIER;
@@ -224,6 +290,7 @@ static void dumpStates() {
     n.room = v & 8 ? NAN : 19.0f;
     n.outdoor = v & 2 ? NAN : -4.0f;
     n.error = 3;
+    n.errorKnown = v & 8;
     gBootMode = v & 32 ? BOOT_SAFE : BOOT_NORMAL;
     ignoredPins = v & 32 ? "" : "led_pin";
     puts(stateJson().c_str());
@@ -240,6 +307,8 @@ int main(int argc, char **argv) {
   state.setpoint = state.ambient = -100.5f;
   state.t_inbound = state.t_outdoor = state.t_outbound = state.t_compressor = -128;
   state.big_len = 25;
+  cfg.poll_ms = 7000;
+  state.big_ms = fake_ms;  // a fresh big status: every key of it is in the document
   memset(&stats, 0xFF, sizeof(stats));
   snprintf(cfg.hostname, sizeof(cfg.hostname), "%s", std::string(sizeof(cfg.hostname) - 1, 'h').c_str());
 
@@ -257,6 +326,7 @@ int main(int argc, char **argv) {
   }
 
   testStreams();
+  testReadings();
   const String event = String("event: state\ndata: ") + String(longestClimate().c_str()) + "\n\n";
 
   printf("state: %u byte /api/state, %u byte event: %d checks, %d failed\n", static_cast<unsigned>(doc.length()),

@@ -147,11 +147,15 @@ ld = os.path.join(root, "ld", "eagle.flash.4m.vault.ld")
 four = bytearray(image(100))
 four[3] = 0x40
 expect(not gzip_fw.check_layout("esp8266_4m", bytes(four), 390000, ld)[1], "a 4 MB image with its script passes")
+expect(gzip_fw.transition_route(True) in gzip_fw.check_layout("esp8266_4m", bytes(four), 390000, ld)[0],
+       "a 4 MB image that fits is installable straight from the transition")
+# Two hops (owner 2026-12-28): too large for the transition is reported, not a failure; the transition firmware
+# refuses such a file itself (test_imagecheck.cpp).
 big = bytes(four) + b"\0" * 600000
-expect(gzip_fw.check_layout("esp8266_4m", big, 390000, ld)[1] ==
-       ["the image is too large to unpack below the upload in the transition firmware"], "4 MB image too large")
-expect("the gzip image does not fit the update room of the transition firmware" in
-       gzip_fw.check_layout("esp8266_4m", bytes(four), 600000, ld)[1], "4 MB gzip too large")
+lines, fails = gzip_fw.check_layout("esp8266_4m", big, 390000, ld)
+expect(not fails and gzip_fw.transition_route(False) in lines, "4 MB image too large for the transition: two hops")
+lines, fails = gzip_fw.check_layout("esp8266_4m", bytes(four), 600000, ld)
+expect(not fails and gzip_fw.transition_route(False) in lines, "4 MB gzip too large for the transition: two hops")
 with tempfile.TemporaryDirectory() as tmp:
     stock = os.path.join(tmp, "stock.ld")
     with open(ld) as f, open(stock, "w") as out:

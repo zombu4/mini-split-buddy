@@ -13,6 +13,9 @@
 #include "../../vault.h"
 #endif
 #endif
+#ifdef MSB_ONLINE_UPDATE
+#include "../../signing.h"
+#endif
 
 static String error;
 static bool started = false;  // Update.begin succeeded for this request
@@ -20,6 +23,45 @@ static bool staged = false;   // the image is stored, checked and handed to eboo
 static bool firstChunk = false;
 static uint32_t stagingStart = 0;  // flash address the upload is stored at
 static ImageCheck check;
+#ifdef MSB_ONLINE_UPDATE
+static const char RELEASE_MARK[] = "MSB-ESP4M-VERSION:" FW_VERSION;  // tools/relsign.py reads it from the built file
+static_assert(relVersion(FW_VERSION).ok, "FW_VERSION is not a release version (relsig.h)");
+static UploadSource source;
+static String note;
+static bool otaAccepted = false;
+static bool mustSign = true;  // this file needs a signature: "Require signed firmware" (signing.h), and every download
+
+uint32_t releaseRunning() { return relVersion(RELEASE_MARK + sizeof("MSB-ESP4M-VERSION:") - 1).number; }
+const char *releaseAsset() { return "minisplit-buddy-4m.bin.gz"; }
+
+// Why a signed and whole file is not taken on this path, nullptr if it is.
+static const char *releaseRefusal(const RelStatement &s, const UploadSource &from) {
+  RelRules rules;
+  rules.target = REL_TARGET_ESP4M;
+  rules.online = from.online;
+  rules.testbuild = from.testbuild;
+  rules.offerPre = from.offerPre;
+  rules.running = releaseRunning();
+  rules.expect = from.expect;
+  return relRefusal(s, rules);
+}
+
+void uploadSource(const UploadSource &from) {
+  source = from;
+  // The switch covers files a user sends; a download is signed or refused (TLS does not check certificates).
+  if (from.online) mustSign = true;
+}
+const char *uploadNote() { return note.length() ? note.c_str() : nullptr; }
+bool uploadNeedsPreflight() { return false; }
+const char *uploadPreflight(const uint8_t *, const uint8_t *, uint32_t) { return nullptr; }
+
+const char *uploadPrepare() {
+  if (!flashWriteActive() && !vaultBeforeUpdate())
+    return "the settings vault could not be brought up to date; nothing was changed";
+  prepareForFlashWrite();
+  return nullptr;
+}
+#endif
 
 // The free space behind the running sketch (cores/esp8266/Esp.cpp:623-634) less one sector, in whole sectors: the
 // largest size the upload handler asks Update.begin() for, and the limit the update page shows.
@@ -40,6 +82,11 @@ static void refuse(const String &why) {
 void uploadNew() {
   error = "";
   started = staged = false;
+#ifdef MSB_ONLINE_UPDATE
+  source = UploadSource();
+  note = "";
+  mustSign = signingRequired();
+#endif
 }
 
 void uploadDeny(const String &why) { error = why; }
@@ -64,7 +111,11 @@ void uploadBegin(uint32_t contentLength, bool skipVault) {
     return;
   }
   stagingStart = imageStagingStart(size);
+#ifdef MSB_ONLINE_UPDATE
+  check.begin(mustSign);
+#else
   check.begin();
+#endif
   started = firstChunk = true;
 }
 
@@ -76,8 +127,14 @@ void uploadData(uint8_t *data, size_t len) {
 #ifdef MSB_TRANSITION
     const char *why = transitionHeaderRefusal(data, len, ESP.getFlashChipRealSize(), ESP.getFlashChipMode(),
                                               vaultState() == VAULT_OK);
+#elif defined(MSB_ONLINE_UPDATE)
+    const char *why = imageHeaderError(data, len, ESP.getFlashChipRealSize(), ESP.getFlashChipMode(), !mustSign);
 #else
     const char *why = imageHeaderError(data, len, ESP.getFlashChipRealSize(), ESP.getFlashChipMode());
+#endif
+#ifdef MSB_ONLINE_UPDATE
+    // A raw image carries no signature.
+    if (!why && mustSign && data[0] != 0x1f) why = "only a signed .bin.gz of a release is installed";
 #endif
     if (why) {
       refuse(why);
@@ -95,6 +152,19 @@ void uploadEnd() {
     refuse(why);
     return;
   }
+#ifdef MSB_ONLINE_UPDATE
+  // Before Update.end() can write a command for eboot.
+  if (!mustSign) {
+    note = "signature checking is off: no signature was checked";
+  } else {
+    if (const char *why = releaseRefusal(check.statement(), source)) {
+      refuse(why);
+      return;
+    }
+    if (check.statement().flags & REL_PRERELEASE) note = "a pre-release was installed";
+    if (check.statement().flags & REL_TEST) note = "a test build was installed";
+  }
+#endif
   if (!Update.end(true)) {
     refuse("verify failed: " + Update.getErrorString());
     return;
@@ -122,7 +192,11 @@ void uploadEnd() {
   }
 #else
   if (const char *why = imageCheckHeldBack(stagingStart, check.length(), mode, ESP.getFlashChipRealSize(),
-                                           ESP.getFlashChipMode())) {
+                                           ESP.getFlashChipMode()
+#ifdef MSB_ONLINE_UPDATE
+                                           , mustSign
+#endif
+                                           )) {
     refuse(String(F("stored image: ")) + why);
     return;
   }
@@ -146,6 +220,10 @@ bool uploadTake() {
 
 #ifndef MSB_TRANSITION
 void otaStarted(int command) {
+#ifdef MSB_ONLINE_UPDATE
+  otaAccepted = false;
+  mustSign = signingRequired();
+#endif
   prepareForFlashWrite();
   // ArduinoOTA also takes filesystem images (ArduinoOTA.cpp:175-176). One would be written from the start of the
   // filesystem area, whose last sector holds settings copy B (config.cpp), and nothing here reads a filesystem.
@@ -163,8 +241,44 @@ void otaStarted(int command) {
 void otaProgress(unsigned int done, unsigned int total) {
   if (done != total || !Update.isRunning() || !Update.isFinished()) return;
   const uint32_t start = imageStagingStart(total);
+#ifdef MSB_ONLINE_UPDATE
+  // Only a signed release that this path takes: ArduinoOTA has no ?testbuild=1. Anything else is discarded before
+  // Update.end().
+  if (mustSign) {
+    RelStatement statement;
+    if (!imageStagedIsGzip(start) ||
+        imageCheckStaged(start, total, -1, ESP.getFlashChipRealSize(), ESP.getFlashChipMode(), &statement) ||
+        releaseRefusal(statement, UploadSource()))
+      discardUpdate();
+    else
+      otaAccepted = true;
+    return;
+  }
+  // "Require signed firmware" is off: any firmware for this chip.
+  otaAccepted = true;
+  if (!imageStagedIsGzip(start)) {
+    // Updater has written the chip's flash mode over byte 2 of a raw image, and the core's CRC is of the byte as built,
+    // which is one of the four modes.
+    for (int mode = 0; mode < 4; mode++)
+      if (!imageCheckStaged(start, total, mode, ESP.getFlashChipRealSize(), ESP.getFlashChipMode(), nullptr, false))
+        return;
+    discardUpdate();
+    return;
+  }
+#else
   if (!imageStagedIsGzip(start)) return;
+#endif
   // Once discarded, ArduinoOTA's own Update.end() fails and it reports an error.
+#ifdef MSB_ONLINE_UPDATE
+  if (imageCheckStaged(start, total, -1, ESP.getFlashChipRealSize(), ESP.getFlashChipMode(), nullptr, false))
+    discardUpdate();
+#else
   if (imageCheckStaged(start, total, -1, ESP.getFlashChipRealSize(), ESP.getFlashChipMode())) discardUpdate();
+#endif
 }
+#ifdef MSB_ONLINE_UPDATE
+void otaEnded() {
+  if (!otaAccepted) eboot_command_clear();
+}
+#endif
 #endif

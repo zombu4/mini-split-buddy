@@ -548,11 +548,22 @@ static void testModule() {
   expect(s.target == 23.5f, "aux_maps_cool_high: target");
   expect(s.fan == CF_HIGH, "aux_maps_cool_high: fan");
   expect(s.swing == CS_HORIZONTAL, "horizontal swing");
-  expect(isnan(s.room) && isnan(s.outdoor) && s.error == 0, "no big status yet");
+  expect(isnan(s.room) && isnan(s.outdoor) && !s.errorKnown, "no big status yet: no error code is known");
 
   feed("BB 00 07 00 00 00 19 00 01 21 E0 39 00 02 54 36 36 36 36 64 28 28 2B 39 00 00 AB 2D 00 00 00 03 00 84 3F");
   runModule();
   expect(fabsf(p.state().room - 22.3f) < 0.01f && fabsf(p.state().outdoor - 8.0f) < 0.01f, "room and outdoor");
+#ifdef MSB_TELEMETRY
+  {  // An old big status is not served as current: no temperatures, the error code unknown (auxBigFresh).
+    const uint32_t at = fake_ms;
+    fake_ms = auxState().big_ms + 3 * cfg.poll_ms;
+    expect(p.state().errorKnown && !isnan(p.state().room), "big status three polls old: current");
+    fake_ms++;
+    expect(!p.state().errorKnown && isnan(p.state().room) && isnan(p.state().outdoor), "an older one: unknown");
+    expect(p.state().valid && p.state().mode == CL_COOL && p.state().target == 23.5f, "the short status's stay");
+    fake_ms = at;
+  }
+#endif
 
   p.extrasJson(x);
   expect(x.s == "{\"turbo\":false,\"mute\":false,\"sleep\":false,\"health\":false,\"clean\":false,"

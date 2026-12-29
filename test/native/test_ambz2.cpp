@@ -47,10 +47,10 @@ static void testStore() {
   blank();
   expect(hasCopyB() && copyOffset(0) == A && copyOffset(1) == B && BOOT_OFFSET == BOOT, "sectors");
   uint32_t word = 0;
-  // Every block outside the three sectors is refused without a flash call.
+  // Every block outside the three sectors and the signed build's two-switch sector is refused without a flash call.
   int refused = 0, blocks = 0;
   for (uint32_t at = 0; at < FakeLt::SIZE; at += 4096) {
-    if (at >= A && at < 0x1D3000) continue;
+    if ((at >= A && at < 0x1D3000) || at == 0x1D5000) continue;
     blocks++;
     if (!erase(at) && !write(at, &word, 4)) refused++;
   }
@@ -59,12 +59,15 @@ static void testStore() {
   expect(!write(0x1D2FFC, &word, 8) && !write(A, &word, 0xFFFFFFFC) && fakeLt.writes == 0, "write past the end");
   expect(write(0x1D2FFC, &word, 4) && erase(BOOT), "the last word is writable");
   expect(wipeLargerLayout() && othersUntouched(), "no other layout");
+  expect(PREFS_OFFSET == 0x1D5000 && !write(0x1D4FFC, &word, 4) && !write(0x1D5FFC, &word, 8) && erase(0x1D5000) &&
+             write(0x1D5FFC, &word, 4) && !erase(0x1D6000),
+         "the two switches' sector, and nothing beside it");
 }
 
 static void testConfig() {
   blank();
   expect(!configLoad(), "an erased store gives defaults");
-  expect(cfg.uart_mode == UART_OFF && cfg.led_pin == -1 && cfg.button_pin == -1 && !cfg.wifi_ssid[0] &&
+  expect(cfg.uart_mode == UART_AC && cfg.led_pin == -1 && cfg.button_pin == -1 && !cfg.wifi_ssid[0] &&
              !cfg.wifi_pass[0],
          "defaults of this board");
   expect(save("one") && stored("one"), "first save");
@@ -96,14 +99,14 @@ static void testSettings() {
   Config was, n;
   configDefaults(was);
   expect(apply(was, n, "wifi_ssid", "net").empty() && !strcmp(n.wifi_ssid, "net"), "a fresh record takes the network");
-  expect(apply(was, n, "uart_mode", "0").empty(), "the off wiring");
+  expect(apply(was, n, "uart_mode", "0").empty(), "the one wiring, UART0");
   expect(!apply(was, n, "uart_mode", "1").empty(), "no other wiring");
   expect(apply(was, n, "led_pin", "17").empty() && n.led_pin == 17, "a free pin takes the LED");
   int refused = 0;
   for (const char *pin : {"0", "1", "2", "3", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"})
     if (!apply(was, n, "led_pin", pin).empty() && !apply(was, n, "button_pin", pin).empty()) refused++;
   expect(refused == 14, "strap, flash, log port and AC candidate pins are refused");
-  expect(settingsBoardPin(UART_OFF, 14) == -1 && settingsBoardPin(UART_OFF, 20) == 20, "a stored pin is filtered");
+  expect(settingsBoardPin(UART_AC, 14) == -1 && settingsBoardPin(UART_AC, 20) == 20, "a stored pin is filtered");
 }
 
 static void testBoot() {

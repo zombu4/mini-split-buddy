@@ -180,6 +180,10 @@ static void save(const Map &args) {
   request("/api/config", HTTP_POST, args);
 }
 
+// The older side of a comparison may have a ClimateState without errorKnown.
+template <class S> static auto setErrorKnown(S &st, int) -> decltype(st.errorKnown = true, void()) { st.errorKnown = true; }
+template <class S> static void setErrorKnown(S &, long) {}
+
 int main() {
   setenv("TZ", "UTC0", 1);
   tzset();
@@ -212,6 +216,8 @@ int main() {
     state.big_len = 8;
     module.st.valid = v & 16;
     module.st.error = v & 8 ? 3 : 0;
+    setErrorKnown(module.st, 0);  // a revision without the flag serves the code as it is
+    state.big_ms = fake_ms;
     gBootMode = v & 32 ? BOOT_SAFE : BOOT_NORMAL;
     detecting = v % 7 == 0;
     paused = v % 11 == 0;

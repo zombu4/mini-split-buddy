@@ -663,6 +663,11 @@ std::string apiClimateJson(const char *protocol, bool link, const ClimateState *
   const std::string target = number(on ? st->target : NAN), room = number(on ? st->room : NAN),
                     outdoor = number(on ? st->outdoor : NAN), error = v ? std::to_string(st->error) : std::string();
   // protocol is quoted unescaped into one[]: only a module's fixed name() literal may be passed (api_core.h).
+#ifdef MSB_TELEMETRY
+  const bool errorRead = v && st->errorKnown;  // else "error" is null
+#else
+  const bool errorRead = v;
+#endif
   const char *const values[] = {on ? protocol : nullptr,
                                 boolText(on && link),
                                 boolText(v),
@@ -672,7 +677,7 @@ std::string apiClimateJson(const char *protocol, bool link, const ClimateState *
                                 v ? apiSwingName(st->swing) : nullptr,
                                 room.c_str(),
                                 outdoor.c_str(),
-                                v ? error.c_str() : nullptr};
+                                errorRead ? error.c_str() : nullptr};
   std::string j;
   const char *at = MEMBERS;
   for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {

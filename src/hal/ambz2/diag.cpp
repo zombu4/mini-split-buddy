@@ -4,31 +4,38 @@
 //
 // The hardware watchdog (LibreTiny lt_wdt_enable / lt_wdt_feed, cores/realtek-amb/base/api/lt_wdt.c) resets the chip
 // HARDWARE_MS after the last feed. A FreeRTOS timer feeds it once a second while loop() has completed a pass (or a
-// long operation called diagFeed()) within STALL_MS, or while a flash write has paused the check. Stuck code therefore
-// ends in a watchdog reset after at most STALL_MS + HARDWARE_MS; code that stops the scheduler, after HARDWARE_MS.
+// long operation called diagFeed()) within STALL_MS, or for PAUSE_MS after a flash write has paused the check. Stuck
+// code therefore ends in a watchdog reset after at most STALL_MS + HARDWARE_MS (in a paused upload, PAUSE_MS +
+// HARDWARE_MS); code that stops the scheduler, after HARDWARE_MS.
 #include <Arduino.h>
 #include <libretiny.h>
 #include <FreeRTOS.h>
 #include <timers.h>
 #include "../../diag.h"
+#include "boot_guard.h"
 
 static const uint32_t HARDWARE_MS = 20000;
 static const uint32_t STALL_MS = 120000;  // the loop-stall limit of the ESP8266 build
 static const uint32_t CHECK_MS = 1000;
+static const uint32_t PAUSE_MS = 600000;  // the upload deadline (upload.cpp)
 
 static volatile uint32_t lastProgressMs = 0;
 static volatile bool paused = false;
+static volatile uint32_t pausedAtMs = 0;
 static uint32_t disconnects = 0;
+static bool httpSeen = false;
 
 static void check(TimerHandle_t) {
-  if (paused || millis() - lastProgressMs < STALL_MS) lt_wdt_feed();
+  if (paused ? millis() - pausedAtMs < PAUSE_MS : millis() - lastProgressMs < STALL_MS) lt_wdt_feed();
 }
 
 void diagBegin() {
   lastProgressMs = millis();
   TimerHandle_t timer = xTimerCreate("wdt", pdMS_TO_TICKS(CHECK_MS), pdTRUE, nullptr, check);
-  // Without the timer nothing would feed the watchdog during a long call, so it is then left off.
+  // The boot guard has armed the watchdog (boot_guard.cpp). Without the timer nothing would feed it during a long call,
+  // so it is then switched off.
   if (timer && xTimerStart(timer, 0) == pdPASS) lt_wdt_enable(HARDWARE_MS);
+  else lt_wdt_disable();
 }
 
 void diagFeed() { lastProgressMs = millis(); }
@@ -39,11 +46,13 @@ void diagLoop() {
   delay(1);
 }
 void diagPause(bool p) {
+  if (p && !paused) pausedAtMs = millis();  // a second pause does not extend the first
   paused = p;
   diagFeed();
 }
 void diagSetPhase(DiagPhase) {}
-void diagNoteHttp() {}
+void diagNoteHttp() { httpSeen = true; }
+bool diagHttpSeen() { return httpSeen; }
 void diagNoteDisconnect(uint8_t) { disconnects++; }
 void diagSetNet(uint8_t, bool) {}
 void diagRecordCause(DiagCause) {}

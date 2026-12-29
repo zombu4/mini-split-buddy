@@ -1,11 +1,12 @@
 # Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 # PlatformIO post-build script of the AmebaZ2 environment: the build fails unless the linked image holds the two wrappers
-# for open networks (wifi.cpp). Without the linker's --wrap (platformio.ini) nothing refers to them, the linker drops
-# them and the link still succeeds, so their presence is what shows that the two SDK calls go through them.
+# for open networks (wifi.cpp) and the boot guard's lt_init_variant (boot_guard.cpp). Without the linker's --wrap
+# (platformio.ini) nothing refers to the wrappers, and LibreTiny's lt_init_variant is a weak hook: in either case the
+# link still succeeds without them, so their presence is what shows that they are there.
 import subprocess
 import sys
 
-WRAPPERS = ("__wrap_wifi_connect", "__wrap_wifi_start_ap")
+WRAPPERS = ("__wrap_wifi_connect", "__wrap_wifi_start_ap", "lt_init_variant")
 
 
 def missing(nm_output):
@@ -21,7 +22,7 @@ def check(target, source, env):
     if gone:
         sys.stderr.write("wrap check: not linked in: %s\n" % ", ".join(gone))
         return 1
-    print("wrap check: open networks go through wifi.cpp")
+    print("wrap check: open networks go through wifi.cpp, the boot guard is linked")
     return 0
 
 

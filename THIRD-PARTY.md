@@ -148,19 +148,30 @@ Realtek's "reference designs" (it names software and development kits among what
 The document does not mention redistribution of the prebuilt libraries or of binaries that contain them. Single source
 files in the package may carry their own notices.
 
+### BearSSL
+
+`third_party/bearssl`: the files of BearSSL (<https://www.bearssl.org>, commit
+`7bea48e5e850ab4cafbe68d3765cdaba13a86d6f`) that a TLS 1.2 client and an ECDSA P-256 verification link, unchanged.
+MIT License, Copyright (c) 2016 Thomas Pornin; [license](licenses/BearSSL.txt), also in
+`third_party/bearssl/LICENSE.txt`.
+
+`src/hal/esp8266/p256_verify.c` (the signed ESP8266 build): BearSSL's `ec_p256_m31.c` from the core package's sources,
+as far as signature verification needs it, its tables moved to flash. The same MIT License; the notice is in the file.
+
 ### Other parts in the image
 
 | Part | License as stated in the package | Copyright |
 |---|---|---|
 | LibreTiny Arduino libraries taken from the ESP32 core, among them `WebServer`, `FS`, `IPv6Address` | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | see the file headers, for example (c) 2014 Ivan Grokhotkov |
 | `framework-arduino-api` 2022.08.24 (`String`, `Print`, `Stream`, `IPAddress`) | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | (c) 2014 Arduino |
-| lwIP 2.1.3 (`library-lwip`), with its mDNS responder and SNTP | BSD (`COPYING`) | (c) 2001, 2002 Swedish Institute of Computer Science, and the file headers |
-| FreeRTOS kernel 10.0.1 (`library-freertos`, `library-freertos-port`) | MIT (file headers) | (C) 2017 Amazon.com, Inc. or its affiliates |
-| FlashDB 1.2.0 (`library-flashdb`; its flash abstraction layer) | Apache 2.0 (`LICENSE`), <http://www.apache.org/licenses/LICENSE-2.0> | see the package |
-| printf 6.1.0 (`library-printf`) | MIT (`LICENSE`) | (c) 2014 Marco Paland, (c) 2021 Eyal Rozenberg |
+| lwIP 2.1.3 (`library-lwip`), with its mDNS responder and SNTP | BSD (`COPYING`), [text](licenses/lwIP-2.1.3-COPYING.txt) | (c) 2001, 2002 Swedish Institute of Computer Science, and the file headers |
+| FreeRTOS kernel 10.0.1 (`library-freertos`, `library-freertos-port`) | MIT (file headers), [text](licenses/FreeRTOS-10.0.1.txt) | (C) 2017 Amazon.com, Inc. or its affiliates |
+| FlashDB 1.2.0 (`library-flashdb`; its flash abstraction layer) | Apache 2.0 (`LICENSE`), [text](licenses/FlashDB-Apache-2.0.txt) | see the package |
+| printf 6.1.0 (`library-printf`) | MIT (`LICENSE`), [text](licenses/printf-MIT.txt) | (c) 2014 Marco Paland, (c) 2021 Eyal Rozenberg |
 | PubSubClient 2.8 | MIT, [text](licenses/PubSubClient-MIT.txt) | (c) 2008-2020 Nicholas O'Leary |
-| `libc` (newlib nano), `libm`, `libgcc`, `libnosys` | those of the `toolchain-gccarmnoneeabi` 1.100301.220327 package | see the toolchain |
+| `libc` (newlib nano), `libm`, `libgcc`, `libnosys` | newlib: [COPYING.NEWLIB](licenses/newlib-COPYING.NEWLIB.txt); libgcc: GPL 3 with the GCC Runtime Library Exception, [exception](licenses/libgcc-COPYING.RUNTIME.txt), [GPL 3](licenses/libgcc-COPYING3.txt) (from `toolchain-gccarmnoneeabi` 1.100301.220327, `distro-info/licenses`) | see the toolchain |
 
-This section is not a complete set of release material: the license texts of lwIP, FreeRTOS, FlashDB, printf and the
-toolchain libraries are not copied into `licenses/`, and whether the LGPL parts may be linked together with the Realtek
-prebuilt libraries in a published binary has not been settled. Settle both before publishing an RTL8720CF image.
+RTL8720CF images are published as release files on this reading of Realtek's terms: the image is used only in end
+products that include Realtek's product, the dongle's own RTL8720CF. The license texts of every part above are in
+`licenses/` and in each release's `licenses.zip`. What a recipient of an image may do with the LGPL parts is in
+[LICENSE](LICENSE), term 6, as for the ESP8266 images.

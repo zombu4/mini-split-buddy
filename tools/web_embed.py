@@ -12,6 +12,7 @@
 # bytes. Also imported by test/native/check_web.py.
 import os
 import re
+import shutil
 import struct
 import sys
 import zlib
@@ -24,6 +25,9 @@ TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
 
 
 LICENCE = "Licensed under"
+
+# What a page shows only in a build with MSB_TELEMETRY (platformio.ini): whole lines, the two marks included.
+TELEMETRY = re.compile(rb"^[ \t]*//telemetry:begin\n.*?^[ \t]*//telemetry:end\n", re.M | re.S)
 
 # JavaScript: words after which a "/" begins a regular expression, words that are a name or an operator depending on
 # where they stand (a "/" behind them is refused), and the words whose closing ")" may be followed by either.
@@ -308,8 +312,9 @@ def symbol(name):
     return name.replace(".", "_")
 
 
-def generate(web_dir):
-    """The text of web_assets.h for the files of web_dir, and the total size of the gzipped files."""
+def generate(web_dir, telemetry=True):
+    """The text of web_assets.h for the files of web_dir, and the total size of the gzipped files. Without telemetry
+    the blocks of TELEMETRY are left out."""
     names = sorted(n for n in os.listdir(web_dir) if not n.startswith("."))
     total = 0
     version = 0
@@ -319,7 +324,10 @@ def generate(web_dir):
         if kind is None:
             raise ValueError("web/%s: no content type for this kind of file" % name)
         with open(os.path.join(web_dir, name), "rb") as source:
-            packed = pack(strip(name, source.read()))
+            data = source.read()
+        if not telemetry:
+            data = TELEMETRY.sub(b"", data.replace(b"\r\n", b"\n"))
+        packed = pack(strip(name, data))
         total += len(packed)
         version = zlib.crc32(name.encode() + packed, version)
         rows = [",".join("0x%02x" % b for b in packed[i:i + 16]) for i in range(0, len(packed), 16)]
@@ -344,9 +352,26 @@ def write_if_changed(path, text):
     return True
 
 
+def signed_pages(project_dir, build_dir):
+    """A copy of web/ with the update page of the signed builds (tools/web_online.py)."""
+    sys.path.insert(0, os.path.join(project_dir, "tools"))
+    sys.dont_write_bytecode = True
+    import web_online
+
+    web = os.path.join(build_dir, "web_online")
+    shutil.rmtree(web, ignore_errors=True)
+    shutil.copytree(os.path.join(project_dir, "web"), web, ignore=shutil.ignore_patterns(".*"))
+    web_online.adapt(web, "4m")
+    return web
+
+
 def build(env):
     out_dir = os.path.join(env.subst("$BUILD_DIR"), "web_assets")
-    text, total = generate(os.path.join(env.subst("$PROJECT_DIR"), "web"))
+    defines = env.ParseFlags(env.get("BUILD_FLAGS", [])).get("CPPDEFINES", [])
+    web = os.path.join(env.subst("$PROJECT_DIR"), "web")
+    if "MSB_ONLINE_UPDATE" in defines:
+        web = signed_pages(env.subst("$PROJECT_DIR"), env.subst("$BUILD_DIR"))
+    text, total = generate(web, "MSB_TELEMETRY" in defines)
     print("web pages: %d bytes gzipped (at most %d)" % (total, BUDGET))
     if total > BUDGET:
         sys.stderr.write("web pages exceed the budget\n")

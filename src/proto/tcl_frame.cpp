@@ -166,7 +166,10 @@ bool tclDecodeStatus(const TclSettings &s, float room, float outdoor, ClimateSta
   st.target = s.target;
   st.room = room;
   st.outdoor = outdoor;
-  st.error = 0;  // none of the sources names an error field
+  st.error = 0;
+#ifdef MSB_TELEMETRY
+  st.errorKnown = false;  // none of the sources names an error field
+#endif
   st.valid = modeOk;
   return modeOk;
 }

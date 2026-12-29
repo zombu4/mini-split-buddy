@@ -1471,10 +1471,29 @@ static void testPairs() {
   haierProtocol().end();
 }
 
+#ifdef MSB_TELEMETRY
+// A hOn unit's error code is known only while the link to it is up.
+static void testErrorKnownWithTheLink() {
+  AcProtocol &p = haierProtocol();
+  startHon();
+  expect(p.linkUp() && p.state().errorKnown, "hOn status: error code known");
+  later(16000);
+  expect(!p.linkUp() && !p.state().errorKnown, "link lost: error code unknown");
+  p.end();
+  startHon();
+  expect(p.state().errorKnown, "known again with the next status");
+  p.end();
+  expect(!p.state().errorKnown, "end(): unknown");
+}
+#endif
+
 int main() {
   testFrames();
   testSmartair2();
   testHon();
+#ifdef MSB_TELEMETRY
+  testErrorKnownWithTheLink();
+#endif
   testSelfClean();
   testSendRules();
   testSmartair2Display();

@@ -547,10 +547,29 @@ function cleanRow(c){
   if(caps.self_clean===false)return ["Self clean","not supported"];
   return ["Weekly self clean",caps.self_clean?selfClean(c.self_clean_schedule,c.time):null];
 }
+// The lines between a "telemetry:begin" and a "telemetry:end" line go only into a build with MSB_TELEMETRY
+// (tools/web_embed.py).
+//telemetry:begin
+function measure(v,u){return v!=null?v+" "+u:null}
+//telemetry:end
 function drawLists(){
   var c=dev||{},n=c.stats,x=(st&&st.extras)||{},aux=!!(st&&st.protocol==="AUX");
   kv($("readings"),[
     ["Indoor coil",degrees(c.t_inbound)],["Outdoor coil",degrees(c.t_outbound)],
+    //telemetry:begin
+    ["Discharge pipe",degrees(c.t_discharge)],
+    ["Compressor",c.compressor_hz!=null?c.compressor_hz+" Hz"+(c.compressor_target_hz!=null?
+      " (target "+c.compressor_target_hz+" Hz)":""):null],
+    ["Compressor current",measure(c.compressor_amps,"A")],["Supply voltage",measure(c.supply_volts,"V")],
+    ["Outdoor fan",measure(c.outdoor_fan_rpm,"rpm")],["Outdoor unit power",measure(c.outdoor_power_w,"W")],
+    ["Indoor fan",c.indoor_fan_rpm!=null?c.indoor_fan_rpm+" rpm"+(c.indoor_fan_target_rpm!=null?
+      " (target "+c.indoor_fan_target_rpm+" rpm)":""):null],
+    ["Humidity",measure(c.humidity,"%")],["Target humidity",measure(c.target_humidity,"%")],
+    ["Filter alert",c.filter_alert!=null?(c.filter_alert?"yes":"no"):null],
+    // AUX reports its display under the same key; its row stays with its switch.
+    ["Display",!aux&&c.display!=null?(c.display?"on":"off"):null],
+    ["Follow-Me",c.follow_me!=null?(c.follow_me?"on":"off"):null],
+    //telemetry:end
     ["Compressor",degrees(c.t_compressor)],["Inverter",c.inverter===false?"no":null],
     ["Inverter output",c.inverter?c.inverter_power+" %":null],
     ["Indoor fan",c.real_fan!=null?"step "+c.real_fan:null],["Defrosting",c.defrost!=null?(c.defrost?"yes":"no"):null],

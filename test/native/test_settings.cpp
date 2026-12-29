@@ -549,10 +549,10 @@ static void auto_name() {
   }
   // A compiled or typed name is the user's.
   Config own = base();
-  strcpy(own.hostname, "living-room-unit");
+  strcpy(own.hostname, "my-ac-unit");
   own.protocol = PROTO_AUX;
   own.proto_detected = 1;
-  expect(!autoNameApply(own) && !strcmp(own.hostname, "living-room-unit") && !own.mqtt_prefix[0], "own name kept");
+  expect(!autoNameApply(own) && !strcmp(own.hostname, "my-ac-unit") && !own.mqtt_prefix[0], "own name kept");
   Config foreign = own;
   strcpy(foreign.hostname, "midea-ABCDEF");  // another chip's
   expect(!autoNameApply(foreign), "another chip's name kept");

@@ -24,6 +24,11 @@ HAL_INLINE uint32_t copyOffset(int copy) {
   return ((FS_PHYS_ADDR + FS_PHYS_SIZE) / SPI_FLASH_SEC_SIZE - 1) * SPI_FLASH_SEC_SIZE;
 }
 
+#ifdef MSB_ONLINE_UPDATE
+// The two switches of the online update (onlineprefs.h): above _FS_end and the vault's zone, below the SDK's sectors.
+static const uint32_t PREFS_OFFSET = 0x3F8000;
+#endif
+
 #ifdef MSB_LAYOUT_4M
 // The two sectors the 1 MB layout has its copies in (eagle.flash.1m64.ld: EEPROM 0xFB000, the last filesystem sector
 // below it). They are read by configReadOld() and erased by a factory reset; nothing else here writes them.

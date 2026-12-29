@@ -180,15 +180,15 @@ static void testFrames() {
   expect(mideaDecodeStatus(v.data(), v.size(), st), "variant ok");
   expect(st.fan == CF_LOW && st.target == 25.5f && near(st.room, 25.5f) && near(st.outdoor, -5.0f), "variant fields");
 
-  // Short replies, built here as input: data bytes 0..10 and the check byte carry no temperature bytes.
-  uint8_t shortData[12] = {0xC0, 0x01, 0x48, 0x50, 0, 0, 0, 0x3C, 0, 0, 0, 0};
-  shortData[11] = mideaCrc8(shortData, 11);
+  // Short replies, built here as input: data bytes 0..10, message id and check byte carry no temperature bytes.
+  uint8_t shortData[13] = {0xC0, 0x01, 0x48, 0x50, 0, 0, 0, 0x3C, 0, 0, 0, 0x65, 0};
+  shortData[12] = mideaCrc8(shortData, 12);
   n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, shortData, sizeof(shortData));
   expect(mideaDecodeStatus(f, n, st), "short status decoded");
   expect(st.mode == CL_COOL && st.target == 24.0f, "short status: mode and target");
   expect(std::isnan(st.room) && std::isnan(st.outdoor), "short status: no temperatures");
-  shortData[10] = mideaCrc8(shortData, 10);
-  n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, shortData, 11);
+  shortData[11] = mideaCrc8(shortData, 11);  // byte 10 gone: its place holds the message id
+  n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, shortData, 12);
   expect(!mideaDecodeStatus(f, n, st), "reply without byte 10 is not a status");
 
   // The no-value byte 0xFF (midea_frame.cpp temperature()), built here as input from STATUS with tenths 7 in both
@@ -1144,6 +1144,7 @@ struct Unit {
   uint8_t modeByte = 0x48;  // status data byte 2: cool, 24 C
   uint8_t byte9 = 0;        // status data byte 9: ionizer
   uint8_t clean = 0, breeze = 1, angleV = 0, angleH = 0;
+  bool groups = true;  // answers the group queries
   Bytes status() const {
     return unitFrame(3, {0xC0, static_cast<uint8_t>(power ? 1 : 0), modeByte, 0x50, 0, 0, 0, 0x3C, 0, byte9, 0, 0x65,
                          0x28, 0, 0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0});
@@ -1163,7 +1164,24 @@ static Bytes step() {
   sent.clear();
   return f;
 }
-static bool isStatus(const Bytes &f) { return f.size() > MIDEA_OFS_DATA && f[MIDEA_OFS_DATA] == 0x41; }
+// A status query is 41 81, a group query 41 21 01 4X.
+static bool isStatus(const Bytes &f) {
+  return f.size() > MIDEA_OFS_DATA + 1 && f[MIDEA_OFS_DATA] == 0x41 && f[MIDEA_OFS_DATA + 1] == 0x81;
+}
+static bool isGroup(const Bytes &f, uint8_t g) {
+  return f.size() > MIDEA_OFS_DATA + 3 && f[MIDEA_OFS_DATA] == 0x41 && f[MIDEA_OFS_DATA + 1] == 0x21 &&
+         f[MIDEA_OFS_DATA + 3] == (0x40 | g);
+}
+static bool isAnyGroup(const Bytes &f) { return isGroup(f, 1) || isGroup(f, 2) || isGroup(f, 5) || isGroup(f, 7); }
+// The MRCOOL's replies to the group queries (measured on an MRCOOL unit, 2026-12-28), heat mode, outdoor unit idle.
+static const char *G1_RX =
+    "AA 20 AC 00 00 00 00 00 02 03 C1 21 01 41 00 00 00 01 F7 03 54 56 5D 50 25 00 00 00 00 00 20 E4 90";
+static const char *G2_RX =
+    "AA 20 AC 00 00 00 00 00 02 03 C1 21 01 42 69 69 00 00 00 00 00 00 40 01 00 00 00 00 00 00 21 78 5E";
+static const char *G5_RX =
+    "AA 20 AC 00 00 00 00 00 02 03 C1 21 01 45 00 53 D4 D3 00 00 00 00 00 00 9F 5A 00 CD 48 00 23 A5 37";
+static const char *G7_RX =
+    "AA 20 AC 00 00 00 00 00 02 03 C1 21 01 47 00 FE 03 00 00 00 05 00 00 00 00 00 00 00 00 00 24 29 B2";
 static bool isRead(const Bytes &f, uint16_t id) {
   return f.size() > 14 && f[MIDEA_OFS_DATA] == 0xB1 && (f[12] | (f[13] << 8)) == id;
 }
@@ -1183,7 +1201,9 @@ static std::string writes(const Bytes &f) {
 // The unit's answer to a frame of the module.
 static void answer(const Bytes &f) {
   if (isStatus(f)) feedBytes(unit.status());
-  else if (isSet(f)) {
+  else if (isAnyGroup(f)) {
+    if (unit.groups) feedBytes(hx(isGroup(f, 1) ? G1_RX : isGroup(f, 2) ? G2_RX : isGroup(f, 5) ? G5_RX : G7_RX));
+  } else if (isSet(f)) {
     unit.power = f[MIDEA_OFS_DATA + 1] & 1;
     unit.modeByte = f[MIDEA_OFS_DATA + 2];
     unit.byte9 = f[MIDEA_OFS_DATA + 9] & 0x20;
@@ -1207,11 +1227,13 @@ static void answer(const Bytes &f) {
 static void serve(int n) {
   for (int i = 0; i < n; i++) answer(step());
 }
-// The next frame that is not a status poll, answering the polls; empty if none comes.
+// The next frame that is not a status poll, a group query or the two-minute network notify, answering those; empty if
+// none comes.
 static Bytes next() {
   for (int i = 0; i < 40; i++) {
     Bytes f = step();
-    if (!f.empty() && !isStatus(f)) return f;
+    const bool notify = f.size() > MIDEA_OFS_TYPE && f[MIDEA_OFS_TYPE] == MIDEA_T_NETWORK_NOTIFY;
+    if (!f.empty() && !isStatus(f) && !isAnyGroup(f) && !notify) return f;
     answer(f);
   }
   return Bytes();
@@ -1275,10 +1297,11 @@ static void testPropertyReading() {
          "extras of the unit's functions, angles as numbers");
   // Routine reads: one in place of a request after five status polls, in turn.
   int polls = 1;  // the one above
-  for (uint16_t id : {0x39, 0x42, 0x09, 0x0A, 0x39}) {
+  for (int id : {0x39, 0x42, 0x09, 0x0A, -1, -2, -5, -7, 0x39}) {  // a negative value is a group
     Bytes f = step();
     while (isStatus(f) && polls < 8) { answer(f); polls++; f = step(); }
-    expect(polls == 5 && isRead(f, id), "every fifth poll one read, in turn");
+    expect(polls == 5 && (id < 0 ? isGroup(f, static_cast<uint8_t>(-id)) : isRead(f, id)),
+           "every fifth poll one read or group query, in turn");
     answer(f);
     polls = 0;
   }
@@ -2602,8 +2625,378 @@ static void testPairs() {
   mideaProtocol().end();
 }
 
+// ---- Group queries (midea-props-design.md, Addendum 22).
+
+// The frames the MRCOOL answered (captured on an MRCOOL unit, 2026-12-28): message id and group.
+static const struct { uint8_t group, msgId; const char *tx; } GROUP_TX[] = {
+    {1, 0x20, "AA 20 AC 8C 00 00 00 00 00 03 41 21 01 41 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 20 B8 29"},
+    {2, 0x21, "AA 20 AC 8C 00 00 00 00 00 03 41 21 01 42 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 21 40 9F"},
+    {5, 0x23, "AA 20 AC 8C 00 00 00 00 00 03 41 21 01 45 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 23 CB 0F"},
+    {7, 0x24, "AA 20 AC 8C 00 00 00 00 00 03 41 21 01 47 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 24 8C 4B"},
+};
+
+static bool parseGroup(const Bytes &f, uint8_t g, MideaGroupData &d) { return mideaParseGroupReply(f.data(), f.size(), g, d); }
+
+// A reply frame with the given data bytes, the last of them the check byte as it is.
+static Bytes rawFrame(uint8_t type, const Bytes &data) {
+  Bytes f(MIDEA_FRAME_MAX);
+  f.resize(mideaBuildFrame(f.data(), type, 2, data.data(), data.size()));
+  return f;
+}
+
+static void testGroupFrames() {
+  uint8_t f[MIDEA_FRAME_MAX];
+  for (const auto &t : GROUP_TX) {
+    const size_t n = mideaBuildGroupQuery(f, t.msgId, 0, t.group);
+    expect(bytesAre(f, n, t.tx), "group query: the frame the MRCOOL answered");
+  }
+  for (uint8_t g : {0, 3, 4, 6, 8, 0x11})
+    expect(!mideaBuildGroupQuery(f, 1, 0, g), "no frame for a group that is not served");
+
+  MideaGroupData d = {};
+  expect(parseGroup(hx(G1_RX), 1, d), "group 1 reply");
+  expect(d.compressorHz == 0 && d.compressorTargetHz == 0 && d.compressorAmps == 1 && d.supplyVolts == 247,
+         "group 1: frequency, target, current, voltage");
+  expect(near(d.coilIndoor, 28.0f) && near(d.coilOutdoor, 21.5f) && near(d.discharge, 37.0f), "group 1: temperatures");
+  expect(parseGroup(hx(G2_RX), 2, d) && d.indoorFanTargetRpm == 840 && d.indoorFanRpm == 840 && d.supplyVolts == 247,
+         "group 2: indoor fan 0x69 -> 840 rpm, target and actual");
+  d.outdoorFanRpm = 1;
+  d.humidity = 9;
+  d.defrost = true;
+  expect(parseGroup(hx(G5_RX), 5, d) && d.outdoorFanRpm == 0 && d.humidity == 0 && !d.defrost && d.supplyVolts == 247 &&
+             d.indoorFanRpm == 840,
+         "group 5: no humidity sensor, no defrost, its fields only");
+  expect(parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x45, 47, 0, 0, 0, 0, 0, 1, 0x5A}), 5, d) && d.humidity == 47 && d.defrost,
+         "group 5: humidity and defrost");
+  expect(parseGroup(hx(G7_RX), 7, d) && d.outdoorPowerW == 5, "group 7: outdoor unit power");
+
+  // The values of the heating sample 19:56:11 of the inverter watch, in the captured layout.
+  expect(parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x41, 56, 23, 0, 7, 251, 3, 84, 106, 40, 60, 39, 0}), 1, d) &&
+             d.compressorHz == 56 && d.compressorTargetHz == 23 && d.compressorAmps == 7 && d.supplyVolts == 251 &&
+             near(d.coilIndoor, 38.0f) && near(d.coilOutdoor, -5.0f) && near(d.discharge, 39.0f),
+         "group 1 while heating");
+  expect(parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x45, 0, 0, 0, 0, 103, 0, 0, 0x5A}), 5, d) && d.outdoorFanRpm == 824,
+         "group 5 while heating");
+  expect(parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x47, 0, 0, 0, 0, 0, 0, 0xFC, 0x06, 0x5A}), 7, d) && d.outdoorPowerW == 1788,
+         "group 7 while heating");
+  expect(parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x41, 0, 0, 0, 1, 247, 3, 84, 0xFF, 0xFF, 80, 0xFF, 0x5A}), 1, d) &&
+             std::isnan(d.coilIndoor) && std::isnan(d.coilOutdoor) && std::isnan(d.discharge),
+         "0xFF is no temperature");
+
+  // Check byte: CRC-8 (above), 2's-complement sum, neither.
+  Bytes data = {0xC1, 0x21, 1, 0x45, 0, 0, 0, 0, 100, 0, 0, 0x5A};
+  uint8_t sum = 0;
+  for (uint8_t b : data) sum += b;
+  Bytes good = data;
+  good.push_back(static_cast<uint8_t>(~sum + 1));
+  expect(parseGroup(rawFrame(3, good), 5, d) && d.outdoorFanRpm == 800, "2's-complement check byte");
+  Bytes bad = data;
+  uint8_t wrong = 0;
+  while (wrong == static_cast<uint8_t>(~sum + 1) || wrong == mideaCrc8(data.data(), data.size())) wrong++;
+  bad.push_back(wrong);
+  d.outdoorFanRpm = 7;
+  expect(!parseGroup(rawFrame(3, bad), 5, d) && d.outdoorFanRpm == 7, "neither check byte");
+  expect(!parseGroup(hx(G5_RX), 1, d) && !parseGroup(hx(G1_RX), 7, d), "the reply of another group");
+  expect(!parseGroup(unitFrame(2, data), 5, d), "not a query reply");
+  expect(!parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x45, 0, 0, 0, 0, 0, 0}), 5, d), "too short for the fields");
+  expect(!parseGroup(unitFrame(3, {0xC1, 0x21, 1, 0x42, 105}), 2, d), "group 2 too short");
+  for (const auto &t : GROUP_TX) expect(!parseGroup(hx(t.tx), t.group, d), "the query is not its own reply");
+}
+
+// Short frames as the unit would send them, with a real message id between the fields and the check byte: no field is
+// read from the id or from the check byte.
+static const uint8_t SHORT_ID = 0x5A;
+static Bytes withId(Bytes data, size_t fields) {
+  data.resize(fields);
+  data.push_back(SHORT_ID);
+  return unitFrame(3, data);
+}
+
+static void testShortFrames() {
+  const Bytes status = {0xC0, 1, 0x48, 0x50, 0, 0, 0, 0x3C, 0x80, 0, 0, 0x65, 0x28, 0x20, 0x70, 0, 7, 0, 0, 55};
+  MideaStatus s;
+  auto parse = [&s, &status](size_t fields) {
+    const Bytes f = withId(status, fields);
+    return mideaParseStatus(f.data(), f.size(), s);
+  };
+  expect(!parse(10), "status without byte 10: not a status, the id is not read as it");
+  expect(parse(11) && std::isnan(s.indoor) && std::isnan(s.outdoor), "id in the place of d[11]: no temperature");
+  expect(parse(12) && !std::isnan(s.indoor) && std::isnan(s.outdoor), "id in the place of d[12]: indoor only");
+  expect(parse(13) && s.filterAlert < 0 && s.target == 24.0f, "id in the place of d[13]: no filter alert, no degrees");
+  expect(parse(14) && s.filterAlert == 1 && s.display < 0, "id in the place of d[14]: no display");
+  expect(parse(16) && s.display == 0 && s.error < 0, "id in the place of d[16]: no error code");
+  ClimateState st = {};
+  const Bytes noError = withId(status, 16);
+  expect(mideaDecodeStatus(noError.data(), noError.size(), st) && !st.errorKnown && st.error == 0,
+         "id in the place of d[16]: error unknown");
+  expect(parse(17) && s.error == 7 && s.targetHumidity < 0, "d[16] before the id: read");
+  expect(parse(19) && s.targetHumidity < 0, "id in the place of d[19]: no target humidity");
+  expect(parse(20) && s.targetHumidity == 55, "d[19] before the id: read");
+
+  static const struct { uint8_t group; size_t last; } GROUPS[] = {{1, 14}, {2, 5}, {5, 10}, {7, 11}};
+  for (const auto &g : GROUPS) {
+    Bytes data(g.last + 1, 1);
+    data[0] = 0xC1;
+    data[1] = 0x21;
+    data[3] = static_cast<uint8_t>(0x40 | g.group);
+    MideaGroupData d = {};
+    expect(parseGroup(withId(data, g.last + 1), g.group, d), "group reply with every byte before the id");
+    d = MideaGroupData{};
+    expect(!parseGroup(withId(data, g.last), g.group, d) && !d.compressorHz && !d.indoorFanRpm && !d.outdoorFanRpm &&
+               !d.outdoorPowerW,
+           "group reply with the id in the place of its last byte: not taken");
+  }
+}
+
+static UnitReadings readings() {
+  UnitReadings r;
+  mideaProtocol().readings(r);
+  return r;
+}
+static bool noReadings() {
+  const UnitReadings r = readings();
+  return std::isnan(r.coilIndoor) && std::isnan(r.coilOutdoor) && std::isnan(r.discharge) && r.compressorHz < 0 &&
+         r.compressorTargetHz < 0 && r.compressorAmps < 0 && r.supplyVolts < 0 && r.outdoorFanRpm < 0 &&
+         r.outdoorPowerW < 0 && r.indoorFanRpm < 0 && r.indoorFanTargetRpm < 0 && r.humidity < 0 && r.defrost < 0;
+}
+static bool noStatusExtras() {
+  const UnitReadings r = readings();
+  return r.display < 0 && r.followMe < 0 && r.filterAlert < 0 && r.targetHumidity < 0;
+}
+// The group queries among the next n frames, the unit answering what it answers; asked[g] counts group g.
+static void countGroups(int n, int (&asked)[8]) {
+  memset(asked, 0, sizeof(asked));
+  for (int i = 0; i < n; i++) {
+    Bytes f = step();
+    for (uint8_t g : MIDEA_GROUPS)
+      if (isGroup(f, g)) {
+        asked[g]++;
+        expect(f[MIDEA_OFS_PROTOCOL] == 0, "group query with protocol byte 0, as captured");
+      }
+    answer(f);
+  }
+}
+
+static void testGroupDriver() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ClimateCommand warm;
+  warm.target = 22.0f;
+  int asked[8];
+
+  // Nothing before a status and the capabilities.
+  unit = Unit();
+  p.begin();
+  fromAc.clear();
+  run();
+  for (int i = 0; i < 2; i++) expect(!isAnyGroup(step()), "no group query without a status");
+  p.end();
+
+  bringUpRead(true);
+  countGroups(60, asked);
+  expect(asked[1] >= 1 && asked[2] >= 1 && asked[5] >= 1 && asked[7] >= 1, "every group asked");
+  const UnitReadings r = readings();
+  expect(near(r.coilIndoor, 28.0f) && near(r.coilOutdoor, 21.5f) && near(r.discharge, 37.0f) && r.compressorHz == 0 &&
+             r.compressorTargetHz == 0 && r.compressorAmps == 1 && r.supplyVolts == 247 && r.outdoorFanRpm == 0 &&
+             r.outdoorPowerW == 5,
+         "readings from groups 1, 5 and 7");
+  expect(r.indoorFanRpm == 840 && r.indoorFanTargetRpm == 840 && r.defrost == 0 && r.humidity < 0,
+         "indoor fan and defrost; no humidity from a unit without the sensor");
+  // The captured capability replies list no filter reminder and humidity with value 0.
+  expect(r.display == 1 && r.followMe == 0 && r.filterAlert < 0 && r.targetHumidity < 0, "status extras");
+  expect(p.state().errorKnown && p.state().error == 0, "Midea: error code 0 read from the status");
+  p.begin();
+  expect(noReadings(), "begin() forgets the readings");
+  p.end();
+
+  // A unit that does not answer: the link stays, commands are taken, three misses end the group.
+  bringUpRead(true);
+  unit.groups = false;
+  int total[8] = {};
+  for (int i = 0; i < 30; i++) {
+    countGroups(10, asked);
+    for (uint8_t g : MIDEA_GROUPS) total[g] += asked[g];
+    expect(p.linkUp(), "a silent group keeps the link");
+  }
+  expect(total[1] == 3 && total[2] == 3 && total[5] == 3 && total[7] == 3, "three queries each, then none");
+  expect(noReadings(), "nothing read");
+  expect(p.apply(warm, err) && isSet(next()), "commands still go out");
+  // A lost link asks them again.
+  fake_ms += 20000;
+  run();
+  unit.groups = true;
+  countGroups(80, asked);
+  expect(asked[1] >= 1 && asked[5] >= 1 && asked[7] >= 1 && !noReadings(), "asked again after a link loss");
+  fake_ms += 20000;
+  run();
+  expect(noReadings() && noStatusExtras() && !p.state().errorKnown, "a lost link forgets the readings");
+  p.end();
+  expect(noReadings(), "end() leaves none");
+
+  // A unit that answers all but group 2: no indoor fan speed, the rest stays and so does the link.
+  bringUpRead(true);
+  for (int i = 0; i < 300; i++) {
+    Bytes f = step();
+    if (!isGroup(f, 2)) answer(f);
+    if (!p.linkUp()) break;
+  }
+  expect(p.linkUp(), "group 2 silent: the link stays");
+  expect(readings().indoorFanRpm < 0 && readings().indoorFanTargetRpm < 0 && readings().compressorHz == 0 &&
+             readings().defrost == 0,
+         "group 2 silent: no indoor fan speed, the other groups are read");
+  p.end();
+
+  // Three misses in a row drop the values that were there.
+  bringUpRead(true);
+  countGroups(60, asked);
+  unit.groups = false;
+  countGroups(60, asked);
+  expect(!noReadings(), "one missed round keeps them");
+  countGroups(120, asked);
+  expect(noReadings(), "three missed rounds leave them out");
+  p.end();
+
+  // Listen only and a bridge client: no group query, and the values age out while the link stays up.
+  for (int pause = 0; pause < 2; pause++) {
+    bringUpRead(true);
+    countGroups(60, asked);
+    if (pause) p.setPaused(true);
+    else p.setListenOnly(true);
+    sent.clear();
+    for (int i = 0; i < 135; i++) {
+      feedBytes(unit.status());
+      fake_ms += 1000;
+      run();
+      if (i == 60) expect(!noReadings(), "values kept while young");
+    }
+    expect(sent.empty(), "nothing is sent");
+    expect(p.linkUp() && noReadings(), "old values are left out");
+    expect(!noStatusExtras() && p.state().errorKnown, "statuses that still arrive keep their fields current");
+    for (int i = 0; i < 160; i++) {  // bytes that are no status keep the link
+      feed(UNIT_63);
+      fake_ms += 1000;
+      run();
+    }
+    expect(p.linkUp() && noStatusExtras() && !p.state().errorKnown, "an old status is not served as current");
+    p.setPaused(false);
+    p.setListenOnly(false);
+    p.end();
+  }
+
+  // While a self clean runs every property slot reads 0x0039: no group query.
+  bringUpRead(false);
+  unit.clean = 1;
+  for (int i = 0; i < 4; i++) answer(next());
+  expect(p.selfCleanRunning() == 1, "cleaning");
+  countGroups(60, asked);
+  expect(!asked[1] && !asked[5] && !asked[7], "no group query while cleaning");
+  p.end();
+
+  // With TX looped to RX the query comes back: it ends nothing and reads nothing.
+  bringUpRead(true);
+  Bytes f;
+  for (int i = 0; i < 80 && !isAnyGroup(f); i++) {
+    answer(f);
+    f = step();
+  }
+  expect(isAnyGroup(f), "a group query on the wire");
+  feedBytes(f);
+  expect(noReadings() && p.linkUp(), "the echo is not a reply");
+  fake_ms += 600;  // past the echo window of the driver: the parser refuses it as well
+  feedBytes(f);
+  expect(noReadings(), "a late echo is not a reply");
+  // Nor does another group's reply end it.
+  feedBytes(hx(isGroup(f, 1) ? G7_RX : G1_RX));
+  expect(noReadings(), "the reply of a group not asked is ignored");
+  p.end();
+}
+
+// Answers as the unit does until group g is asked, and that query with reply.
+static void answerGroup(uint8_t g, const Bytes &reply) {
+  for (int i = 0; i < 200; i++) {
+    Bytes f = step();
+    if (isGroup(f, g)) {
+      feedBytes(reply);
+      return;
+    }
+    answer(f);
+  }
+  expect(false, "the group was asked");
+}
+
+// A group 1 reply filled with zeros proves no temperature and no voltage; the compressor's zeros are idle values.
+static void testZeroGroup() {
+  const Bytes zeros = unitFrame(3, {0xC1, 0x21, 1, 0x41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, SHORT_ID});
+  MideaGroupData d = {};
+  expect(parseGroup(zeros, 1, d) && std::isnan(d.coilIndoor) && std::isnan(d.coilOutdoor) && std::isnan(d.discharge) &&
+             d.supplyVolts == 0,
+         "zero-filled group 1: no temperature");
+  AcProtocol &p = mideaProtocol();
+  unit = Unit();
+  bringUpRead(true);
+  answerGroup(1, zeros);
+  const UnitReadings r = readings();
+  expect(std::isnan(r.coilIndoor) && std::isnan(r.coilOutdoor) && std::isnan(r.discharge) && r.supplyVolts < 0,
+         "zero-filled group 1: no temperature and no voltage served");
+  expect(r.compressorHz == 0 && r.compressorTargetHz == 0 && r.compressorAmps == 0,
+         "zero-filled group 1: the compressor is idle");
+  p.end();
+
+  // Humidity is a percentage: 0 is no sensor, above 100 is no reading.
+  static const struct { uint8_t raw; int served; } HUMIDITY[] = {{0, -1}, {1, 1}, {100, 100}, {101, -1}, {255, -1}};
+  for (const auto &h : HUMIDITY) {
+    unit = Unit();
+    bringUpRead(true);
+    answerGroup(5, unitFrame(3, {0xC1, 0x21, 1, 0x45, h.raw, 0, 0, 0, 0, 0, 0, SHORT_ID}));
+    expect(readings().humidity == h.served, "humidity 1..100 only");
+    p.end();
+  }
+}
+
+// The further fields of the 0xC0 status, from the MRCOOL's captured reply (measured on an MRCOOL unit, 2026-12-28).
+static void testStatusExtras() {
+  static const char *CAPTURED =
+      "AA 23 AC 00 00 00 00 00 02 03 C0 01 98 50 7F 7F 00 00 00 00 04 68 50 0C 00 14 00 00 00 00 00 00 00 10 BF DA";
+  const Bytes c = hx(CAPTURED);
+  MideaStatus s;
+  expect(mideaParseStatus(c.data(), c.size(), s) && s.error == 0 && s.filterAlert == 0 && s.display == 1 &&
+             s.followMe == 0 && s.targetHumidity == 0,
+         "captured status: error 0, no filter alert, display on, Follow-Me off");
+  ClimateState st = {};
+  expect(mideaDecodeStatus(c.data(), c.size(), st) && st.errorKnown && st.error == 0, "captured status: error 0 known");
+
+  // Every field set, then the display off.
+  Bytes d = {0xC0, 1, 0x48, 0x50, 0, 0, 0, 0x3C, 0x80, 0, 0, 0x65, 0x28, 0x20, 0x70, 0, 7, 0, 0, 55, 0, 0, 0, 0};
+  Bytes f = unitFrame(3, d);
+  expect(mideaParseStatus(f.data(), f.size(), s) && s.error == 7 && s.filterAlert == 1 && s.display == 0 &&
+             s.followMe == 1 && s.targetHumidity == 55,
+         "status: every further field");
+
+  // A status that ends before d[16]: no error code.
+  d.resize(16);
+  f = unitFrame(3, d);
+  st = ClimateState{};
+  expect(mideaParseStatus(f.data(), f.size(), s) && s.error < 0 && s.targetHumidity < 0, "short status: no error code");
+  expect(mideaDecodeStatus(f.data(), f.size(), st) && !st.errorKnown, "short status: error unknown");
+
+  // Served only with the capability: a record of value 1 for the filter reminder, 2 for a humidity that can be set.
+  AcProtocol &p = mideaProtocol();
+  unit = Unit();
+  bringUpRead(true);
+  feedBytes(c);
+  expect(readings().filterAlert < 0 && readings().targetHumidity < 0, "no capability: neither is served");
+  feedBytes(unitFrame(3, {0xB5, 2, 0x17, 0x02, 1, 1, 0x1F, 0x02, 1, 2, 0, 0, 0, 0}));
+  expect(readings().filterAlert == 0 && readings().targetHumidity < 0, "with both capabilities: a target of 0 is none");
+  feedBytes(unitFrame(3, {0xC0, 1, 0x48, 0x50, 0, 0, 0, 0x3C, 0, 0, 0, 0x65, 0x28, 0, 0, 0, 0, 0, 0, 55, SHORT_ID}));
+  expect(readings().targetHumidity == 55, "with both capabilities: served");
+  feedBytes(unitFrame(3, {0xB5, 2, 0x17, 0x02, 1, 0, 0x1F, 0x02, 1, 0, 0, 0, 0, 0}));
+  expect(readings().filterAlert < 0 && readings().targetHumidity < 0, "records of value 0: not served");
+  p.end();
+}
+
 int main() {
   testFrames();
+  testGroupFrames();
   testDriver();
   testStoredMode();
   testInFlight();
@@ -2632,6 +3025,10 @@ int main() {
   testReviewFindings();
   testRound2Findings();
   testScheduled();  // the query message id grows over the whole run: nothing below here depends on it
+  testGroupDriver();
+  testShortFrames();
+  testZeroGroup();
+  testStatusExtras();
   testCommandIdentity();
   testPairs();
   printf("midea: %d checks, %d failed\n", checks, fails);

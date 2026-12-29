@@ -51,4 +51,8 @@ inline lt_reboot_reason_t lt_get_reboot_reason() { return fakeChip.reason; }
 inline void lt_reboot() { fakeChip.reboots++; }
 inline bool lt_wdt_enable(uint32_t timeout) { fakeChip.watchdogMs = timeout; return true; }
 inline void lt_wdt_feed() { fakeChip.watchdogFeeds++; }
+inline void lt_wdt_disable() { fakeChip.watchdogMs = 0; }
+// The slot the boot loader started (cores/common/base/api/lt_ota.h).
+inline uint8_t fakeRunningSlot = 1;
+inline uint8_t lt_ota_dual_get_current() { return fakeRunningSlot; }
 inline void delay(uint32_t ms) { fakeChip.delayed += ms; }

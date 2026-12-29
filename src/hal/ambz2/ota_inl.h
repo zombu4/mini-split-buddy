@@ -1,6 +1,6 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// AmebaZ2 side of ../ota.h: no update over the network. A switch of the boot slot cannot be undone by a serial
-// flash (design, critique F2), so this build takes updates over the serial port only.
+// AmebaZ2 side of ../ota.h: no developer tool pushes updates to this chip (there is no ArduinoOTA). Updates over the
+// network go through the web page (upload.cpp).
 #pragma once
 
 namespace hal::ota {

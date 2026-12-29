@@ -20,8 +20,14 @@
 #ifdef MSB_LAYOUT_4M
 #include "vault.h"
 #endif
+#ifdef MSB_ONLINE_UPDATE
+#include "online.h"
+#include "signing.h"
+#include "busyweb.h"
+#endif
 #include "web_assets.h"  // generated from web/ by tools/web_embed.py
 #include "hal/http.h"
+#include "hal/ota_policy.h"
 #include "hal/station.h"
 #include "hal/sys.h"
 #include "hal/wallclock.h"
@@ -54,6 +60,16 @@ static bool authOk() {
 }
 
 bool webAuthOk() { return authOk(); }
+
+#ifdef MSB_ONLINE_UPDATE
+// While a download is installed, settings, restarts and a factory reset wait. True after answering 409.
+static bool onlineRefuses() {
+  if (!onlineActive()) return false;
+  server.send(409, F("application/json"), F("{\"ok\":false,\"error\":\"an online update is running\"}"));
+  return true;
+}
+static bool uploadBlocked = false;  // the request being received began while a download was installed
+#endif
 
 static String jsonEsc(const char *s) {
   String o;
@@ -126,7 +142,7 @@ static void sendAsset(const uint8_t *data, size_t len, PGM_P type) {
     return;
   }
   server.sendHeader(F("Content-Encoding"), F("gzip"));
-  server.send_P(200, type, reinterpret_cast<PGM_P>(data), len);
+  hal::http::sendFlashBody(server, 200, type, data, len);
 }
 
 // A route for one of the files, behind the web login.
@@ -189,8 +205,40 @@ static void neutralLegacyKeys(String &j, const ClimateState &c) {
   addText(j, ",\"swing\":", apiSwingName(c.swing));
   if (!isnan(c.room)) addTenths(j, ",\"ambient\":", c.room);
   if (!isnan(c.outdoor)) addTenths(j, ",\"t_outdoor\":", c.outdoor);
+#ifdef MSB_TELEMETRY
+  if (!c.errorKnown) {
+    j += F(",\"error_byte\":null");
+    return;
+  }
+#endif
   addCount(j, ",\"error_byte\":", c.error);
 }
+
+#ifdef MSB_TELEMETRY
+// The module's readings beyond the neutral state, under the names the AUX keys below use where the quantity is the
+// same; a reading it does not have is left out. Half degrees are kept.
+static void addReadings(String &j, const AcProtocol &p) {
+  UnitReadings r;
+  p.readings(r);
+  if (!isnan(r.coilIndoor)) addTenths(j, ",\"t_inbound\":", r.coilIndoor);
+  if (!isnan(r.coilOutdoor)) addTenths(j, ",\"t_outbound\":", r.coilOutdoor);
+  if (!isnan(r.discharge)) addTenths(j, ",\"t_discharge\":", r.discharge);
+  if (r.compressorHz >= 0) addInt(j, ",\"compressor_hz\":", r.compressorHz);
+  if (r.compressorTargetHz >= 0) addInt(j, ",\"compressor_target_hz\":", r.compressorTargetHz);
+  if (r.compressorAmps >= 0) addInt(j, ",\"compressor_amps\":", r.compressorAmps);
+  if (r.supplyVolts >= 0) addInt(j, ",\"supply_volts\":", r.supplyVolts);
+  if (r.outdoorFanRpm >= 0) addInt(j, ",\"outdoor_fan_rpm\":", r.outdoorFanRpm);
+  if (r.outdoorPowerW >= 0) addInt(j, ",\"outdoor_power_w\":", r.outdoorPowerW);
+  if (r.indoorFanTargetRpm >= 0) addInt(j, ",\"indoor_fan_target_rpm\":", r.indoorFanTargetRpm);
+  if (r.indoorFanRpm >= 0) addInt(j, ",\"indoor_fan_rpm\":", r.indoorFanRpm);
+  if (r.humidity >= 0) addInt(j, ",\"humidity\":", r.humidity);
+  if (r.defrost >= 0) addBool(j, ",\"defrost\":", r.defrost);
+  if (r.filterAlert >= 0) addBool(j, ",\"filter_alert\":", r.filterAlert);
+  if (r.targetHumidity >= 0) addInt(j, ",\"target_humidity\":", r.targetHumidity);
+  if (r.display >= 0) addBool(j, ",\"display\":", r.display);
+  if (r.followMe >= 0) addBool(j, ",\"follow_me\":", r.followMe);
+}
+#endif
 
 String stateJson() {
   const AcState &s = auxState();
@@ -217,6 +265,9 @@ String stateJson() {
   addText(j, ",\"prev_text\":", jsonEsc(diagPrevText().c_str()).c_str());
   addCount(j, ",\"wifi_disconnects\":", diagDisconnects());
   addCount(j, ",\"free_heap\":", hal::sys::freeHeap());
+#ifdef MSB_ONLINE_UPDATE
+  if (const uint32_t block = hal::sys::maxFreeBlock()) addCount(j, ",\"max_free_block\":", block);
+#endif
   addText(j, ",\"wifi\":", jsonEsc(netStatusText().c_str()).c_str());
   addInt(j, ",\"rssi\":", hal::station::rssi());
   addText(j, ",\"ip\":", hal::station::localIpText().c_str());
@@ -234,7 +285,12 @@ String stateJson() {
   j += ",\"self_clean_schedule\":";
   j += cleanScheduler().json(cfg, t_now, p).c_str();
   addBool(j, ",\"link\":", p && p->linkUp());
-  if (p && !aux) neutralLegacyKeys(j, p->state());
+  if (p && !aux) {
+    neutralLegacyKeys(j, p->state());
+#ifdef MSB_TELEMETRY
+    addReadings(j, *p);
+#endif
+  }
   addCount(j, ",\"last_ping_ago_ms\":", auxLastPingMs() ? now - auxLastPingMs() : 0);
   addBool(j, ",\"engine_paused\":", bridgeEnginePaused());
   addText(j, ",\"bridge_client\":", bridgeClientIp().c_str());
@@ -267,16 +323,30 @@ String stateJson() {
   addBool(j, ",\"big_valid\":", aux && s.big_valid);
   if (aux && s.big_valid) {
     addCount(j, ",\"big_age_s\":", (now - s.big_ms) / 1000);
-    addBool(j, ",\"inverter\":", s.inverter);
-    addTenths(j, ",\"ambient\":", s.ambient);
-    addInt(j, ",\"t_inbound\":", s.t_inbound);
-    addInt(j, ",\"t_outdoor\":", s.t_outdoor);
-    addInt(j, ",\"t_outbound\":", s.t_outbound);
-    addInt(j, ",\"t_compressor\":", s.t_compressor);
-    addCount(j, ",\"inverter_power\":", s.inverter_power);
-    addCount(j, ",\"real_fan\":", s.real_fan);
-    addBool(j, ",\"defrost\":", s.defrost);
-    addCount(j, ",\"error_byte\":", s.error_byte);
+    // What the big status carries is null, the error code too, once that status is old (auxBigFresh).
+#ifdef MSB_TELEMETRY
+    const bool fresh = auxBigFresh(s, now, cfg.poll_ms);
+#else
+    const bool fresh = true;
+#endif
+    if (fresh) {
+      addBool(j, ",\"inverter\":", s.inverter);
+      addTenths(j, ",\"ambient\":", s.ambient);
+      addInt(j, ",\"t_inbound\":", s.t_inbound);
+      addInt(j, ",\"t_outdoor\":", s.t_outdoor);
+      addInt(j, ",\"t_outbound\":", s.t_outbound);
+      addInt(j, ",\"t_compressor\":", s.t_compressor);
+      addCount(j, ",\"inverter_power\":", s.inverter_power);
+      addCount(j, ",\"real_fan\":", s.real_fan);
+      addBool(j, ",\"defrost\":", s.defrost);
+      addCount(j, ",\"error_byte\":", s.error_byte);
+    }
+#ifdef MSB_TELEMETRY
+    else {
+      j += F(",\"inverter\":null,\"ambient\":null,\"t_inbound\":null,\"t_outdoor\":null,\"t_outbound\":null,"
+             "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null");
+    }
+#endif
     addText(j, ",\"big_raw\":", hex(s.big_body, s.big_len).c_str());
   }
   addCount(j, ",\"stats\":{\"rx_frames\":", t.rx_frames);
@@ -508,6 +578,9 @@ static void sendSaveError(int status, const char *err) {
 // POST /api/config: form fields (the settings page posts the changed ones only), or the JSON object that
 // GET /api/config returns. Fields that are not sent stay as they are.
 static void saveFromRequest() {
+#ifdef MSB_ONLINE_UPDATE
+  if (onlineRefuses()) return;
+#endif
   std::vector<JsonField> in;
   String body = server.arg(F("plain"));
   body.trim();
@@ -524,6 +597,10 @@ static void saveFromRequest() {
     }
   }
   std::unique_ptr<Config> before(new Config), n(new Config);
+  if (const char *why = hal::ota_policy::settingsRefusal()) {
+    sendSaveError(409, why);
+    return;
+  }
   settingsRecord(*before);
   *n = *before;
   const SettingsResult r = settingsApply(*before, *n, in, server.hasArg("_form"), liveNet());
@@ -575,6 +652,11 @@ static void handleApiConfigGet() {
 // The checks and the flash writes are in upload.cpp; here the request is checked.
 static void handleUpdateUpload() {
   hal::http::Upload &u = server.upload();
+#ifdef MSB_ONLINE_UPDATE
+  // Nothing of upload.cpp is called for this request: its calls would take the download's writer away.
+  if (u.status == UPLOAD_FILE_START) uploadBlocked = onlineActive();
+  if (uploadBlocked) return;
+#endif
   if (u.status == UPLOAD_FILE_START) {
     uploadNew();
     // Both before anything is stopped or written.
@@ -582,14 +664,23 @@ static void handleUpdateUpload() {
       uploadDeny(F("cross-origin request refused"));
       return;
     }
+    if (const char *why = hal::ota_policy::uploadRefusal(cfg)) {
+      uploadDeny(why);
+      return;
+    }
     if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
       uploadDeny(F("not authorized"));
       return;
     }
+#ifdef MSB_ONLINE_UPDATE
+    UploadSource from;
+    from.testbuild = server.arg(F("testbuild")) == "1";
+    uploadSource(from);
+#endif
 #ifdef MSB_LAYOUT_4M
     uploadBegin(hal::http::requestLength(u), server.arg(F("vault")) == "skip");
 #else
-    uploadBegin(hal::http::requestLength(u), false);
+    uploadBegin(hal::http::requestLength(u), hal::ota_policy::checkOnly(server));
 #endif
   } else if (u.status == UPLOAD_FILE_WRITE) {
     uploadData(u.buf, u.currentSize);
@@ -610,6 +701,13 @@ static void sendResult(int status, bool ok, const char *key, const String &text)
 }
 
 static void handleUpdateDone() {
+#ifdef MSB_ONLINE_UPDATE
+  if (uploadBlocked || onlineActive()) {
+    uploadBlocked = false;
+    sendResult(409, false, "error", F("an online update is running"));
+    return;
+  }
+#endif
   if (!originAllowed()) {
     sendResult(403, false, "error", F("cross-origin request refused"));
     return;
@@ -628,19 +726,110 @@ static void handleUpdateDone() {
     if (flashWriteActive()) scheduleReboot(2000);
     return;
   }
+  if (const char *checked = hal::ota_policy::checkedText()) {
+#ifdef MSB_ONLINE_UPDATE
+    if (uploadNote()) {
+      sendResult(200, true, "detail", String(checked) + "; it is " + uploadNote());
+      return;
+    }
+#endif
+    sendResult(200, true, "detail", checked);
+    return;
+  }
+#ifdef MSB_ONLINE_UPDATE
+  if (uploadNote()) {
+    sendResult(200, true, "detail", uploadNote());
+    scheduleReboot(1500);
+    return;
+  }
+#endif
   sendResult(200, true, "", String());
   scheduleReboot(1500);
 }
 
+#ifdef MSB_ONLINE_UPDATE
+// ---------------------------------------------------------------- online update
+// A web login is set: in safe mode with defaults the stored one, which settingsAuthOk() has then asked for.
+static bool loginSet() {
+  if (gBootMode != BOOT_SAFE_DEFAULTS) return cfg.web_user[0];
+  std::unique_ptr<Config> stored(new Config);
+  return configReadStored(*stored) && stored->web_user[0];
+}
+
+static void answerOnline(int status, const char *why) {
+  if (status == 200) sendResult(200, true, "", String());
+  else sendResult(status, false, "error", why);
+}
+
+static void handleOnlineCheck() {
+  if (!settingsAuthOk()) return;
+  const char *why = nullptr;
+  const int status = onlineCheck(why);
+  answerOnline(status, why);
+}
+
+static void handleOnlineInstall() {
+  if (!settingsAuthOk()) return;
+  // Without a web login any client of the network could replace the firmware.
+  if (!loginSet()) {
+    answerOnline(409, "set a web login first");
+    return;
+  }
+  const char *why = nullptr;
+  const int status = onlineInstall(server.arg(F("version")).c_str(), why);
+  answerOnline(status, why);
+}
+
+static void handleOnlineOptions() {
+  if (!settingsAuthOk()) return;
+  int daily = -1, offerPre = -1;
+  if (server.hasArg(F("daily"))) daily = parseBool(server.arg(F("daily")));
+  if (server.hasArg(F("prerelease"))) offerPre = parseBool(server.arg(F("prerelease")));
+  if ((server.hasArg(F("daily")) && daily < 0) || (server.hasArg(F("prerelease")) && offerPre < 0)) {
+    answerOnline(400, "daily and prerelease take 0 or 1");
+    return;
+  }
+  const char *why = nullptr;
+  const int status = onlineOptions(daily, offerPre, why);
+  answerOnline(status, why);
+}
+
+// "Require signed firmware" (signing.h). Switching it off is for a logged-in user only, so it needs a set web login.
+static void handleOnlineSigningStep(int (*step)(const char *&)) {
+  if (!settingsAuthOk() || onlineRefuses()) return;
+  if (!loginSet()) {
+    answerOnline(409, "set a web login first");
+    return;
+  }
+  const char *why = nullptr;
+  const int status = step(why);
+  answerOnline(status, why);
+}
+static void handleOnlineSigningOff() { handleOnlineSigningStep(signingRequestOff); }
+static void handleOnlineSigningConfirm() { handleOnlineSigningStep(signingConfirmOff); }
+static void handleOnlineSigningOn() {
+  if (!settingsAuthOk() || onlineRefuses()) return;
+  const char *why = nullptr;
+  const int status = signingRequireOn(why);
+  answerOnline(status, why);
+}
+#endif
+
 // ---------------------------------------------------------------- maintenance
 static void handleReboot() {
   if (!authOk()) return;
+#ifdef MSB_ONLINE_UPDATE
+  if (onlineRefuses()) return;
+#endif
   sendResult(200, true, "detail", F("restarting"));
   scheduleReboot(1000);
 }
 
 static void handleSafeMode() {
   if (!authOk()) return;
+#ifdef MSB_ONLINE_UPDATE
+  if (onlineRefuses()) return;
+#endif
   safeModeForceNext();
   sendResult(200, true, "detail", F("restarting into safe mode"));
   scheduleReboot(1000);
@@ -648,6 +837,13 @@ static void handleSafeMode() {
 
 static void handleFactory() {
   if (!authOk()) return;
+#ifdef MSB_ONLINE_UPDATE
+  if (onlineRefuses()) return;
+#endif
+  if (const char *why = hal::ota_policy::settingsRefusal()) {
+    sendResult(409, false, "error", why);
+    return;
+  }
   const bool done = factoryReset();
   if (server.hasArg(F("page")))  // the form of FACTORY_FORM_HTML: a person reads the answer
     server.send(done ? 200 : 500, F("text/html; charset=utf-8"), done ? F(FACTORY_DONE_HTML) : F(FACTORY_FAILED_HTML));
@@ -683,6 +879,14 @@ void webBegin() {
   ASSET_ROUTE("/log", log_html, authOk);
   ASSET_ROUTE("/log.js", log_js, authOk);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+#ifdef MSB_ONLINE_UPDATE
+  server.on("/update/check", HTTP_POST, handleOnlineCheck);
+  server.on("/update/online", HTTP_POST, handleOnlineInstall);
+  server.on("/update/options", HTTP_POST, handleOnlineOptions);
+  server.on("/update/signing/off", HTTP_POST, handleOnlineSigningOff);
+  server.on("/update/signing/confirm", HTTP_POST, handleOnlineSigningConfirm);
+  server.on("/update/signing/on", HTTP_POST, handleOnlineSigningOn);
+#endif
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/safemode", HTTP_POST, handleSafeMode);
   server.on("/factory", HTTP_POST, handleFactory);
@@ -704,6 +908,9 @@ void webBegin() {
   server.on("/api/config", HTTP_POST, []() { if (settingsAuthOk()) saveFromRequest(); });
   server.on("/api/reboot", HTTP_POST, []() {
     if (!authOk()) return;
+#ifdef MSB_ONLINE_UPDATE
+    if (onlineRefuses()) return;
+#endif
     server.send(200, F("application/json"), F("{\"reboot\":true}"));
     scheduleReboot(1000);
   });
@@ -711,4 +918,33 @@ void webBegin() {
   server.begin();
 }
 
-void webLoop() { server.handleClient(); }
+#ifdef MSB_ONLINE_UPDATE
+// One request while an online check or install runs (busyweb.h).
+template <class Client> static void answerBusy(Client &client) {
+  static const char PAGE[] PROGMEM = "/update", SCRIPT[] PROGMEM = "/update.js", COMMON[] PROGMEM = "/common.js",
+                    STYLE[] PROGMEM = "/app.css";
+  static const busyweb::Page PAGES[] = {
+      {PAGE, WEB_update_html_TYPE, WEB_update_html, sizeof(WEB_update_html)},
+      {SCRIPT, WEB_update_js_TYPE, WEB_update_js, sizeof(WEB_update_js)},
+      {COMMON, WEB_common_js_TYPE, WEB_common_js, sizeof(WEB_common_js)},
+      {STYLE, WEB_app_css_TYPE, WEB_app_css, sizeof(WEB_app_css)}};
+  const busyweb::Device device = {cfg.hostname, apiBuildId(), hal::sys::sketchSize(), hal::sys::flashChipSize(),
+                                  cfg.web_user, cfg.web_pass};
+  diagNoteHttp();
+  busyweb::answer(client, device, PAGES, sizeof(PAGES) / sizeof(PAGES[0]));
+}
+#endif
+
+#ifdef MSB_ONLINE_UPDATE
+// A functor, so that answerBusy() is made only where the platform hands a connection over.
+struct BusyAnswer {
+  template <class Client> void operator()(Client &client) const { answerBusy(client); }
+};
+#endif
+
+void webLoop() {
+#ifdef MSB_ONLINE_UPDATE
+  if (hal::http::serveBusy(server, onlineBusy(), BusyAnswer())) return;
+#endif
+  server.handleClient();
+}

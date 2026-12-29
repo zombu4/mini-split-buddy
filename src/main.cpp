@@ -9,6 +9,7 @@
 #include "hal/mdns.h"
 #include "hal/ntp.h"
 #include "hal/ota.h"
+#include "hal/ota_policy.h"
 #include "hal/retain.h"
 #include "hal/sys.h"
 #include "hal/wallclock.h"
@@ -22,6 +23,11 @@
 #include "diag.h"
 #include "mqtt.h"
 #include "netmgr.h"
+#ifdef MSB_ONLINE_UPDATE
+#include "hal/tls.h"
+#include "online.h"
+#include "signing.h"
+#endif
 #include "proto/proto_aux.h"
 #include "proto/proto_haier.h"
 #include "proto/proto_midea.h"
@@ -129,6 +135,10 @@ static void buttonLoop() {
   if (!pressed) { buttonDownSince = 0; return; }
   if (!buttonDownSince) buttonDownSince = now ? now : 1;
   if (now - buttonDownSince >= 10000) {
+    hal::ota_policy::liftSettingsLock();  // someone is at the dongle
+#ifdef MSB_ONLINE_UPDATE
+    onlineCancel("a factory reset was asked for");  // the reset's save needs the memory an online job holds
+#endif
     factoryReset();
     scheduleReboot(200);
     buttonDownSince = 0;
@@ -213,13 +223,24 @@ static void mdnsLoop() {
 }
 
 void setup() {
+  hal::ota_policy::bootStep();
   gBootMode = safeModeBegin();  // first: crash-loop accounting
   diagBegin();                  // keeps the previous run's record, starts the loop-stall watchdog
   gBootMode = bootSettings(gBootMode);
   memcpy(appliedName, cfg.hostname, sizeof(appliedName));
+#ifdef MSB_ONLINE_UPDATE
+  hal::tls::holdStack();  // before anything else takes from the heap: every update path then has its stack
+#endif
+  hal::ota_policy::bootStep();
   netBegin();
+  hal::ota_policy::bootStep();
   setupOta();
   webBegin();
+#ifdef MSB_ONLINE_UPDATE
+  signingBegin();  // the one start a request to switch "Require signed firmware" off counts for
+  onlineBegin();
+#endif
+  hal::ota_policy::bootStep();
   protoRegister(auxProtocol());
   protoRegister(mideaProtocol());
   protoRegister(haierProtocol());
@@ -231,15 +252,23 @@ void setup() {
     mqttBegin();
   }
   setupBoardPins();  // LED and factory-reset button work in safe mode too
+  hal::ota_policy::bootStep();
 }
 
 void loop() {
   diagSetPhase(PH_OTA);
+#ifdef MSB_ONLINE_UPDATE
+  if (!onlineActive())  // ArduinoOTA calls Update.begin() before onStart, which would end a download's update
+#endif
   hal::ota::handle();
   hal::mdns::handle();
   diagSetPhase(PH_WEB);
   webLoop();
   apiLoop();
+#ifdef MSB_ONLINE_UPDATE
+  onlineLoop();
+  signingLoop();
+#endif
   nameLoop();
   mdnsLoop();
   diagSetPhase(PH_NET);
@@ -262,6 +291,7 @@ void loop() {
   diagSetPhase(PH_LED);
   ledLoop();
   diagLoop();
+  hal::ota_policy::loopStep();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
     diagSetPhase(PH_REBOOT);
     diagRecordCause(CAUSE_REBOOT);

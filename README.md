@@ -157,7 +157,8 @@ style rules, documents and pictures, in Chromium and, on macOS, in WebKit (needs
   The dongle checks an upload before the bootloader is told to install it: the header (an ESP8266 image that fits the
   flash chip), the length and a CRC. A raw image carries its CRC from the Arduino core's build; a gzip image must be
   one written by this project's build (`tools/gzip_fw.py`), and it must unpack to less than the flash below the
-  stored upload. A gzip file made with another tool is refused.
+  stored upload. A gzip file made with another tool is refused. The 4 MB and RTL8720CF builds from 2.4.0 on take
+  only signed release files (see [Online updates and signed files](#online-updates-and-signed-files)).
 
 Do not power off the device during an update or during the reboot that follows: the bootloader copies the new
 image into place during that reboot. This holds for every update: power lost at any point of that copy can leave a
@@ -197,10 +198,14 @@ a cable onto a chip smaller than 4 MB.
 
    **Download the settings** saves a copy of them. The file holds the passwords only if a web login is set; without one
    they are left blank in it.
-4. Upload the 4 MB `.bin.gz` on the same page and keep the power on. Until the vault is verified the transition
-   firmware refuses it.
+4. Upload the 4 MB file of release v2.1.0 (`minisplit-buddy-4m.bin.gz` from that GitHub release) on the same page
+   and keep the power on. Until the vault is verified the transition firmware refuses it.
 5. The dongle comes back with the settings the page named. `GET /api/v1/info` shows `"flash_layout":"4m"` and
    `"vault":"verified"`.
+6. Upload the current release's `minisplit-buddy-4m.bin.gz` on the **Update** page, as a normal update.
+
+The transition firmware refuses a 4 MB file that is too large for it, as the current one can be; that is why the move
+goes through v2.1.0.
 
 **Moving again** (after going back to the regular firmware). The transition firmware always runs with the settings of
 the 1 MB layout, so that it is on the network the regular firmware was on. Where the 4 MB build had saved others, the
@@ -215,15 +220,20 @@ page names the Wi-Fi network and device name of both and offers the other ones f
   are taken. What the 4 MB build saves by itself after the reset (the detected protocol and the name it gives, the self
   clean's dates) does not count. Settings you save there do, and then the rules above apply again.
 
-After a rollback, go back to the 4 MB build only through the transition firmware. A 4 MB image put on over a serial
+After a rollback, go back to the 4 MB build only through the transition firmware, by the steps above (the 4 MB file
+of release v2.1.0 first, then the current one). A 4 MB image put on over a serial
 cable without erasing the flash asks nothing: if the regular firmware saved changed settings after the rollback, the
 4 MB build takes those over the ones in the vault; if it saved none, it takes the ones the 4 MB build saved last.
 
-**Going back.** Upload the regular `firmware.bin.gz`: the transition firmware always takes it, and so does the 4 MB
-build. The regular firmware reads the settings from where it had them before the move, so it starts with the settings
+**Going back.** The transition firmware and the 4 MB build before 2.4.0 take the regular `firmware.bin.gz` as an
+upload. The signed 4 MB build (2.4.0 on) refuses unsigned files, the regular and the transition file among them, so
+going back from it needs a serial cable, or the signature check switched off at the dongle
+("Installing something else", below). The regular firmware reads the settings from where it had them before the move, so it starts with the settings
 of that time, not with changes made in the 4 MB build (after a factory reset there, with defaults). The vault still
 holds the newer ones for a later move (above). Going back from the 4 MB build makes the bootloader copy from above
 1 MB while it rewrites the first sector; a reset during that copy may leave a dongle that needs a serial cable.
+The regular image lacks what only the 4 MB build has room for: the unit's readings from a Midea unit, the nulling of
+old AUX readings, and `"error": null` where no error code is read (it reports 0 there).
 
 **How the 4 MB build treats the settings.** It keeps them in two copies (`0x3FB000`, `0x3EF000`) and writes every
 save into the vault (`0x3F6000`, `0x3F7000`) as well. If the vault cannot be brought up to date, a firmware upload is
@@ -234,6 +244,102 @@ chip that is not 4 MB it writes no settings at all.
 `pio run -t uploadfs` must not be used here either: it overwrites a settings copy.
 
 Over a serial cable, back up the whole chip first: `esptool.py --port <port> read_flash 0 0x400000 backup.bin`.
+
+### Online updates and signed files
+
+The 4 MB build and the RTL8720CF build (2.4.0 on) can update themselves from this repository's GitHub releases, and
+they install only files that carry a release signature: on the **Update** page, over ArduinoOTA and from GitHub. An
+unsigned or raw image is refused, and so is a release older than the running one. The regular 1 MB build and the
+transition firmware are unchanged and have none of this. For files you upload yourself (the Update page and
+ArduinoOTA) the refusals can be switched off at the dongle (below); a download from GitHub always has to be a signed
+release newer than the running one.
+
+- **Check for updates** on the **Update** page asks GitHub for the newest release. It reports only; it never installs.
+  **Check once a day** does the same by itself. It is off unless switched on.
+- **Install** downloads the file and verifies it before anything is switched over. It needs a web login and a release
+  newer than the running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
+  uploads wait; the factory-reset button still works.
+- **Offer pre-releases** (off unless switched on) includes versions such as `2.4.1-rc1`. A dongle on a pre-release
+  with the switch off stays on it until a newer full release appears.
+- **What is verified:** the signature of the file, its board, and its version. The connection to GitHub is encrypted,
+  but the server's certificate is not checked: what GitHub or anyone in between reports as the newest version is not
+  trusted until the file's signature has been verified.
+- **RTL8720CF:** a download that stops keeps the running version, but the version in the other slot is lost.
+- **Testing:** a test build (a version such as `2.4.1-neverkeeps`) is taken only by hand, on
+  `/update?testbuild=1`.
+
+**Installing something else: switching the signature check off.** The dongle is yours. **Require signed firmware** is
+on by default; with it off, the Update page and ArduinoOTA also take unsigned files and older versions, and the page
+says "Signature checking is off". The online install is not affected: the server's certificate is not checked, so the
+signature is what tells a download from GitHub apart from one that someone on the way made. A stolen web login alone
+cannot switch the check off, because it takes the plug:
+
+1. Set a web login if there is none. On the **Update** page press **Switch signature checking off**.
+2. Within 10 minutes, pull the dongle's plug and put it back. A restart from the page, a crash or a reset does not
+   count and drops the request.
+3. Within 10 minutes after that, press **Confirm: checking off** on the Update page.
+
+While a request is pending, and while the check is off, every page says so, a page already open within half a minute.
+Asking again while a request is pending changes nothing. A restart drops it, so if you did
+not make it, restart the dongle from the Control or Settings page and change the web password: until that restart or
+the next power cycle the request stands.
+
+**Require signed firmware** on the same page switches it on again at once, and so does a factory reset. A serial cable
+works whatever the setting is. With the check off, a file still has to be a firmware for this chip that fits. On the
+4 MB build:
+
+- a raw image (`.bin`) with a valid ESP8266 image header for a flash chip no larger than this one. An image with the
+  Arduino core's length and CRC has to match them; one without has to hold all the segments its header names;
+- a plain `.bin.gz` of any project (one gzip member), if it unpacks to such a header. It is built for DOUT flash
+  mode, or for the mode the dongle runs in, because the mode inside a gzip file cannot be changed. Before anything is
+  installed the dongle unpacks all of it and refuses it unless the result has the CRC32 and length the file ends with;
+  the Update page, in a browser that can unpack gzip, checks the same before sending it;
+- a `.bin.gz` of this repository's build, checked as before.
+
+On the RTL8720CF it has to be a LibreTiny `.uf2` for this chip whose image fits a slot and whose hashes are
+right; its board name, firmware name and build time do not matter. Other firmware, and on the RTL8720CF an older build
+of this one, does not roll back by itself: if it does not start or cannot be reached, only the serial cable recovers
+the dongle. The Update page asks before it installs a file that is not Mini Split Buddy firmware. On the RTL8720CF such
+an install makes the running image invalid, because the boot loader would otherwise keep starting the newer one.
+
+**Keys and releases** (for the copyright holders). `python3 tools/make_release_keys.py <release key> <backup key>`
+makes the release key and the offline backup key, written outside the repository and encrypted with the passphrase
+typed at the prompt (any length; Enter alone writes the key unencrypted, protected only by where it is kept), and puts the public keys into `src/release_key.h`; commit that file and
+`src/hal/ambz2/selftest_sig.h`. Until then the environments `esp8266_4m` and `rtl8720cf` do not build, because the
+file holds test keys; `esp8266_4m_testkeys` and `rtl8720cf_testkeys` build with them, for tests only. A release is
+built, then signed with `python3 tools/sign_release.py --version <x.y.z> --key <release key> --out <directory>
+--previous <the last published .uf2>` (`--first` for the first one). It writes `minisplit-buddy-4m.bin.gz`,
+`minisplit-buddy-rtl8720cf.uf2`, `licenses.zip` and `SHA256SUMS.txt`. Publish these four, with the source archives of
+[Releases](#releases), under the tag `v<x.y.z>`, as a pre-release for `-rcN`. Losing both private keys means that
+later files can only be installed over a serial cable.
+
+### RTL8720CF dongles
+
+The build `pio run -e rtl8720cf` is for the Midea dongle `MD_RTL8720_V1.1` (RTL8720CF). It drives the AC link on
+UART0, RX PA13 and TX PA14. Nothing of it has been run on hardware yet with network updates; do the checks of the
+design (Addendum 24, C1-C13) with a serial adapter attached before relying on them.
+
+- **First install:** by serial cable. Then **set a web login first**, and again after a factory reset: without one the
+  dongle takes no update, and until one is set anyone on the network can set it.
+- **Updates:** upload the signed `.uf2` file of a release on the update page, or install it from GitHub (above). **Check only** reads the file and writes nothing. The new image
+  goes into the slot that is not running; the running one stays.
+- **Trial:** a new image keeps itself once it has run 10 minutes in normal mode, joined to the network the whole time,
+  and the web page has been used. Until then settings are locked and no further update is taken. A trial that is not
+  kept restarts itself after 10 minutes (12 if it joined within the first 2), and at the fourth start the previous
+  image comes back. No button pin of this dongle is known (none is set by default), so the lock ends only with the keep
+  or the rollback; if you have set a button pin in the settings, holding that button for 10 s lifts it.
+- **After being kept:** ten starts in a row that do not reach 60 seconds bring the previous image back. A start by
+  power-on is not counted.
+- **What this cannot recover:** a fault or hang before or inside the boot guard. That needs a serial flash.
+- **After six crashes** the stored network and web login stay in use; the other settings are the defaults.
+- **Releasing:** a release that changes the settings layout (`CONFIG_VERSION`) or the guard record version ships only
+  after a release that reads the new one has been installed and kept; the build stops at a changed number
+  (`src/hal/ambz2/boot_guard.cpp`). Before a release is sent to a dongle that is out of reach, upload its `.uf2` over
+  the network to one on the bench and use its pages: the automatic keep does not prove the real upload or that a reply
+  arrives. The environments `rtl_test_*` misbehave on purpose, for the on-site checks, and are never released; their
+  files carry another firmware name and are taken only with `POST /update?testbuild=1`. They are not built while
+  `src/release_key.h` holds the test keys, because such an image would refuse every real release; for a bench dongle
+  only, `PLATFORMIO_BUILD_FLAGS=-DMSB_TEST_KEYS` builds them with the test keys.
 
 ## Network
 
@@ -310,7 +416,7 @@ The full list with requests and responses is in [docs/api.md](docs/api.md). With
 ask for no login.
 
 The pages are the files of `web/`. The build gzips them into the firmware (`tools/web_embed.py`) and stops if they
-take more than 32 KB; they load nothing from the internet.
+take more than 32 KB (36 KB on the RTL8720CF, whose image slot is larger); they load nothing from the internet.
 
 ## Time zone
 
@@ -463,44 +569,69 @@ page.
 
 ## Releases
 
-A binary release is a `firmware.bin` or `firmware.bin.gz` handed out by the copyright holders or an authorized
-distributor, under the asset names of the table in [Flash](#dongles-with-4-mb-of-flash-the-4-mb-build). The image contains libraries under the LGPL 2.1, so whoever publishes a release does the following
-(section 6 of [the license text](licenses/LGPL-2.1.txt), the way of its item a):
+A binary release is one or more firmware files handed out by the copyright holders or an authorized distributor,
+under the asset names of the table in [Flash](#dongles-with-4-mb-of-flash-the-4-mb-build), and
+`minisplit-buddy-rtl8720cf.uf2` for the RTL8720CF. The images contain libraries under the LGPL 2.1, so whoever
+publishes a release does the following (section 6 of [the license text](licenses/LGPL-2.1.txt), the way of its item a).
 
-- Build the image without `src/secrets.h`: the values in that file, the WiFi password among them, are compiled into the
-  image.
-- Say in the release notes: "This firmware uses the ESP8266 Arduino core and EspSoftwareSerial. Both are covered by the
-  GNU Lesser General Public License 2.1; a copy is attached."
-- Attach to the same release, next to the image:
-  - `LICENSE`, `THIRD-PARTY.md` and the `licenses/` folder, which holds the LGPL 2.1 text;
-  - the source of the linked LGPL libraries as installed for the build: the PlatformIO package
-    `framework-arduinoespressif8266` 3.30102.0, which holds the ESP8266 Arduino core 3.1.2 and SoftwareSerial
-    (EspSoftwareSerial 8.0.1);
-  - this project's source at the release's tag, and the PubSubClient 2.8 source that the build used, so that the image
-    can be linked again with a changed library.
+The LGPL parts of each image, and where their source is:
 
-The archives are made by hand after the build, from the project folder; publishing is not automated:
+| Image | LGPL part | Source: package and version, as `platformio.ini` pins them | Upstream |
+|---|---|---|---|
+| ESP8266 (all three builds) | ESP8266 Arduino core 3.1.2 and its libraries `ESP8266WiFi`, `ESP8266WebServer`, `ESP8266mDNS`, `ArduinoOTA`, `Ticker` | `framework-arduinoespressif8266` 3.30102.0 (`platform_packages`) | <https://github.com/esp8266/Arduino> |
+| ESP8266 (regular and 4 MB builds) | SoftwareSerial (EspSoftwareSerial 8.0.1) | in the same package | <https://github.com/plerup/espsoftwareserial> |
+| RTL8720CF | LibreTiny's LGPL files, among them `WebServer`, `FS`, `IPv6Address`, the `WiFi` classes and parts of its Arduino core | platform `libretiny` 1.14.0 (`platform`) | <https://github.com/libretiny-eu/libretiny> |
+| RTL8720CF | `framework-arduino-api`: `String`, `Print`, `Stream`, `IPAddress` | `framework-arduino-api` 2022.08.24, the version `libretiny` 1.14.0 installs | <https://github.com/libretiny-eu/ArduinoCore-API> |
+
+PubSubClient 2.8 (MIT, <https://github.com/knolleary/pubsubclient>) is in every image but the transition firmware; its
+source is attached too, so that an image can be linked again. [THIRD-PARTY.md](THIRD-PARTY.md) lists every other part.
+
+- Build the images without `src/secrets.h`: the values in that file, the WiFi password among them, are compiled into an
+  ESP8266 image (the RTL8720CF build never takes them).
+- Say in the release notes: "This firmware uses the ESP8266 Arduino core and EspSoftwareSerial (ESP8266 images), and
+  LibreTiny and the Arduino API (RTL8720CF image). Parts of them are covered by the GNU Lesser General Public License
+  2.1; a copy is attached."
+- Attach to the same release, next to the images:
+
+| Asset | What it holds |
+|---|---|
+| `licenses.zip` | `LICENSE`, `THIRD-PARTY.md` and `licenses/`, with the LGPL 2.1 text; written by `tools/sign_release.py` |
+| `SHA256SUMS.txt` | written by `tools/sign_release.py` |
+| `minisplit-buddy-source.tar.gz` | this project's source at the release's tag |
+| `framework-arduinoespressif8266-3.30102.0.tar.gz` | ESP8266 core and SoftwareSerial |
+| `libretiny-1.14.0.tar.gz` | the LibreTiny platform (with an RTL8720CF image) |
+| `framework-arduino-api-2022.08.24.tar.gz` | the Arduino API (with an RTL8720CF image) |
+| `PubSubClient-2.8.tar.gz` | the MQTT client |
+
+`tools/sign_release.py` writes the first two beside the signed files. For a release of the unsigned 1 MB files alone,
+`python3 -c 'import sys; sys.path.insert(0, "tools"); import relsign; relsign.licences_zip("licenses.zip")'` writes
+`licenses.zip`. The source archives are made by hand after the build, from the project folder; publishing is not
+automated. The commands are those of the `tar` of macOS; the options keep your user name out of the archives (GNU tar:
+`--owner=0 --group=0 --numeric-owner`):
 
 ```sh
 grep '"version"' ~/.platformio/packages/framework-arduinoespressif8266/package.json
-tar -czf framework-arduinoespressif8266-3.30102.0.tar.gz -C ~/.platformio/packages framework-arduinoespressif8266
-tar -czf PubSubClient-2.8.tar.gz -C .pio/libdeps/esp8266 PubSubClient
+grep '"version"' ~/.platformio/platforms/libretiny/platform.json ~/.platformio/packages/framework-arduino-api/package.json
+pack() { COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root --exclude .git --exclude __pycache__ "$@"; }
+pack -czf framework-arduinoespressif8266-3.30102.0.tar.gz -C ~/.platformio/packages framework-arduinoespressif8266
+pack -czf libretiny-1.14.0.tar.gz -C ~/.platformio/platforms libretiny
+pack -czf framework-arduino-api-2022.08.24.tar.gz -C ~/.platformio/packages framework-arduino-api
+pack -czf PubSubClient-2.8.tar.gz -C .pio/libdeps/esp8266_4m PubSubClient
 git archive --format=tar.gz --prefix=minisplit-buddy/ -o minisplit-buddy-source.tar.gz <release tag>
-tar -czf licenses.tar.gz LICENSE THIRD-PARTY.md licenses
 ```
 
-`~/.platformio` is PlatformIO's default folder. `platformio.ini` pins the platform to `espressif8266@4.2.1` and, with
-`platform_packages`, the framework package to 3.30102.0. The first command shows the version installed in that folder.
-Before you make the archives, check that it shows 3.30102.0; if it shows another version, do not archive that folder.
+`~/.platformio` is PlatformIO's default folder. The first two commands show the versions installed there. Before you make the archives, check that they show 3.30102.0, 1.14.0 and 2022.08.24; if one shows
+another version, do not archive that folder.
 
-The firmware itself shows a notice naming these libraries and their license, on the update page and in
+The ESP8266 firmware itself shows a notice naming its libraries and their license, on the update page and in
 `/api/v1/info` (`library_notice`).
 
-To link the image again with a changed library, unpack the three source archives:
-`minisplit-buddy-source.tar.gz` (this project), `framework-arduinoespressif8266-3.30102.0.tar.gz` (the Arduino core
-and SoftwareSerial) and `PubSubClient-2.8.tar.gz` (the MQTT client). Change the framework package in
-`~/.platformio/packages/` and run `pio run` in the project folder. What a recipient may do with the result is in
-[LICENSE](LICENSE), term 6.
+To link an image again with a changed library, unpack `minisplit-buddy-source.tar.gz` (this project) and the archives
+of the libraries for that image. Put a changed `framework-arduinoespressif8266` or `framework-arduino-api` in
+`~/.platformio/packages/`, a changed `libretiny` in `~/.platformio/platforms/`, and run `pio run -e <environment>` in
+the project folder: `esp8266`, `transition`, `esp8266_4m` or `rtl8720cf`. A signed build takes an image you built
+yourself over a serial cable, or on the Update page with the signature check switched off (above). What a recipient may
+do with the result is in [LICENSE](LICENSE), term 6.
 
 ## Layout
 
@@ -527,6 +658,11 @@ src/mqtt.*        MQTT and Home Assistant discovery
 src/web.*         web UI and the other JSON endpoints
 src/imagecheck.h  checks of an uploaded firmware image
 src/upload.h      what decides whether an uploaded file is installed (web and ArduinoOTA)
+src/relsig.h      release versions and the signature a release file carries (4 MB and RTL8720CF builds)
+src/release_key.h the public keys those signatures are checked with
+src/online.*      update check and download from the GitHub releases
+src/onlineprefs.* the two switches of the online update
+third_party/      BearSSL, for the RTL8720CF build (TLS and signature verification)
 src/boot.*        the stored settings at boot and at a factory reset (regular and 4 MB builds)
 src/vault.*       copy of the settings and SDK sectors above 1 MB (transition and 4 MB builds)
 src/flashwide.h   flash access above the size the running image's header names
@@ -537,7 +673,9 @@ web/              the web pages (HTML, CSS, JavaScript); the build packs only th
 reference/        the extracted AUX protocol spec (AUX_SPEC.md), citing the upstream sources by git blob
 docs/             API and openHAB documentation
 test/native/      host-side tests
-tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py (writes firmware.bin.gz)
+tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py (writes firmware.bin.gz),
+                  make_release_keys.py and sign_release.py (keys and signed release files), release_key_guard.py
+                  (no release build with test keys), web_online.py (update page of the signed builds)
 hardware/case/    printable case
 ```
 

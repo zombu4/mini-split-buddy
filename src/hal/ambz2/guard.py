@@ -1,18 +1,22 @@
 # Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 # PlatformIO pre-build script of the AmebaZ2 environment: the build fails if a source it compiles names a call that
-# erases, writes or switches flash other than through src/hal/ambz2/store_inl.h, whose erase() and write() are limited
-# to the firmware's own sectors. ESP.flashEraseSector() also compiles on this chip, but passes a sector number where a
-# byte offset is expected.
+# erases, writes or switches flash other than the two that are bounded: src/hal/ambz2/store_inl.h, whose erase() and
+# write() are limited to the settings sectors, and src/hal/ambz2/boot_flash.c, whose only caller, boot_guard.cpp, limits
+# them to the guard's sectors, the image slot that is not running and the type byte of the running one. ESP.flashEraseSector()
+# also compiles on this chip, but passes a sector number where a byte offset is expected.
 import os
 import re
 import sys
 
 FORBIDDEN = re.compile(
-    r"\b(flashEraseSector|flashEraseBlock|flashWrite|partitionEraseRange|partitionWrite|flash_erase_\w+|"
+    r"\b(flashEraseSector|flashEraseBlock|flashWrite|flash_erase_chip|partitionEraseRange|partitionWrite|flash_erase_\w+|"
     r"flash_write_word|flash_stream_write|flash_burst_write|lt_flash_erase\w*|lt_flash_write|fal_partition_erase\w*|"
     r"fal_partition_write|hal_flash_\w+|fdb_\w+|lt_ota_\w+|sys_clear_ota_signature|sys_recover_ota_signature|Preferences|EEPROM|Update)\b")
 STORE = "hal/ambz2/store_inl.h"
-STORE_CALLS = {"lt_flash_erase_block", "lt_flash_write"}
+# The calls each file may make.
+ALLOWED = {STORE: {"lt_flash_erase_block", "lt_flash_write"},
+           "hal/ambz2/boot_flash.c": {"flash_erase_sector", "flash_stream_write"},
+           "hal/ambz2/boot_guard.cpp": {"lt_ota_dual_get_current"}}
 # What this environment does not compile (platformio.ini, build_src_filter).
 SKIPPED = ("hal/esp8266/", "transition/", "vault.cpp", "vault.h", "flashwide.h")
 
@@ -34,7 +38,7 @@ def check(source_dir):
                 continue
             with open(path, encoding="utf-8") as source:
                 for match in FORBIDDEN.finditer(code(source.read())):
-                    if not (rel == STORE and match.group(1) in STORE_CALLS):
+                    if match.group(1) not in ALLOWED.get(rel, ()):
                         found.append("%s: %s" % (rel, match.group(1)))
     return found
 
@@ -44,7 +48,7 @@ def main(source_dir):
     if found:
         sys.stderr.write("flash guard: not allowed in this build:\n  " + "\n  ".join(found) + "\n")
         return 1
-    print("flash guard: no flash call outside the settings store")
+    print("flash guard: no flash call outside the settings store and the boot guard")
     return 0
 
 

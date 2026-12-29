@@ -80,6 +80,10 @@ static void testClimateJson() {
   s.room = 24.0f;
   s.outdoor = NAN;
   s.error = 0;
+  // A module that has not read an error code: null, never 0 and never left out.
+  expect(has(apiClimateJson("Midea", true, &s, "{}", 7, 0), "\"outdoor\":null,\"error\":null,\"cmd_seq\":7"),
+         "error code not known");
+  s.errorKnown = true;
   expect(apiClimateJson("Midea", true, &s, "{\"eco\":true}", 7, 0) ==
              "{\"protocol\":\"Midea\",\"link\":true,\"valid\":true,\"mode\":\"cool\",\"target\":22.5,\"fan\":\"turbo\","
              "\"swing\":\"vertical\",\"room\":24.0,\"outdoor\":null,\"error\":0,\"cmd_seq\":7,\"extras\":{\"eco\":true}}",

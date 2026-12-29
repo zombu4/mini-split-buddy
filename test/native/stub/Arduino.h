@@ -1,6 +1,7 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // Arduino.h stub for the host-side tests: only what acaux.cpp, config.cpp and the headers they include use.
 #pragma once
+#include <user_interface.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -118,6 +119,8 @@ inline int fakePower() {
 struct EspStub {
   uint32_t getChipId() { return 0x123456; }
   uint32_t getFreeHeap() { return 4294967295u; }
+  uint32_t maxBlock = 4294967295u;  // the largest free block, for the test of the second stack
+  uint32_t getMaxFreeBlockSize() { return maxBlock; }
   uint32_t getFlashChipRealSize() { return fakeFlash.realSize; }
   uint32_t getFlashChipSize() { return fakeFlash.headerSize; }
   uint32_t getSketchSize() { return fakeFlash.sketchSize; }
@@ -125,6 +128,8 @@ struct EspStub {
   // As Esp.cpp:623-634: from the sketch, rounded to sectors, to the filesystem area of the 1 MB layout.
   uint32_t getFreeSketchSpace() { return 0xEB000 - ((fakeFlash.sketchSize + 4095) & ~4095u); }
   uint8_t getFlashChipMode() { return 2; }
+  rst_info resetInfo = {REASON_DEFAULT_RST};
+  rst_info *getResetInfoPtr() { return &resetInfo; }
   void restart() {}
   bool flashEraseSector(uint32_t sector) {
     if (fakeFlash.eraseFails || sector >= flashchip->chip_size / 4096) return false;

@@ -14,7 +14,9 @@ namespace hal::board {
 // port UART2 (PA15, PA16). PA00 is also the download mode strap.
 HAL_INLINE bool pinAllowed(int pin) { return pin == 4 || (pin >= 17 && pin <= 20) || pin == 23; }
 
-HAL_INLINE bool uartModeValid(uint8_t mode) { return mode == UART_OFF; }
+HAL_INLINE bool uartModeValid(uint8_t mode) { return mode == UART_AC; }
+
+static const int8_t AC_RX_PIN = 13, AC_TX_PIN = 14;
 
 // The pins a pin field offers: -1 (none) and every pin pinAllowed() takes.
 static const int8_t PIN_CHOICES[] = {-1, 4, 17, 18, 19, 20, 23};
@@ -25,13 +27,14 @@ template <std::string (*FromFlash)(PGM_P)> HAL_INLINE std::string pinName(int pi
 }
 
 template <std::string (*FromFlash)(PGM_P)> HAL_INLINE bool uartName(size_t mode, std::string &label) {
-  if (mode != UART_OFF) return false;
-  label = FromFlash(PSTR("Off: this build does not drive the AC link"));
+  if (mode != UART_AC) return false;
+  label = FromFlash(PSTR("UART0: RX PA13, TX PA14"));
   return true;
 }
 
 HAL_INLINE const char *uartPins(const Config &, int &rx, int &tx) {
-  rx = tx = -1;
+  rx = AC_RX_PIN;
+  tx = AC_TX_PIN;
   return nullptr;
 }
 
@@ -43,7 +46,7 @@ HAL_INLINE int8_t usablePin(uint8_t, int8_t pin) { return pinAllowed(pin) ? pin 
 HAL_INLINE const char *unusablePinText() { return " ignored: not a pin this build drives"; }
 
 HAL_INLINE void uartDefaults(Config &c) {
-  c.uart_mode = UART_OFF;
+  c.uart_mode = UART_AC;
   c.rx_pin = -1;
   c.tx_pin = -1;
 }
