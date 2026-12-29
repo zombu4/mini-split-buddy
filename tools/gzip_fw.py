@@ -6,7 +6,7 @@
 # src/imagecheck.h. The result is an ordinary gzip file.
 # The script also checks that a later image of this size can still be installed over the network, and fails the build
 # if not: the gzip file has to fit the update room of this build, and the raw image has to unpack below the stored
-# upload (src/imagecheck.cpp). What a particular dongle has room for is shown by its own update page and checked by the
+# upload (src/hal/esp8266/imagecheck.cpp). What a particular dongle has room for is shown by its own update page and checked by the
 # firmware it runs, which refuses a file that does not fit.
 import os
 import re
@@ -17,6 +17,15 @@ SECTOR = 0x1000
 APP_START = 0x1000       # tools/sdk/include/spi_flash_geometry.h:11, APP_START_OFFSET
 FLASH_BASE = 0x40200000  # where the flash appears in the address space (cores/esp8266/Esp.cpp:628)
 UPLOAD_OVERHEAD = 1024   # allowance for the multipart boundary and part headers around the file in an upload
+# Flash size codes in the high nibble of image header byte 3 (cores/esp8266/Esp.cpp magicFlashChipSize).
+CODE_1M, CODE_4M = 2, 4
+# The transition firmware (env transition) may not be larger than this, and the 4 MB build's gzip file has to pass
+# the limits of a transition firmware of this size, which runs with eagle.flash.1m64.ld (_FS_start 0x402EB000).
+TRANSITION_MAX = 0x60000
+FS_START_1M = 0x402EB000
+# Where the 4 MB layout's parts begin and end (ld/eagle.flash.4m.vault.ld): staging below _FS_start, settings copy B
+# below _FS_end, the vault above it.
+LAYOUT_4M = {"_FS_start": 0x40500000, "_FS_end": 0x405F0000, "_EEPROM_start": 0x405FB000}
 
 
 def crc8266(data):
@@ -42,7 +51,9 @@ def pack(raw):
     body += struct.pack("<II", zlib.crc32(raw), len(raw))
     covered = bytes(raw[:4]) + body
     # ID1 ID2 CM=deflate FLG=FEXTRA MTIME=0 XFL=2 (best) OS=255 (unknown) XLEN SI1 SI2 LEN
-    head = struct.pack("<BBBBIBBH2sH", 0x1F, 0x8B, 8, 4, 0, 2, 255, 16, b"MS", 12)
+    # "M4" for a 4 MB build: the regular 1 MB firmware refuses such a file (src/hal/esp8266/imagecheck.cpp).
+    name = b"M4" if raw[3] >> 4 == CODE_4M else b"MS"
+    head = struct.pack("<BBBBIBBH2sH", 0x1F, 0x8B, 8, 4, 0, 2, 255, 16, name, 12)
     return head + struct.pack("<II", len(body), crc8266(covered)) + covered
 
 
@@ -89,13 +100,43 @@ def check_room(gz_len, raw, fs_start):
     return lines, fails
 
 
-def fs_start_of(ld_script):
-    """_FS_start of a linker script of the core."""
+def ld_symbol(ld_script, name):
+    """A symbol such as _FS_start as a linker script provides it."""
     with open(ld_script, "r") as f:
-        found = re.search(r"_FS_start\s*=\s*(0x[0-9A-Fa-f]+)", f.read())
+        found = re.search(re.escape(name) + r"\s*=\s*(0x[0-9A-Fa-f]+)", f.read())
     if not found:
-        raise ValueError("no _FS_start in " + ld_script)
+        raise ValueError("no " + name + " in " + ld_script)
     return int(found.group(1), 16)
+
+
+def fs_start_of(ld_script):
+    """_FS_start of a linker script."""
+    return ld_symbol(ld_script, "_FS_start")
+
+
+def check_layout(env_name, raw, gz_len, ld_script):
+    """(lines to print, reasons to fail) for what the layout change needs of this environment's build."""
+    lines, fails = [], []
+    four = env_name == "esp8266_4m"
+    if raw[3] >> 4 != (CODE_4M if four else CODE_1M):
+        fails.append("the image header carries flash size code %d" % (raw[3] >> 4))
+    if four:
+        for name, value in LAYOUT_4M.items():
+            if ld_symbol(ld_script, name) != value:
+                fails.append("%s is not 0x%X: the vault's zone is not kept free" % (name, value))
+        room = update_room(TRANSITION_MAX, FS_START_1M)
+        limit = unpack_limit(gz_len, room, FS_START_1M)
+        lines.append("from the transition firmware: room %d, gzip image %d, spare %d; unpack limit %d, image %d, "
+                     "spare %d" % (room, gz_len, room - gz_len, limit, len(raw), limit - len(raw)))
+        if gz_len > room:
+            fails.append("the gzip image does not fit the update room of the transition firmware")
+        if len(raw) > limit:
+            fails.append("the image is too large to unpack below the upload in the transition firmware")
+    elif ld_symbol(ld_script, "_FS_end") > 0x402FB000:
+        fails.append("_FS_end is above 0x402FB000")
+    if env_name == "transition" and sketch_size(raw) > TRANSITION_MAX:
+        fails.append("the transition firmware is larger than %d bytes" % TRANSITION_MAX)
+    return lines, fails
 
 
 def make_gzip(source, target, env):
@@ -104,9 +145,11 @@ def make_gzip(source, target, env):
     with open(bin_path, "rb") as src:
         raw = src.read()
     packed = pack(raw)
-    ld_script = os.path.join(env.PioPlatform().get_package_dir("framework-arduinoespressif8266"), "tools", "sdk",
-                             "ld", env.BoardConfig().get("build.ldscript"))
+    ld_script = env.GetActualLDScript()
     lines, fails = check_room(len(packed), raw, fs_start_of(ld_script))
+    more_lines, more_fails = check_layout(env.subst("$PIOENV"), raw, len(packed), ld_script)
+    lines += more_lines
+    fails += more_fails
     for line in lines:
         print(line)
     if fails:

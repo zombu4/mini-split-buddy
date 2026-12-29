@@ -5,8 +5,9 @@
 #include "build_defaults.h"
 #include "diag.h"
 #include "web.h"
-#include <ESP8266WiFi.h>
-#include <time.h>
+#include "hal/ntp.h"
+#include "hal/station.h"
+#include "hal/wifi.h"
 
 static const char COMPILED_SSID[] = DEFAULT_WIFI_SSID;  // from build_defaults.h / secrets.h; empty = none
 static const char COMPILED_PASS[] = DEFAULT_WIFI_PASS;
@@ -24,69 +25,67 @@ static bool apOn = false;
 static bool ntpStarted = false;
 static String apName;
 static uint32_t lastUp = 0;                 // millis() at boot and whenever the station was connected
-static WiFiEventHandler discHandler;
+static hal::wifi::DisconnectHandler discHandler;
 
 static void applyIp() {
   if (cfg.static_ip) {
-    IPAddress ip(cfg.ip), gw(cfg.gateway), mask(cfg.netmask), dns(cfg.dns);
-    WiFi.config(ip, gw, mask, dns);
+    hal::wifi::staticAddress(cfg.ip, cfg.gateway, cfg.netmask, cfg.dns);
   } else {
-    WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+    hal::wifi::dhcp();
   }
 }
 
 static void startSta(const char *ssid, const char *pass) {
-  WiFi.disconnect(false);
+  hal::wifi::disconnect();
   applyIp();
-  WiFi.begin(ssid, pass);
+  hal::wifi::join(ssid, pass);
 }
 
 static void startAp() {
   if (apOn) return;
-  WiFi.mode(WIFI_AP_STA);
+  hal::wifi::stationMode(true);
   apName = cfg.ap_ssid[0] ? String(cfg.ap_ssid) : defaultApSsid();
   size_t pl = strlen(cfg.ap_pass);
-  bool ok = (pl >= 8 && pl <= 63) ? WiFi.softAP(apName.c_str(), cfg.ap_pass) : WiFi.softAP(apName.c_str());
+  bool ok = (pl >= 8 && pl <= 63) ? hal::wifi::apStart(apName.c_str(), cfg.ap_pass)
+                                  : hal::wifi::apStart(apName.c_str());
   apOn = ok;
 }
 
 static void stopAp() {
   if (!apOn) return;
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
+  hal::wifi::apStop();
+  hal::wifi::stationMode(false);
   apOn = false;
 }
 
 void netBegin() {
-  setTZ(cfg.time_zone);         // before the clock is set, so that local time is right as soon as it is
-  WiFi.persistent(false);       // do not write credentials to the SDK flash area on every begin()
-  WiFi.setAutoReconnect(true);
-  WiFi.hostname(cfg.hostname);
-  WiFi.mode(cfg.ap_always ? WIFI_AP_STA : WIFI_STA);
+  hal::ntp::setZone(cfg.time_zone);  // before the clock is set, so that local time is right as soon as it is
+  hal::wifi::persistent(false);      // do not write credentials to the SDK flash area on every begin()
+  hal::wifi::autoReconnect(true);
+  hal::wifi::hostname(cfg.hostname);
+  hal::wifi::stationMode(cfg.ap_always);
   if (cfg.ap_always) startAp();
   phase = P_STORED;
   phaseStart = millis();
   lastUp = millis();
-  discHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected &e) {
-    diagNoteDisconnect(static_cast<uint8_t>(e.reason));
-  });
+  discHandler = hal::wifi::onDisconnect<diagNoteDisconnect>();
   startSta(cfg.wifi_ssid, cfg.wifi_pass);
 }
 
 void netLoop() {
   uint32_t now = millis();
   diagSetNet(static_cast<uint8_t>(phase), apOn);
-  if (WiFi.status() == WL_CONNECTED) {
+  if (hal::wifi::connected()) {
     lastUp = now;
     if (!connectedSince) connectedSince = now;
     if (!ntpStarted && cfg.ntp_server[0]) {
-      configTime(cfg.time_zone, cfg.ntp_server);
+      hal::ntp::start(cfg.time_zone, cfg.ntp_server);
       ntpStarted = true;
     }
     if (apOn && !cfg.ap_always && now - connectedSince > AP_OFF_AFTER_MS) stopAp();
     return;
   }
-  if (now - lastUp >= NET_WD_MS && WiFi.softAPgetStationNum() == 0 && !flashWriteActive()) {
+  if (now - lastUp >= NET_WD_MS && hal::wifi::apClients() == 0 && !flashWriteActive()) {
     // Ten minutes without the station and nobody on the fallback AP: a restart brings WiFi up from scratch.
     lastUp = now;  // scheduleReboot fires on a later loop pass
     diagRecordCause(CAUSE_NET_WATCHDOG);
@@ -98,7 +97,7 @@ void netLoop() {
     connectedSince = 0;
     phase = P_STORED;
     phaseStart = now;
-    WiFi.begin(cfg.wifi_ssid, cfg.wifi_pass);
+    hal::wifi::join(cfg.wifi_ssid, cfg.wifi_pass);
     return;
   }
   switch (phase) {
@@ -138,17 +137,18 @@ void netLoop() {
   }
 }
 
-bool netStaConnected() { return WiFi.status() == WL_CONNECTED; }
+bool netStaConnected() { return hal::wifi::connected(); }
 bool netApActive() { return apOn; }
 String netApSsid() { return apName; }
 
 String netStatusText() {
   String s;
   if (netStaConnected()) {
-    s = "connected to " + WiFi.SSID() + ", " + WiFi.localIP().toString() + ", RSSI " + String(WiFi.RSSI()) + " dBm";
+    s = "connected to " + hal::wifi::ssid() + ", " + hal::station::localIpText() + ", RSSI " +
+        String(hal::station::rssi()) + " dBm";
   } else {
     s = F("station not connected");
   }
-  if (apOn) s += ", AP " + apName + " at " + WiFi.softAPIP().toString();
+  if (apOn) s += ", AP " + apName + " at " + hal::wifi::apIpText();
   return s;
 }

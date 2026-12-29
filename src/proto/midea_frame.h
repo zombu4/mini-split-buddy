@@ -35,6 +35,34 @@ static const uint8_t MIDEA_ID_STATUS = 0xC0;
 // First data byte of a capability request and of its reply (include/Appliance/AirConditioner/StatusData.h:161-169,
 // src/Appliance/AirConditioner/AirConditioner.cpp:154).
 static const uint8_t MIDEA_ID_CAPABILITIES = 0xB5;
+// First data byte of the property frames and of their replies: B0 sets properties (sent as DEVICE_CONTROL), B1 queries
+// them (sent as DEVICE_QUERY). Layout from msmart-ng device/AC/command.py:455-500 (requests) and 1130-1190 (replies).
+static const uint8_t MIDEA_ID_PROP_SET = 0xB0;
+static const uint8_t MIDEA_ID_PROP_QUERY = 0xB1;
+
+// Property ids. The capability reply carries the same ids with value 1 for "supported".
+static const uint16_t MIDEA_PROP_SWING_ANGLE_V = 0x0009;  // midea-local devices/ac/message.py:1216-1234
+static const uint16_t MIDEA_PROP_SWING_ANGLE_H = 0x000A;  // midea-local devices/ac/message.py:1216-1234
+static const uint16_t MIDEA_PROP_BUZZER = 0x001A;         // msmart-ng device.py:840-841; midea-local message.py:1167-1173
+static const uint16_t MIDEA_PROP_SELF_CLEAN = 0x0039;     // msmart-ng command.py:102; midea-local message.py:386
+static const uint16_t MIDEA_PROP_BREEZE_AWAY = 0x0042;    // msmart-ng command.py:143
+static const uint16_t MIDEA_PROP_ANION = 0x021E;          // msmart-ng command.py:83; capability only, see below
+// A reply entry with this bit in its result byte was refused (msmart-ng command.py:1130-1190; 0x11 seen in
+// test_command.py:997-1017).
+static const uint8_t MIDEA_PROP_REFUSED = 0x10;
+
+// One property to set; every property written here has a value of one byte.
+struct MideaProp {
+  uint16_t id;
+  uint8_t value;
+};
+// One entry of a B0 / B1 reply.
+struct MideaPropEntry {
+  uint16_t id;
+  uint8_t result;  // MIDEA_PROP_REFUSED bit: refused
+  uint8_t len;     // number of value bytes, may be 0
+  uint8_t value;   // the first value byte, 0 when len is 0
+};
 
 // The lowest and highest set point of one mode, degrees C.
 struct MideaRange {
@@ -49,6 +77,10 @@ struct MideaCaps {
   MideaRange autom;   // (include/Appliance/AirConditioner/Capabilities.h:96-101); autom = auto mode
   MideaRange heat;
   bool activeClean;   // the unit reports the self clean function
+  bool breezeAway;    // and these: breeze away, the ionizer (anion), the two swing angles
+  bool anion;
+  bool swingAngleV;
+  bool swingAngleH;
 };
 
 // Raw mode values of status data byte 2, bits 5..7 (include/Appliance/AirConditioner/StatusData.h:10-23).
@@ -75,6 +107,11 @@ enum MideaPreset : uint8_t { MP_NONE = 0, MP_SLEEP = 1, MP_TURBO = 2, MP_ECO = 3
 // isFahrenheits / setFahrenheits). Data byte 10 is MideaStatus::raw[9] and MideaSet::status[9].
 static const uint8_t MIDEA_RAW_FAHRENHEIT_AT = 9;
 static const uint8_t MIDEA_RAW_FAHRENHEIT_BIT = 0x04;
+
+// The ionizer: data byte 9, bit 5, so MideaStatus::raw[8] and MideaSet::status[8] (msmart-ng command.py:406-407 and
+// 1085; midea-local devices/ac/message.py:1081 and 1484). Source only, until the hardware test.
+static const uint8_t MIDEA_RAW_ANION_AT = 8;
+static const uint8_t MIDEA_RAW_ANION_BIT = 0x20;
 
 // Raw fields of a status reply (data starting with C0).
 struct MideaStatus {
@@ -123,6 +160,20 @@ size_t mideaBuildCapabilityQuery(uint8_t *out, bool second, uint8_t proto = 0);
 // carries is written into caps, so the two replies of one exchange add up in the same object. more receives whether
 // the unit has further records for the follow-up request.
 bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &more);
+
+// Property set frame, data B0 count {id-low id-high length value} msgId CRC-8 (msmart-ng command.py:455-500; the same
+// bytes were sent to the unit in the MRCOOL capture 2026-12-27). 0 if n properties do not fit (more than 5).
+size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n);
+
+// Property query frame for one id, data B1 01 id-low id-high msgId CRC-8 (msmart-ng command.py:455-500). One id per
+// frame: a unit answers with an empty list when one id of a query is not supported (midea-local message.py:773-781).
+size_t mideaBuildPropertyQuery(uint8_t *out, uint8_t msgId, uint8_t proto, uint16_t id);
+
+// Read a property reply: a valid frame whose data starts with B0 or B1 (returned in kind), holds count entries of
+// id(2) result length value, then the message id and a CRC-8 that matches (msmart-ng command.py:1130-1190). At most
+// max entries go to out; count receives how many did. An entry that does not fit into the data ends the walk.
+bool mideaParsePropertyReply(const uint8_t *f, size_t n, MideaPropEntry *out, size_t max, size_t &count,
+                             uint8_t &kind);
 
 // Set frame (36 bytes) built from the last status and the wanted fields.
 size_t mideaBuildSet(const MideaSet &s, uint8_t *out);

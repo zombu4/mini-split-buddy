@@ -9,7 +9,7 @@
 //    so gzip_fw.py adds a CRC of the compressed bytes in a gzip extra field (RFC 1952 section 2.3.1.1), which
 //    uzlib skips (tools/sdk/uzlib/src/tinfgzip.c, FEXTRA). Layout, numbers little endian:
 //      0  1f 8b 08 04, mtime (4), xfl, os      10-byte gzip header, only FEXTRA set
-//      10 XLEN = 16     12 'M' 'S'     14 LEN = 12
+//      10 XLEN = 16     12 'M' 'S'     14 LEN = 12     ('M' '4' in the file of a 4 MB build)
 //      16 length of the deflate stream plus the 8-byte trailer
 //      20 CRC of everything from offset 24 to the end
 //      24 the first 4 bytes of the raw image (magic, segment count, flash mode, size/frequency)

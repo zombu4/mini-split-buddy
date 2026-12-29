@@ -43,7 +43,53 @@ void apiTargetSpan(const AcProtocol &p, float &lo, float &hi);
 
 // The neutral state document. protocol is nullptr while no module is active (st is then not read); extras is the
 // module's extrasJson() text. Values the unit has not reported are null.
-std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras);
+// cmdSeq is "cmd_seq" (CommandSeq::done below) and failedKeys the module's failedKeys(), given as "error_keys" and
+// left out when 0. replacedKeys is the module's replacedKeys(), given as "replaced_keys": those of "error_keys" that a
+// later command turned off or overwrote. errorSeq is FailedKeys::seq below, given as "error_seq" and left out while it names nothing. All
+// stand beside the neutral fields, not in extras, so that they get no discovery entity.
+// protocol goes between quotes as it is: it must be a short fixed literal that needs no JSON escaping. The only
+// values are the name() of the four modules, which test_detect.cpp checks.
+std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras,
+                           uint16_t cmdSeq, uint32_t failedKeys, const uint16_t *errorSeq = nullptr,
+                           uint32_t replacedKeys = 0);
+
+// ---------------------------------------------------------------- command identity
+// Every accepted POST /api/v1/command gets a 16 bit number (midea-props-design.md, Addendum 17 and its critique B1,
+// B2). done is the newest number up to which the module has finished every command: the number before the oldest one it
+// still holds, or last when it holds none. So commands merged into one frame finish together, a held write keeps done
+// below its own number, and an unbroken stream of commands does not stop it. 0 is never a number.
+struct CommandSeq {
+  uint16_t last = 1, done = 1;
+  void start(uint32_t random);  // at boot: a random first number, so that a restart is not taken for an old count
+  uint16_t take();              // the number of the command just accepted
+  void poll(const AcProtocol *p);  // p is nullptr while no module takes commands; done never goes back
+};
+// The settings the fields of a command name, as keyBit()s. "power" and "mode" are one setting, so each names both.
+uint32_t apiKeysOf(const std::vector<JsonField> &fields);
+
+// What became of the settings, kept beside the modules: a protocol change does not lose it, and a second client that
+// commands the same setting does not hide the first one's failure (round 16 review V6, V9).
+struct FailedKeys {
+  uint32_t carried = 0;           // what a module that has stopped since had failed
+  uint32_t carriedReplaced = 0;   // those of carried that the module had as replaced
+  uint16_t post[AK_COUNT] = {};   // the number of the newest command that named the key, 0 = a command without one
+  uint16_t seq[AK_COUNT] = {};    // "error_seq": the number of the newest numbered command of the key that failed
+  // dropped: the failedKeys() of modules that have stopped since the last call; live: those of the running one. To be
+  // called before a command is applied, so that a failure is charged to the command before it. done: CommandSeq::done
+  // of an earlier pass; a command it has reached whose key has not failed by now is forgotten and charged with nothing.
+  // droppedReplaced: the replacedKeys() of the stopped modules, a part of dropped.
+  void observe(uint32_t dropped, uint32_t live, uint16_t done, uint32_t droppedReplaced = 0);
+  // "replaced_keys": those of the running module (its failedKeys() and replacedKeys()), and those carried over for the
+  // keys it has not failed itself.
+  uint32_t replaced(uint32_t liveFailed, uint32_t liveReplaced) const {
+    return liveReplaced | (carriedReplaced & ~liveFailed);
+  }
+  // A command with the number n (0: none) named keys. accepted: it was taken as a whole.
+  void named(uint32_t keys, uint16_t n, bool accepted);
+};
+
+// The answer to an accepted command.
+std::string apiQueuedJson(uint16_t seq);
 
 // The extras of a module as typed fields; empty if the text is not a flat object.
 std::vector<JsonField> apiExtras(const std::string &extrasJson);
@@ -92,6 +138,28 @@ typedef void (*DiscoveryEmit)(void *ctx, const std::string &topic, const std::st
 // entities the module has and which are to be removed.
 size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_t first = 0,
                     size_t count = static_cast<size_t>(-1));
+
+// Home Assistant and openHAB publish "online" on <discovery prefix>/status (openHAB: always homeassistant/status)
+// when they start or scan, and the dongle then publishes its discovery again. Not while a pass is under way, at most
+// once a minute, and after a random delay of 2 to 8 s so that several dongles do not all publish at once.
+static const uint32_t REPUBLISH_MIN_MS = 60000, REPUBLISH_DELAY_MIN_MS = 2000, REPUBLISH_DELAY_MAX_MS = 8000;
+class DiscoveryRepublish {
+ public:
+  void online(uint32_t now, uint32_t random, bool passRunning);
+  bool due(uint32_t now);  // true once when the delay of a taken "online" is over
+  void clear() { pending_ = false; }
+
+ private:
+  bool pending_ = false, done_ = false;
+  uint32_t at_ = 0, last_ = 0;
+};
+
+// Home Assistant's birth message. -1: topic is neither "homeassistant/status" nor prefixStatus; 1: it is and the
+// payload is "online"; else 0.
+int apiBirthMessage(const char *topic, const char *prefixStatus, const uint8_t *payload, size_t len);
+
+// True if one of the fields is a power or mode command.
+bool apiHasPowerOrMode(const std::vector<JsonField> &fields);
 
 // ---------------------------------------------------------------- event stream slots
 // The slot of n (at least 1) that a new event client takes: the first unused one, else the one opened longest ago.

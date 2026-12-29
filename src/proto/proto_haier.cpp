@@ -120,6 +120,8 @@ class HaierProtocol : public AcProtocol {
     fresh_ = false;
     lastError_ = "";
     clearPending();
+    failed_ = replaced_ = 0;
+    sentKeys_ = 0;
     cleanDue_ = false;
     cleanSend_ = CSEND_NONE;
     neutral_ = ClimateState{};
@@ -131,8 +133,8 @@ class HaierProtocol : public AcProtocol {
 
   void end() override {
     running_ = false;
+    dropLink();  // first: a set command on the wire is listed as failed
     active_ = false;
-    dropLink();
   }
 
   void loop() override {
@@ -173,6 +175,15 @@ class HaierProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+  bool busy() const override { return hasPending(pending_) || cleanDue_ || (active_ && req_ == REQ_SET); }
+  uint32_t failedKeys() const override { return failed_; }
+  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  void numbered(uint16_t seq) override {
+    if (hasPending(pending_) && !queuedSeq_) queuedSeq_ = seq;
+  }
+  uint16_t unfinished() const override {
+    return olderSeq(hasPending(pending_) ? queuedSeq_ : 0, active_ && req_ == REQ_SET ? wireSeq_ : 0);
+  }
 
   // Modes, both swing directions and half degrees are in both command sets (ESPH haier_base.cpp:49-55,
   // smartair2_packet.h:55, hon_packet.h:78); only hOn reports an outdoor temperature (hon_packet.h:119). Turbo and
@@ -208,7 +219,9 @@ class HaierProtocol : public AcProtocol {
   }
 
   // Queued field by field, the newest value of a field wins. Refused without a link and a status.
-  bool apply(const ClimateCommand &c, String &err) override {
+  bool apply(const ClimateCommand &in, String &err) override {
+    ClimateCommand c = in;
+    c.target = setPointStep(c.target, true);
     if (silenced(err)) return false;
     if (c.mode < -1 || c.mode > CL_FAN) { err = F("bad mode"); return false; }
     if (c.fan < -1 || c.fan > CF_QUIET) { err = F("bad fan"); return false; }
@@ -219,9 +232,15 @@ class HaierProtocol : public AcProtocol {
     }
     if (!ready(err)) return false;
     Pending p = pending_;
+    if (c.fan != -1) {
+      p.byFan = c.fan == CF_TURBO || c.fan == CF_QUIET;
+      p.fanAsk = c.fan == CF_TURBO ? AK_TURBO : c.fan == CF_QUIET ? AK_QUIET : 0;
+    }
     if (c.mode != -1) {
+      // The mode says whether the unit is on: a waiting power switch that says the opposite is replaced.
+      if (p.power != -1 && (p.power == 1) != (c.mode != CL_OFF)) p.lost |= keyBit(AK_POWER);
       p.mode = c.mode;
-      p.power = -1;  // the mode says whether the unit is on
+      p.power = -1;
     }
     if (!std::isnan(c.target)) p.target = c.target;
     if (c.swing != -1) p.swing = c.swing;
@@ -231,20 +250,30 @@ class HaierProtocol : public AcProtocol {
       HaierSettings next = planned(expected(), p);
       if (!next.power || (hon_ && next.mode == CL_FAN)) { err = F("not allowed in this mode"); return false; }
       p.fan = -1;  // the unit keeps its fan byte below the flag
-      dropQueuedOn(p, c.fan == CF_TURBO ? &p.turbo : &p.quiet);
-      (c.fan == CF_TURBO ? p.turbo : p.quiet) = 1;
+      // A turbo or quiet flag that only an earlier fan command set is replaced by this one, not lost.
+      int8_t *flag = c.fan == CF_TURBO ? &p.turbo : &p.quiet;
+      if (*flag != 1) p.swOn = false;
+      dropQueuedOn(p, flag, pending_.byFan && !pending_.swOn);
+      *flag = 1;
     } else if (c.fan != -1) {
+      // A waiting "on" that a switch field asked for is lost; one that only a fan speed set is replaced by this one.
+      if (!pending_.byFan || pending_.swOn) {
+        if (p.turbo == 1) p.lost |= keyBit(AK_TURBO);
+        if (p.quiet == 1) p.lost |= keyBit(AK_QUIET);
+      }
       p.fan = c.fan;
       p.turbo = p.quiet = 0;
     }
     // "Auto doesn't work in fan only mode" (smartair2_climate.cpp:266, hon_climate.cpp:701). An auto fan asked for
-    // now is refused; one queued earlier gives way to the newer mode.
-    HaierSettings next = planned(expected(), p);
-    if (p.fan == CF_AUTO && next.power && next.mode == CL_FAN) {
-      if (c.fan == CF_AUTO) { err = F("no auto fan in fan mode"); return false; }
-      p.fan = -1;
-      p.dropped = PSTR("fan speed not sent");
+    // now is refused; one queued earlier gives way to the newer mode (supersede()).
+    if (c.fan == CF_AUTO) {
+      const HaierSettings next = planned(expected(), p);
+      if (next.power && next.mode == CL_FAN) { err = F("no auto fan in fan mode"); return false; }
     }
+    // The mode and the power switch are one setting: a newer mode takes over an older power failure.
+    if (c.mode != -1) failed_ &= ~keyBit(AK_POWER);
+    if (c.mode != -1 || c.swing != -1) supersede(p);
+    accept(commandKeys(c) & ~keyBit(AK_POWER), p);
     pending_ = p;
     lastError_ = "";
     dropClean(CSEND_REPLACED);  // the user takes the unit over: the queued clean is not sent
@@ -253,7 +282,7 @@ class HaierProtocol : public AcProtocol {
 
   // Settings of the unit; "{}" until it has reported its status. The cleaning flags are hOn readings. "beeper" is
   // the choice of this module: what the next hOn set frames carry, no status reports it. "last_error" is there while
-  // a queued setting was dropped and no command has been accepted since.
+  // a queued setting was left out of a frame and no command has been accepted since.
   void extrasJson(String &out) const override {
     if (!statusKnown_) { out = "{}"; return; }
     char buf[384];  // the longest form (hOn, all "false", with last_error) is under 340 characters
@@ -315,24 +344,26 @@ class HaierProtocol : public AcProtocol {
     Pending p = pending_;
     int8_t *field = nullptr;
     const char *const *options = nullptr;
+    ApiKey which = AK_BEEPER;
     const bool isBeeper = hon_ && !strcmp(k, "beeper");
-    if (!strcmp(k, "power")) field = &p.power;
-    else if (!strcmp(k, "turbo")) field = &p.turbo;
-    else if (!strcmp(k, "quiet")) field = &p.quiet;
-    else if (!strcmp(k, "health")) field = &p.health;
-    else if (hon_ && !strcmp(k, "sleep")) field = &p.sleep;
-    else if (!strcmp(k, "heat_10c")) field = &p.tenC;
-    else if (!strcmp(k, "display")) field = &p.display;
-    else if (hon_ && !strcmp(k, "fahrenheit")) field = &p.fahrenheit;
-    else if (hon_ && !strcmp(k, "lock_remote")) field = &p.lockRemote;
-    else if (hon_ && !strcmp(k, "vertical_louver")) { field = &p.vaneV; options = VANES_V; }
-    else if (hon_ && !strcmp(k, "horizontal_louver")) { field = &p.vaneH; options = VANES_H; }
+    if (!strcmp(k, "power")) { field = &p.power; which = AK_POWER; }
+    else if (!strcmp(k, "turbo")) { field = &p.turbo; which = AK_TURBO; }
+    else if (!strcmp(k, "quiet")) { field = &p.quiet; which = AK_QUIET; }
+    else if (!strcmp(k, "health")) { field = &p.health; which = AK_HEALTH; }
+    else if (hon_ && !strcmp(k, "sleep")) { field = &p.sleep; which = AK_SLEEP; }
+    else if (!strcmp(k, "heat_10c")) { field = &p.tenC; which = AK_HEAT_10C; }
+    else if (!strcmp(k, "display")) { field = &p.display; which = AK_DISPLAY; }
+    else if (hon_ && !strcmp(k, "fahrenheit")) { field = &p.fahrenheit; which = AK_FAHRENHEIT; }
+    else if (hon_ && !strcmp(k, "lock_remote")) { field = &p.lockRemote; which = AK_LOCK_REMOTE; }
+    else if (hon_ && !strcmp(k, "vertical_louver")) { field = &p.vaneV; options = VANES_V; which = AK_VERTICAL_LOUVER; }
+    else if (hon_ && !strcmp(k, "horizontal_louver")) { field = &p.vaneH; options = VANES_H; which = AK_HORIZONTAL_LOUVER; }
     else if (!isBeeper) { err = F("unknown key"); return false; }
     const int on = options ? optionValue(options, val.c_str()) : parseSwitch(val.c_str());
     if (on < 0) { err = F("bad value"); return false; }
     if (!ready(err)) return false;
     if (isBeeper) {
       beeper_ = on == 1;
+      failed_ &= ~keyBit(AK_BEEPER);
       lastError_ = "";
       return true;
     }
@@ -348,6 +379,7 @@ class HaierProtocol : public AcProtocol {
         return false;
       }
     }
+    const bool was = *field == 1;
     if (on && (field == &p.turbo || field == &p.quiet || field == &p.sleep || field == &p.tenC)) {
       HaierSettings next = planned(expected(), p);
       bool fanFlag = field == &p.turbo || field == &p.quiet;
@@ -356,12 +388,33 @@ class HaierProtocol : public AcProtocol {
         return false;
       }
       dropQueuedOn(p, field);  // the newest of the four wins
+      // Turbo and quiet are what the unit reports as the fan speed: a waiting one has lost (Addendum 18, C2).
+      if (fanFlag && p.fan != -1) {
+        p.fan = -1;
+        p.lost |= keyBit(AK_FAN);
+      }
     }
+    // Switched off, the flag that a waiting fan value asked for is gone, and that fan value with it.
+    if (!on && was && p.byFan && (field == &p.turbo || field == &p.quiet)) p.lost |= keyBit(AK_FAN);
     *field = static_cast<int8_t>(on);
     // A queued mode that says the opposite of a newer power switch is dropped.
     if (field == &p.power && p.mode != -1 && (p.mode != CL_OFF) != (on == 1)) {
       p.mode = -1;
-      p.dropped = PSTR("mode not sent");
+      p.lost |= keyBit(AK_MODE);
+    }
+    // The mode and the power switch are one setting: a newer power command takes over an older mode failure.
+    if (which == AK_POWER) failed_ &= ~keyBit(AK_MODE);
+    if (field == &p.power) supersede(p);
+    accept(keyBit(which), p);
+    if (which == AK_TURBO || which == AK_QUIET) {
+      // The fan command's flag stays its own unless this field switches it off or the other one on.
+      p.byFan &= on == was;
+      p.swOn |= on;  // apply() clears it when a fan speed sets a flag that was not queued on
+      // The switch of the flag that the queued fan value asked for is on again: the frame carries that value.
+      if (on && p.fanAsk == which) {
+        accept(keyBit(AK_FAN), p);
+        p.byFan = true;
+      }
     }
     pending_ = p;
     lastError_ = "";
@@ -405,12 +458,16 @@ class HaierProtocol : public AcProtocol {
     int8_t power, turbo, quiet, sleep, health, tenC;  // flags: 0 / 1, -1 = leave
     int8_t display, fahrenheit, lockRemote;           // flags: 0 / 1, -1 = leave
     int8_t vaneV, vaneH;                              // airflow positions, -1 = leave
-    const char *dropped;  // in flash: the queued setting a newer command replaced, nullptr for none
+    uint32_t lost;        // keyBit()s this command takes out of the queue, until accept() counts them
+    bool byFan;           // turbo or quiet was asked for as a fan speed: its key is "fan"
+    bool swOn;            // a turbo or quiet field asked for the queued "on" too
+    uint8_t fanAsk;       // AK_TURBO or AK_QUIET while the newest queued fan value is that flag, else 0
   };
 
   void updateSilence() {
     bool silent = detecting_ || paused_;
     if (silent && !listenOnly_) {
+      dropKeys();
       active_ = false;
       clearPending();
       dropClean(CSEND_SILENCED);
@@ -445,33 +502,81 @@ class HaierProtocol : public AcProtocol {
     return rx_.size() == echoLen_ && millis() - echoMs_ < ECHO_MS && !memcmp(rx_.data(), echo_, echoLen_);
   }
 
-  void clearPending() { pending_ = Pending{-1, NAN, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, nullptr}; }
+  // A command for keys was taken, p is the queue it makes: what failed before for these settings is over, and what
+  // it replaced in the queue has failed.
+  void accept(uint32_t keys, Pending &p) {
+    failed_ = (failed_ | p.lost) & ~keys;  // the key this command names is its newest
+    replaced_ = (replaced_ | p.lost) & ~keys;
+    queuedKeys_ = (queuedKeys_ & ~p.lost) | keys;
+    p.lost = 0;
+  }
+  // Everything queued and the set command on the wire will not be confirmed.
+  void dropKeys() { failed_ |= queuedKeys_ | (active_ && req_ == REQ_SET ? sentKeys_ : 0); }
+  void clearPending() { queuedSeq_ = 0; queuedKeys_ = 0; pending_ = Pending{-1, NAN, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}; }
   // Turbo, quiet, sleep and 10 C heat exclude each other: a newer "on" drops an older queued "on" of the four. A queued
   // "off" stays, or switching another one on and off again before the frame leaves would lose it.
-  static void dropQueuedOn(Pending &p, const int8_t *keep) {
+  // fanAgain: a fan command replaces the turbo or quiet that the fan command before it asked for.
+  static void dropQueuedOn(Pending &p, const int8_t *keep, bool fanAgain = false) {
     for (int8_t *f : {&p.turbo, &p.quiet, &p.sleep, &p.tenC}) {
       if (*f != 1) continue;
       *f = -1;
       if (f == keep) continue;  // asked for again
-      p.dropped = f == &p.turbo   ? PSTR("turbo not sent")
-                  : f == &p.quiet ? PSTR("quiet not sent")
-                  : f == &p.sleep ? PSTR("sleep not sent")
-                                  : PSTR("heat_10c not sent");
+      if (fanAgain && (f == &p.turbo || f == &p.quiet)) continue;
+      p.lost |= keyBit(f == &p.turbo ? AK_TURBO : f == &p.quiet ? AK_QUIET : f == &p.sleep ? AK_SLEEP : AK_HEAT_10C);
+      if (p.byFan && (f == &p.turbo || f == &p.quiet)) p.lost |= keyBit(AK_FAN);
     }
   }
-  // Why something queued is not in what want asks of the unit, nullptr if everything is. An off unit reports the
-  // display as on whatever was chosen (hon_climate.cpp:1184, smartair2_climate.cpp:459).
-  const char *notSent(const HaierSettings &want) const {
-    const Pending &p = pending_;
-    if (p.display != -1 && !want.power) return PSTR("display not sent, unit off");
-    if (p.vaneV != -1 && want.vaneV != p.vaneV) return PSTR("vertical_louver not sent");
-    if (p.vaneH != -1 && want.vaneH != p.vaneH) return PSTR("horizontal_louver not sent");
-    if (p.turbo == 1 && !want.turbo) return PSTR("turbo not sent");
-    if (p.quiet == 1 && !want.quiet) return PSTR("quiet not sent");
-    if (p.sleep == 1 && !want.sleep) return PSTR("sleep not sent");
-    if (p.tenC == 1 && !want.tenC) return PSTR("heat_10c not sent");
-    if (p.fan == CF_AUTO && want.power && want.mode == CL_FAN) return PSTR("fan speed not sent");
-    return p.dropped;
+  // Takes out of p every queued setting that is not in what want asks of the unit, and returns its keys. why says
+  // which, nullptr if nothing: the conditions run from last to first, so the first of them gives the text. An off unit
+  // reports the display as on whatever was chosen (hon_climate.cpp:1184, smartair2_climate.cpp:459).
+  static uint32_t takeNotSent(Pending &p, const HaierSettings &want, const char *&why) {
+    const uint32_t fan = p.byFan ? keyBit(AK_FAN) : 0;
+    uint32_t k = 0;
+    why = nullptr;
+    if (p.fan == CF_AUTO && want.power && want.mode == CL_FAN) {
+      k |= keyBit(AK_FAN);
+      why = PSTR("fan speed not sent");
+      p.fan = -1;
+    }
+    if (p.tenC == 1 && !want.tenC) { k |= keyBit(AK_HEAT_10C); why = PSTR("heat_10c not sent"); p.tenC = -1; }
+    if (p.sleep == 1 && !want.sleep) { k |= keyBit(AK_SLEEP); why = PSTR("sleep not sent"); p.sleep = -1; }
+    if (p.quiet == 1 && !want.quiet) { k |= keyBit(AK_QUIET) | fan; why = PSTR("quiet not sent"); p.quiet = -1; }
+    if (p.turbo == 1 && !want.turbo) { k |= keyBit(AK_TURBO) | fan; why = PSTR("turbo not sent"); p.turbo = -1; }
+    if (p.vaneH != -1 && want.vaneH != p.vaneH) {
+      k |= keyBit(AK_HORIZONTAL_LOUVER);
+      why = PSTR("horizontal_louver not sent");
+      p.vaneH = -1;
+    }
+    if (p.vaneV != -1 && want.vaneV != p.vaneV) {
+      k |= keyBit(AK_VERTICAL_LOUVER);
+      why = PSTR("vertical_louver not sent");
+      p.vaneV = -1;
+    }
+    if (p.display != -1 && !want.power) {
+      k |= keyBit(AK_DISPLAY);
+      why = PSTR("display not sent, unit off");
+      p.display = -1;
+    }
+    return k;
+  }
+  // A queued mode, power switch or swing rules out waiting settings at once, whatever the unit's state: they are what
+  // a unit that is on, in heat mode and not swinging could take but for these three.
+  void supersede(Pending &p) const {
+    HaierSettings want{};
+    want.power = p.power != 0 && p.mode != CL_OFF;
+    // A power switch turned on brings the unit back in the mode it is set to.
+    want.mode = p.mode != -1 ? p.mode : p.power == 1 ? expected().mode : static_cast<int8_t>(CL_HEAT);
+    want.tenC = want.power && want.mode == CL_HEAT;
+    want.sleep = want.power;
+    want.turbo = want.quiet = want.power && !(hon_ && want.mode == CL_FAN);
+    // A position keeps its value unless its swing is queued on; 0xFF is no position.
+    want.vaneV = p.swing == CS_VERTICAL || p.swing == CS_BOTH ? 0xFF : p.vaneV;
+    want.vaneH = p.swing == CS_HORIZONTAL || p.swing == CS_BOTH ? 0xFF : p.vaneH;
+    const bool heatOnly = p.tenC == 1;
+    const char *why;
+    p.lost |= takeNotSent(p, want, why);
+    // A replaced "10 C on" still ends the bit the unit has, as the new mode does.
+    if (heatOnly && p.tenC == -1 && want.power) p.tenC = 0;
   }
   // Less than COOLDOWN_MS since the last frame of any kind, confirmations included.
   bool cooling(uint32_t now) const { return everSent_ && now - coolMs_ < COOLDOWN_MS; }
@@ -498,6 +603,7 @@ class HaierProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+    dropKeys();
     clearPending();
     dropClean(CSEND_NO_LINK);
     if (active_ && req_ == REQ_SET) active_ = false;
@@ -611,7 +717,12 @@ class HaierProtocol : public AcProtocol {
     HaierSettings want = planned(st_, pending_);
     bool power = powerOnly(pending_);
     // Said here, when the frame is made: the commands of one request can no longer clear it.
-    if (const char *why = notSent(want)) lastError_ = why;
+    const char *why;
+    const uint32_t lost = takeNotSent(pending_, want, why);
+    if (why) lastError_ = why;
+    failed_ |= lost;
+    const uint32_t keys = queuedKeys_ & ~lost;
+    wireSeq_ = queuedSeq_;
     clearPending();
     if (same(want, st_)) return;
     uint8_t d[2 + HAIER_CTL_MAX];
@@ -641,6 +752,7 @@ class HaierProtocol : public AcProtocol {
       n = 2 + ctl;
     }
     sent_ = want;
+    sentKeys_ = keys;
     request(REQ_SET, HAIER_T_CONTROL, d, n, SET_SENDS, SET_REPEAT_MS, now);
   }
 
@@ -666,6 +778,8 @@ class HaierProtocol : public AcProtocol {
     sent_.vaneV = HAIER_VANE_V_CENTER;
     sent_.vaneH = HAIER_VANE_H_CENTER;
     sent_.selfClean = true;
+    sentKeys_ = 0;  // the self clean names no setting
+    wireSeq_ = 0;
     request(REQ_SET, HAIER_T_CONTROL, d, sizeof(d), SET_SENDS, SET_REPEAT_MS, now);
     cleanSend_ = CSEND_SENT;  // request() has written the frame; what the unit does after the clean is its own affair
   }
@@ -697,6 +811,14 @@ class HaierProtocol : public AcProtocol {
     everSent_ = true;
   }
 
+  // The set command on the wire failed. A newer value that waits is not failed; a queued mode or power command stands
+  // for both of them.
+  void failUnanswered() {
+    uint32_t newer = queuedKeys_;
+    if (newer & (keyBit(AK_MODE) | keyBit(AK_POWER))) newer |= keyBit(AK_MODE) | keyBit(AK_POWER);
+    failed_ |= sentKeys_ & ~newer;
+  }
+
   // All sends went unanswered.
   void giveUp() {
     active_ = false;
@@ -712,6 +834,7 @@ class HaierProtocol : public AcProtocol {
         if (phase_ == PH_FIRST_STATUS) phase_ = PH_VERSION;
         break;
       case REQ_SET:
+        failUnanswered();
         pollNow_ = true;  // find out what the unit did
         break;
     }
@@ -773,6 +896,7 @@ class HaierProtocol : public AcProtocol {
             phase_ = PH_READY;
           } else if (type == HAIER_T_INVALID && req_ == REQ_SET) {
             active_ = false;  // the command is dropped (smartair2_climate.cpp:66-70, hon_climate.cpp:363-368)
+            failUnanswered();
             pollNow_ = true;
           }
           return;
@@ -854,8 +978,13 @@ class HaierProtocol : public AcProtocol {
   int8_t fanModeFan_ = CF_MEDIUM;
   int8_t otherFan_ = CF_AUTO;
   bool outdoorSeen_ = false;
-  Pending pending_ = {-1, NAN, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, nullptr};
+  Pending pending_ = {-1, NAN, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   const char *lastError_ = "";  // in flash: the queued setting that was not sent, "" if there is nothing to report
+  uint32_t failed_ = 0;      // failedKeys()
+  uint32_t replaced_ = 0;    // replacedKeys()
+  uint32_t queuedKeys_ = 0;  // the keys of what is queued
+  uint32_t sentKeys_ = 0;    // the keys of the set command on the wire
+  uint16_t queuedSeq_ = 0, wireSeq_ = 0;  // the oldest command number (numbered()) queued and on the wire
   bool beeper_ = false;  // the beeper setting (hOn); kept across begin()
   ClimateState neutral_ = {};
   uint32_t rxFrames_ = 0, txFrames_ = 0;

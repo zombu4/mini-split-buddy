@@ -1,8 +1,8 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // acuart.cpp - serial link to the AC (hardware UART0 variants or software serial).
-#include "acuart.h"
-#include "config.h"
-#include "proto/protocol.h"
+#include "../../acuart.h"
+#include "../../config.h"
+#include "../../proto/protocol.h"
 #include <SoftwareSerial.h>
 
 static SoftwareSerial *soft = nullptr;
@@ -132,9 +132,8 @@ size_t acUartWrite(const uint8_t *buf, size_t len) {
 }
 
 void acUartFlush() {
-  if (!active) return;
-  if (useSoft) soft->flush();
-  else Serial.flush();
+  // Software serial write() returns after the last stop bit, and its flush() would discard the received bytes.
+  if (active && !useSoft) Serial.flush();
 }
 
 const char *acUartError() { return lastError; }

@@ -154,3 +154,8 @@ bool tzChoice(size_t i, std::string &rule, std::string &label) {
   label = z.label;
   return true;
 }
+
+void timeText(const struct tm &t, char (&out)[24]) {
+  snprintf_P(out, sizeof(out), PSTR("%04u-%02u-%02u %02u:%02u"), (t.tm_year + 1900) % 10000u, (t.tm_mon + 1) % 100u,
+             t.tm_mday % 100u, t.tm_hour % 100u, t.tm_min % 100u);
+}

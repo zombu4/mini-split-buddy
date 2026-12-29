@@ -1,5 +1,5 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Host-side test of src/imagecheck.cpp: raw and gzip update images, whole, cut short and damaged, the header checks
+// Host-side test of src/hal/esp8266/imagecheck.cpp: raw and gzip update images, whole, cut short and damaged, the header checks
 // and the read-back of a stored image from the flash stub. The images are written by make_images.py (which uses
 // tools/gzip_fw.py): test_imagecheck <raw> <gzip>. Build and run: sh test/native/run.sh
 #include "imagecheck.h"
@@ -72,6 +72,9 @@ static void headers(const Bytes &raw, const Bytes &gz) {
   b = gz;
   b[3] = 8;  // FNAME instead of FEXTRA, as other gzip tools write
   expect(imageHeaderError(b.data(), b.size(), MB, 0) != nullptr, "another tool's gzip refused");
+  b = gz;
+  b[13] = '4';  // the file of a 4 MB build (tools/gzip_fw.py)
+  expect(imageHeaderError(b.data(), b.size(), 4 * MB, 0) != nullptr, "the regular firmware refuses a 4 MB build's file");
   b = raw;
   b[0] = 0x00;
   expect(imageHeaderError(b.data(), b.size(), MB, 0) != nullptr, "not an image");

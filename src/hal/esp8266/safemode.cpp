@@ -1,6 +1,6 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // safemode.cpp - crash-loop counter in RTC user memory (survives resets, lost on power loss).
-#include "safemode.h"
+#include "../../safemode.h"
 #include <user_interface.h>
 
 static const uint32_t RTC_OFFSET = 96;       // in 4-byte blocks; eboot's command uses blocks 0..31

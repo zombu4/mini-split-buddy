@@ -2,6 +2,7 @@
 // protodetect.cpp - protocol detection (see protodetect.h).
 #include "protodetect.h"
 #include "acuart.h"
+#include "autoname.h"
 #include "bridge.h"
 #include "config.h"
 #include "proto/registry.h"
@@ -25,8 +26,8 @@ enum State : uint8_t { D_IDLE, D_LISTENING, D_PROBING, D_WAITING };
 // when its listening ended (nothing was sent), or with its probes cut off by such a client.
 enum Nothing : uint8_t { N_NONE, N_SEARCHED, N_HELD, N_CUT };
 State state = D_IDLE;
-bool probes = false;       // the running sweep may send probes
-bool probesOwed = false;   // a TCP bridge client kept probes the user asked for from going out; still searching
+bool probes = false;       // the running sweep sends probes also with a saved protocol (the user asked)
+bool probesOwed = false;   // a TCP bridge client kept probes from going out; still searching
 size_t idx = 0;            // position in LISTEN or PROBE
 uint8_t tries = 0;         // probes sent to the present candidate
 uint32_t since = 0;        // start of the present window
@@ -66,11 +67,11 @@ void found(ProtoId id) {
   watched = nullptr;
   listenOnlyAll(false);
   protoActivate(id);  // starts the module over, now allowed to transmit
-  if (cfg.protocol != id || cfg.proto_detected != 1) {
-    cfg.protocol = id;
-    cfg.proto_detected = 1;
-    configSave();
-  }
+  bool changed = cfg.protocol != id || cfg.proto_detected != 1;
+  cfg.protocol = id;
+  cfg.proto_detected = 1;
+  if (autoNameApply(cfg)) changed = true;  // the host name follows the protocol (autoname.h)
+  if (changed) configSaveOwn();
 }
 
 // The sweep is over without a match; how says what it could do (N_SEARCHED, N_HELD or N_CUT).
@@ -88,7 +89,6 @@ void failed(Nothing how) {
   }
   // Nothing is known: go on listening on the first line setting until the next sweep.
   state = D_WAITING;
-  probes = false;
   idx = 0;
   since = millis();
   activate(LISTEN_ORDER[0], true);
@@ -130,7 +130,8 @@ void listenFrom(size_t i) {
   // A receive-only wiring can ask nothing, and nothing is asked while a TCP bridge client owns the line: the sweep
   // ends after listening.
   const bool held = bridgeEnginePaused();
-  if (probes && acUartCanSend()) {
+  // With no saved protocol every sweep asks; a saved one is only listened for, unless the user asked.
+  if ((probes || !savedProtocol()) && acUartCanSend()) {
     if (!held) {
       probeFrom(0);
       return;

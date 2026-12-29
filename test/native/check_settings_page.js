@@ -2,13 +2,13 @@
 // web/settings.js with web/common.js, run on the host against a stub page and a stub dongle: it loads the settings
 // description test_settings.cpp wrote, edits fields, presses Save, restores backups and looks at what was posted and
 // shown.
-// Use: node check_settings_page.js <settings description file>
+// Use: node check_settings_page.js <settings description file> <directory of the unpacked pages (check_web.py)>
 "use strict";
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
-const web = (name) => fs.readFileSync(path.join(__dirname, "..", "..", "web", name), "utf8");
+const web = (name) => fs.readFileSync(path.join(process.argv[3], name), "utf8");
 const scripts = [web("common.js"), web("settings.js")];
 const description = fs.readFileSync(process.argv[2], "utf8");
 
@@ -48,7 +48,7 @@ const said = (e) => e.text + e.children.map((c) => " " + said(c)).join("");
 const wait = () => new Promise((resolve) => setImmediate(resolve));
 async function settle() { for (let i = 0; i < 20; i++) await wait(); }
 
-const IDS = ["form", "jump", "savebar", "savetext", "save", "undo", "msg", "banner", "dismiss", "restart", "safemode",
+const IDS = ["form", "savebar", "savetext", "save", "undo", "msg", "banner", "dismiss", "restart", "safemode",
   "reset", "restorefile", "confirm", "actmsg"];
 
 // One page: config is what GET /api/config gives, reply what a POST answers, edit changes the description.
@@ -72,6 +72,7 @@ async function open(config, reply, edit) {
     let status = 200;
     if (options && options.method === "POST") {
       posts.push(options.body);
+      if (reply.lost) return Promise.reject(new Error("connection lost"));
       sentTo.push(url);
       body = reply;
       status = reply.status || 200;
@@ -80,7 +81,7 @@ async function open(config, reply, edit) {
     }
     return Promise.resolve({ ok: status === 200, status, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ document, fetch, URLSearchParams });
+  const context = vm.createContext({ document, fetch, URLSearchParams, AbortController, setTimeout, clearTimeout });
   for (const s of scripts) vm.runInContext(s, context);
   await settle();
   const fire = (e, type, event) => (e.listeners[type] || []).forEach((f) => f(event));
@@ -169,16 +170,16 @@ async function saveChecks() {
   page.set("static_ip", false);
   expect((await page.save()) === null, "an address typed and hidden again is not a change");
 
-  // The AUX section is hidden as a whole for another protocol, and so is its link.
+  // The AUX section is hidden as a whole for another protocol.
   const aux = JSON.parse(description).fields.find((f) => f.name === "poll_ms");
   page = await open(config({ protocol: "1" }), { saved: true, reboot: false });
-  const link = () => page.fixed.jump.children.find((a) => a.href === "#g-aux");
-  expect(!link().hidden, "the AUX timing link shows with AUX");
+  expect(!page.byId("g-aux").hidden, "the AUX timing section shows with AUX");
   page.set("poll_ms", String(aux.min + 1));
   page.set("protocol", "2");
-  expect(link().hidden && page.byId("g-aux").hidden, "the link of a hidden section is hidden");
-  expect(page.fixed.jump.children.some((a) => a.href === "#maint" && !a.hidden), "the maintenance link");
+  expect(page.byId("g-aux").hidden, "another protocol hides the AUX timing section");
   expect(same(await page.save(), { protocol: "2" }), "a field of a hidden section is not sent");
+  page = await open(config({ protocol: "0" }), { saved: true, reboot: false });
+  expect(page.byId("g-aux").hidden, "no AUX timing while no protocol is settled");
 
   // After a save that restarts the dongle the page keeps a hidden edit as a pending change.
   page = await open(config({ bridge_enabled: 1, bridge_port: 2323 }), { saved: true, reboot: true });
@@ -236,6 +237,23 @@ async function resultChecks() {
     await page.click("confirmyes");
     expect(same(page.sentTo, [url]), button + " after the confirmation");
   }
+}
+
+// A save or restore that gets no answer may have been carried out.
+async function lostChecks() {
+  const text = "The dongle did not answer. It may have saved the change: reload to check.";
+  let page = await open(config(), { lost: true });
+  page.set("hostname", "other");
+  await page.save();
+  expect(said(page.fixed.msg).trim() === text && page.posts.length === 1, "a lost save says it may have been saved");
+  page = await open(config(), { lost: true });
+  await page.restore(config({ protocol: "2" }));
+  await page.click("confirmyes");
+  expect(said(page.fixed.msg).trim() === text, "a lost restore does not say it was not restored");
+  page = await open(config(), { lost: true });
+  await page.click("restart");
+  await page.click("confirmyes");
+  expect(said(page.fixed.actmsg).trim() === "The dongle did not answer. It may be restarting.", "a lost restart");
 }
 
 async function addressChecks() {
@@ -448,6 +466,7 @@ async function restoreChecks() {
 async function main() {
   await saveChecks();
   await resultChecks();
+  await lostChecks();
   await addressChecks();
   await restoreChecks();
   await zoneChecks();

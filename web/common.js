@@ -5,8 +5,20 @@ var MSB=(function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
 
+// No request waits longer than this (ms). "lost": no answer came, so a POST may or may not have been carried out. The
+// firmware upload of update.js does not go through here and has no limit.
+var WAIT=8000;
+function silent(){var e=new Error("The dongle did not answer.");e.lost=true;return e}
+function req(path,opt,read){
+  var a=new AbortController(),t=setTimeout(function(){a.abort()},WAIT);
+  opt.signal=a.signal;
+  return fetch(path,opt).then(read,function(){throw silent()}).then(
+    function(v){clearTimeout(t);return v},
+    function(e){clearTimeout(t);throw a.signal.aborted?silent():e});
+}
+
 function get(path){
-  return fetch(path,{cache:"no-store"}).then(function(r){
+  return req(path,{cache:"no-store"},function(r){
     if(!r.ok)throw new Error("The dongle answered "+r.status+".");
     return r.json();
   });
@@ -14,10 +26,11 @@ function get(path){
 // A POST that answers JSON; a refusal is an Error with the dongle's reason. An answer that is not JSON, such as the
 // login refusal, is named by its status.
 function post(path,body,type){
-  return fetch(path,{method:"POST",headers:type?{"Content-Type":type}:{},body:body}).then(function(r){
+  return req(path,{method:"POST",headers:type?{"Content-Type":type}:{},body:body},function(r){
     return r.json().then(
       function(j){if(!r.ok)throw new Error(j.error||("The dongle refused the request ("+r.status+")."));return j},
-      function(){throw new Error("The dongle answered "+r.status+".")});
+      // An accepted request whose answer does not arrive whole is as good as unanswered.
+      function(){if(r.ok)throw silent();throw new Error("The dongle answered "+r.status+".")});
   });
 }
 function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
@@ -61,11 +74,11 @@ function maintenance(why,warning){
       var msg=$("actmsg");say(msg,"");
       ask($("confirm"),{text:a.text+(warning?warning():""),yes:a.yes,no:a.no,back:button,run:function(){
         post(a.path).then(function(j){say(msg,a.done+(j.detail?" ("+j.detail+")":""),true)})
-          .catch(function(e){say(msg,why(e.message))});
+          .catch(function(e){say(msg,e.lost?"The dongle did not answer. It may be restarting.":why(e.message))});
       }});
     };
   });
 }
 
-return {$:$,get:get,post:post,el:el,say:say,ask:ask,maintenance:maintenance};
+return {$:$,req:req,get:get,post:post,el:el,say:say,ask:ask,maintenance:maintenance};
 })();

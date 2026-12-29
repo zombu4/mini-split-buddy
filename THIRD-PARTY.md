@@ -5,6 +5,9 @@ The files in `licenses/` are copies of the license files, or of the notice at th
 packages the build uses: `framework-arduinoespressif8266` 3.30102.0 and `toolchain-xtensa` 2.100300.220621 (PlatformIO)
 and `PubSubClient` 2.8 (`platformio.ini`). Paths below are relative to the framework package unless said otherwise.
 
+Everything up to the last section is about the ESP8266 images. The RTL8720CF image is built from other packages:
+see [RTL8720CF images](#rtl8720cf-images-libretiny).
+
 The list follows what the build script compiles or hands to the linker (`tools/platformio-build.py`) and what the
 sources include. Which object files end up in a particular image depends on the build.
 
@@ -67,7 +70,7 @@ Copyright lines found in those sources:
 
 ## SoftwareSerial (EspSoftwareSerial 8.0.1)
 
-`libraries/SoftwareSerial`, used by `src/acuart.cpp`. License: LGPL 2.1 or any later version (the source file headers;
+`libraries/SoftwareSerial`, used by `src/hal/esp8266/acuart.cpp`. License: LGPL 2.1 or any later version (the source file headers;
 `library.json` says `LGPL-2.1+`). Its `LICENSE` file is the same text as the core's:
 [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
 
@@ -105,3 +108,59 @@ Cunningham, Garmin International, Inc. (2017); The MINIX 3 Project (2017); Simon
 The build links `libstdc++`, `libm`, `libc` and `libgcc` from `toolchain-xtensa`. Its `package.json` declares
 `GPL-2.0-or-later`, and no license file was found in the package. The C++ headers state GPL version 3 or later with the
 GCC Runtime Library Exception 3.1; one such notice: [licenses/libstdc++-new-notice.txt](licenses/libstdc++-new-notice.txt).
+
+## RTL8720CF images (LibreTiny)
+
+A binary built with LibreTiny for the RTL8720CF (`[env:rtl8720cf]` in `platformio.ini`) carries the notices of this
+section. None of the ESP8266 sections above applies to it, except PubSubClient. The list follows the archives in the
+link map of the build.
+
+### LibreTiny
+
+Platform `libretiny` 1.14.0, <https://github.com/libretiny-eu/libretiny>. MIT License, Copyright (c) 2022 Kuba
+Szczodrzyński. Also from the same project: `library-uf2ota` 5.0.0 (the package holds no license file).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+### Realtek AmebaZ2 SDK
+
+Package `framework-realtek-ambz2` v2022.11.17, bundled by LibreTiny: sources and prebuilt libraries (among them
+`lib_wlan.a`, `lib_soc_is.a`, `lib_wps.a`). The package's `Realtek_Disclaimer-2019.pdf`, (c) Realtek 2019, says of
+Realtek's "reference designs" (it names software and development kits among what it covers):
+
+- Customers may use, copy and modify them only in connection with the development of end products that include
+  Realtek's products. No other license is granted.
+- They are provided "as is" and with all faults, without warranties, and Realtek is not liable for damages from their
+  use.
+- They may not be used in life-critical medical equipment without a special signed contract.
+
+The document does not mention redistribution of the prebuilt libraries or of binaries that contain them. Single source
+files in the package may carry their own notices.
+
+### Other parts in the image
+
+| Part | License as stated in the package | Copyright |
+|---|---|---|
+| LibreTiny Arduino libraries taken from the ESP32 core, among them `WebServer`, `FS`, `IPv6Address` | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | see the file headers, for example (c) 2014 Ivan Grokhotkov |
+| `framework-arduino-api` 2022.08.24 (`String`, `Print`, `Stream`, `IPAddress`) | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | (c) 2014 Arduino |
+| lwIP 2.1.3 (`library-lwip`), with its mDNS responder and SNTP | BSD (`COPYING`) | (c) 2001, 2002 Swedish Institute of Computer Science, and the file headers |
+| FreeRTOS kernel 10.0.1 (`library-freertos`, `library-freertos-port`) | MIT (file headers) | (C) 2017 Amazon.com, Inc. or its affiliates |
+| FlashDB 1.2.0 (`library-flashdb`; its flash abstraction layer) | Apache 2.0 (`LICENSE`), <http://www.apache.org/licenses/LICENSE-2.0> | see the package |
+| printf 6.1.0 (`library-printf`) | MIT (`LICENSE`) | (c) 2014 Marco Paland, (c) 2021 Eyal Rozenberg |
+| PubSubClient 2.8 | MIT, [text](licenses/PubSubClient-MIT.txt) | (c) 2008-2020 Nicholas O'Leary |
+| `libc` (newlib nano), `libm`, `libgcc`, `libnosys` | those of the `toolchain-gccarmnoneeabi` 1.100301.220327 package | see the toolchain |
+
+This section is not a complete set of release material: the license texts of lwIP, FreeRTOS, FlashDB, printf and the
+toolchain libraries are not copied into `licenses/`, and whether the LGPL parts may be linked together with the Realtek
+prebuilt libraries in a published binary has not been settled. Settle both before publishing an RTL8720CF image.

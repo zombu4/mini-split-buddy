@@ -1,6 +1,6 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // imagecheck.cpp - see imagecheck.h.
-#include "imagecheck.h"
+#include "../../imagecheck.h"
 #include <eboot_command.h>
 #include <flash_hal.h>
 
@@ -19,10 +19,18 @@ static uint32_t le32(const uint8_t *p) {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// The second letter of the gzip extra field's name. "M4" is the file of a 4 MB build: the regular 1 MB firmware
+// refuses it, so it cannot be installed over that firmware, which keeps no vault (vault.h).
+#if defined(MSB_LAYOUT_4M) || defined(MSB_TRANSITION)
+#define IS_LAYOUT_NAME(c) ((c) == 'S' || (c) == '4')
+#else
+#define IS_LAYOUT_NAME(c) ((c) == 'S')
+#endif
+
 // The fixed part of the gzip header gzip_fw.py writes (bytes 4..9, mtime, xfl and os, are not looked at).
 static bool gzHeaderOk(const uint8_t *h) {
   return h[0] == 0x1f && h[1] == 0x8b && h[2] == 8 && h[3] == 4 && h[10] == 16 && h[11] == 0 && h[12] == 'M' &&
-         h[13] == 'S' && h[14] == 12 && h[15] == 0;
+         IS_LAYOUT_NAME(h[13]) && h[14] == 12 && h[15] == 0;
 }
 
 static const char *const NOT_BUILD_GZIP = "not a gzip image written by the build; use firmware.bin.gz of the build";

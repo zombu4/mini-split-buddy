@@ -7,14 +7,7 @@
 // The last 16 KB of the 1 MB belong to the SDK (core_esp8266_main.cpp:468-469).
 #pragma once
 #include <Arduino.h>
-
-// UART wiring choices for the link to the AC indoor unit.
-enum UartMode : uint8_t {
-  UART_HW0 = 0,       // hardware UART0, TX GPIO1, RX GPIO3
-  UART_HW0_SWAP = 1,  // hardware UART0 swapped, TX GPIO15, RX GPIO13
-  UART_HW0_TX2 = 2,   // hardware UART0, TX GPIO2, RX GPIO3
-  UART_SOFT = 3,      // software serial on configurable pins
-};
+#include "hal/uart_mode.h"  // UartMode
 
 enum Parity : uint8_t { PAR_NONE = 0, PAR_EVEN = 1, PAR_ODD = 2 };
 
@@ -299,6 +292,13 @@ bool configLoad();            // false when defaults were used
 // no intact one.
 bool configMigrate(const uint8_t *raw, size_t len, Config &out);
 bool configSave();            // cfg to flash
+// The same for a change the firmware made itself (the detected protocol and the name it gives). After a factory reset
+// in the 4 MB build such a save leaves the vault marked as holding nothing the user set (vault.h).
+#ifdef MSB_LAYOUT_4M
+bool configSaveOwn();
+#else
+inline bool configSaveOwn() { return configSave(); }
+#endif
 // Records the day of a sent self clean in live and in the stored record, whose other settings stay as they are. False
 // if flash holds no intact record (nothing is written then) or the write failed; live has the day either way.
 bool configStoreCleanSentDay(Config &live, uint16_t day);
@@ -307,6 +307,16 @@ bool configStoreCleanArmedSince(Config &live, uint32_t since);
 // The stored record (an older one converted) without touching cfg; false if flash holds no intact one, and out
 // is then not to be used. Used where cfg holds the compiled defaults (BOOT_SAFE_DEFAULTS).
 bool configReadStored(Config &out);
+#ifdef MSB_LAYOUT_4M
+// The 4 MB layout's own two copies, and the two of the 1 MB layout; configReadStored() chooses among them and the
+// vault (vault.h).
+bool configReadPrimary(Config &out);
+bool configReadOld(Config &out);
+#elif defined(MSB_TRANSITION)
+// The record of the 4 MB layout's two copies. They are above 1 MB, so the caller raises the chip size (flashwide.h).
+// Nothing is written.
+bool configReadNew(Config &out);
+#endif
 bool configWrite(Config &c);  // header and CRC filled in, written to flash
 uint32_t configWriteCount();  // how many configWrite() calls (configSave included) succeeded since boot
 // Write defaults to flash and erase the other copy. False if either failed.

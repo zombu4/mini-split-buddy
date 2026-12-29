@@ -13,6 +13,9 @@
 #include "config.h"
 #include "proto/proto_tcl.h"
 #include "proto/tcl_frame.h"
+#include "pairs.h"
+#include "tpl_dump.h"
+#include <utility>
 #include <vector>
 
 uint32_t fake_ms = 1000;
@@ -196,8 +199,23 @@ static void testSet() {
   expect(!p.apply(c, err), "15 C refused");
   c.target = 32;
   expect(!p.apply(c, err), "32 C refused");
-  c.target = 16.5f;
-  expect(!p.apply(c, err), "half degrees refused");
+  // Whole degrees: a value between them (a system set to Fahrenheit sends 72 F as 22.22) is rounded first.
+  // The frame of the whole degree, then the same from the converted value.
+  for (const auto &v : {std::make_pair(22.0f, 22.2222f), std::make_pair(23.0f, 23.3333f)}) {
+    restart(HEAT24);
+    c.target = v.first;
+    expect(p.apply(c, err), "whole degree");
+    run();
+    const std::vector<uint8_t> whole = sent;
+    restart(HEAT24);
+    c.target = v.second;
+    expect(p.apply(c, err), "Fahrenheit value taken");
+    run();
+    expect(!whole.empty() && sent == whole, "sent as the whole degree");
+    sent.clear();
+  }
+  restart(HEAT24);
+  tplDumpModule(p);
   c.target = 24;  // what the unit is set to already
   expect(p.apply(c, err), "same set point accepted");
   run();
@@ -411,46 +429,81 @@ static bool reports(const char *lastError) {
   return strstr(ex.c_str(), (std::string("\"last_error\":\"") + lastError + "\"").c_str()) != nullptr;
 }
 
-// What a later command replaces or makes pointless is reported as last_error when the set frame is made.
+// midea-props-design.md, Addendum 18 and its resolutions (T1..T4): what a later command replaces or rules out is
+// named in replaced_keys and leaves no text; what only the unit's own state keeps out of a frame stays a last_error.
+struct Cmd {
+  const char *key, *value;
+};
+static bool give(const Cmd &c) {
+  AcProtocol &p = tclProtocol();
+  String err;
+  ClimateCommand n;
+  const std::string k = c.key, v = c.value;
+  if (k == "mode") n.mode = v == "off" ? CL_OFF : CL_COOL;
+  else if (k == "fan") n.fan = CF_LOW;
+  else if (k == "swing") n.swing = v == "off" ? CS_OFF : v == "vertical" ? CS_VERTICAL : CS_HORIZONTAL;
+  else return p.applyExtra(c.key, c.value, err);
+  return p.apply(n, err);
+}
+static std::vector<uint8_t> frameFor(const std::vector<Cmd> &cmds, const char *what) {
+  restart(HEAT24);
+  for (const Cmd &c : cmds) expect(give(c), what);
+  run();
+  std::vector<uint8_t> f = sent;
+  sent.clear();
+  return f;
+}
 static void testDropped() {
   AcProtocol &p = tclProtocol();
   String err, ex;
-  ClimateCommand off, low, swingV, swingOff;
+  ClimateCommand off, swingV;
   off.mode = CL_OFF;
-  low.fan = CF_LOW;
   swingV.swing = CS_VERTICAL;
-  swingOff.swing = CS_OFF;
+  struct Case {
+    const char *what;
+    std::vector<Cmd> cmds, stand;
+    uint32_t gone;
+  };
+  const std::vector<Case> cases = {
+      {"T1 fan step, then fan", {{"fan_step", "4"}, {"fan", "low"}}, {{"fan", "low"}}, keyBit(AK_FAN_STEP)},
+      {"T2 fan, then fan step", {{"fan", "low"}, {"fan_step", "4"}}, {{"fan_step", "4"}}, keyBit(AK_FAN)},
+      {"T3 display, off", {{"display", "on"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_DISPLAY)},
+      {"T3 fan step, off", {{"fan_step", "4"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_FAN_STEP)},
+      {"T3 fan, off", {{"fan", "low"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_FAN)},
+      {"T3 eco, off", {{"eco", "on"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_ECO)},
+      {"T3 sleep, off", {{"sleep", "on"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_SLEEP)},
+      {"T3 health, off", {{"health", "on"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_HEALTH)},
+      {"T3 comfort, off", {{"comfort", "on"}, {"mode", "off"}}, {{"mode", "off"}}, keyBit(AK_COMFORT)},
+      {"T4 vertical range, swing off", {{"swing", "vertical"}, {"vertical_swing_range", "2"}, {"swing", "off"}},
+       {{"swing", "off"}}, keyBit(AK_VERTICAL_SWING_RANGE)},
+      {"T4 horizontal range, swing off", {{"swing", "horizontal"}, {"horizontal_swing_range", "4"}, {"swing", "off"}},
+       {{"swing", "off"}}, keyBit(AK_HORIZONTAL_SWING_RANGE)},
+      {"Q5 fan step, fan, fan step", {{"fan_step", "4"}, {"fan", "low"}, {"fan_step", "4"}}, {{"fan_step", "4"}},
+       keyBit(AK_FAN)},
+  };
+  for (const Case &c : cases) {
+    const std::vector<uint8_t> want = frameFor(c.stand, c.what);
+    const std::vector<uint8_t> got = frameFor(c.cmds, c.what);
+    expect(got == want, c.what);
+    expect(p.failedKeys() == c.gone && p.replacedKeys() == c.gone, c.what);
+    p.extrasJson(ex);
+    expect(!strstr(ex.c_str(), "last_error"), c.what);
+  }
+  expect(give({"fan", "low"}) && p.replacedKeys() == 0, "a newer command clears it");
+
+  // Left out because of what the unit reports: a last_error, and no replacement.
+  restart(HEAT24);
+  expect(p.applyExtra("display", "on", err) && p.applyExtra("beeper", "off", err), "display, a later command");
+  feed(OFF);
+  run(3);
+  expect(reports("display not sent, unit off"), "display dropped");
+  expect(p.failedKeys() == keyBit(AK_DISPLAY) && p.replacedKeys() == 0, "display: not replaced");
+  sent.clear();
 
   restart(HEAT24);
   expect(p.applyExtra("display", "on", err) && p.apply(off, err), "display, then off");
-  expect(p.applyExtra("beeper", "off", err), "a later command of the same request");
   run();
-  expect(sentIs(SET_OFF) && reports("display not sent, unit off"), "display dropped");
-
-  restart(HEAT24);
-  expect(p.applyExtra("fan_step", "4", err) && p.apply(off, err), "fan step, then off");
-  run();
-  expect(reports("fan_step not sent, unit off"), "fan step dropped");
-  sent.clear();
-
-  restart(HEAT24);
-  expect(p.applyExtra("fan_step", "4", err) && p.apply(low, err), "fan step, then fan");
-  run();
-  expect(reports("fan_step not sent"), "fan step replaced");
-  sent.clear();
-
-  restart(HEAT24);
-  expect(p.apply(low, err) && p.applyExtra("fan_step", "4", err), "fan, then fan step");
-  run();
-  expect(reports("fan speed not sent"), "fan replaced");
-  sent.clear();
-
-  restart(HEAT24);
-  expect(p.apply(swingV, err) && p.applyExtra("vertical_swing_range", "2", err) && p.apply(swingOff, err),
-         "range, then swing off");
-  run();
-  expect(reports("vertical_swing_range not sent"), "range dropped");
-  sent.clear();
+  expect(sentIs(SET_OFF), "off without the display");
 
   // The display bit of a set frame is the one the unit reports, not an earlier request it did not follow.
   restart(HEAT24);  // display off
@@ -478,6 +531,230 @@ static void testDropped() {
   printf("  tcl capabilities: %u bytes\n", static_cast<unsigned>(j.size()));
 }
 
+// midea-props-design.md, Addendum 17 critique B1 and B3: busy() and failedKeys() of this module.
+static void testCommandKeys() {
+  AcProtocol &p = tclProtocol();
+  String err;
+  ClimateCommand cool, off, low;
+  cool.mode = CL_COOL;
+  cool.target = 22;
+  off.mode = CL_OFF;
+  low.fan = CF_LOW;
+
+  restart(HEAT24);
+  expect(!p.busy() && p.failedKeys() == 0, "keys: nothing at the start");
+  expect(p.apply(cool, err) && p.busy(), "keys: queued is busy");
+  run();
+  sent.clear();
+  expect(p.busy(), "keys: on the wire is busy");
+  feed(HEAT24);
+  run();
+  expect(!p.busy() && p.failedKeys() == 0, "keys: finished by the status");
+
+  restart(HEAT24);
+  expect(p.apply(cool, err), "keys: unanswered");
+  run();
+  for (int i = 0; i < 3; i++) after(1000);
+  expect(!p.busy() && p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_TARGET)), "keys: unanswered set names both");
+  expect(p.applyExtra("eco", "on", err) && p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_TARGET)),
+         "keys: another setting keeps them");
+  expect(p.apply(cool, err) && p.failedKeys() == 0, "keys: a newer command clears them");
+
+  restart(HEAT24);
+  expect(p.applyExtra("display", "on", err) && p.applyExtra("fan_step", "4", err) && p.apply(off, err), "keys: off");
+  run();
+  expect(p.failedKeys() == (keyBit(AK_DISPLAY) | keyBit(AK_FAN_STEP)), "keys: both settings of an off unit");
+
+  restart(HEAT24);
+  expect(p.apply(low, err) && p.applyExtra("fan_step", "4", err) && p.failedKeys() == keyBit(AK_FAN),
+         "keys: fan replaced by a step");
+  expect(p.apply(low, err) && p.failedKeys() == keyBit(AK_FAN_STEP), "keys: and the other way round");
+
+  restart(HEAT24);
+  expect(p.apply(cool, err), "keys: pause");
+  p.setPaused(true);
+  expect(!p.busy() && p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_TARGET)), "keys: dropped by the pause");
+  p.setPaused(false);
+
+  restart(HEAT24);
+  expect(p.apply(cool, err), "keys: link");
+  run();
+  sent.clear();
+  after(16000);
+  expect(!p.busy() && p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_TARGET)), "keys: dropped with the link");
+  p.end();
+}
+
+// Round 16 review V8: the frame's commands finish with its answer while newer ones wait.
+static void testStream() {
+  auto wait = [](uint32_t ms) { after(ms); };
+  AcProtocol &p = tclProtocol();
+  String err;
+  ClimateCommand a, b;
+  a.target = 22;
+  b.target = 23;
+  restart(HEAT24);
+  CommandSeq q;
+  q.start(300);
+  auto post = [&]() {
+    const uint16_t n = q.take();
+    p.numbered(n);
+    q.poll(&p);
+    return n;
+  };
+  expect(p.apply(a, err), "stream: first");
+  uint16_t before = post();
+  run();
+  for (int i = 0; i < 3; i++) {
+    expect(p.apply(i % 2 ? a : b, err), "stream: the next one while a frame is out");
+    const uint16_t newer = post();
+    expect(q.done != before, "stream: not finished before its answer");
+    feed(HEAT24);
+    p.loop();
+    q.poll(&p);
+    expect(p.busy() && q.done == before, "stream: finished while the next is queued");
+    before = newer;
+    wait(1000);
+  }
+  feed(HEAT24);
+  run();
+  q.poll(&p);
+  expect(!p.busy() && q.done == before, "stream: the last");
+  p.end();
+}
+
+// ---- The command sequence test (pairs.h).
+static bool giveItem(const PairItem &c) {
+  AcProtocol &p = tclProtocol();
+  String err;
+  ClimateCommand n;
+  const std::string &k = c.key, &v = c.value;
+  if (k == "mode")
+    n.mode = v == "off" ? CL_OFF : v == "auto" ? CL_AUTO : v == "cool" ? CL_COOL : v == "dry" ? CL_DRY
+             : v == "heat" ? CL_HEAT : CL_FAN;
+  else if (k == "fan")
+    n.fan = v == "auto" ? CF_AUTO : v == "low" ? CF_LOW : v == "medium" ? CF_MEDIUM : v == "high" ? CF_HIGH
+            : v == "turbo" ? CF_TURBO : CF_QUIET;
+  else if (k == "swing") n.swing = v == "off" ? CS_OFF : v == "vertical" ? CS_VERTICAL : v == "horizontal" ? CS_HORIZONTAL : CS_BOTH;
+  else if (k == "target") n.target = static_cast<float>(atof(v.c_str()));
+  else return p.applyExtra(c.key.c_str(), c.value.c_str(), err);
+  return p.apply(n, err);
+}
+// Whether the set frame f holds the value of c (tclBuildSet, src/proto/tcl_frame.cpp: the byte numbers of its
+// source, TCLAC tclac.cpp:319-641).
+static bool holds(const uint8_t *f, const PairItem &c) {
+  const std::string &k = c.key, &v = c.value;
+  const bool power = f[7] & 0x04, quiet = f[8] & 0x80, turbo = f[8] & 0x40;
+  static const uint8_t MODES[] = {8, 3, 2, 1, 7};  // auto, cool, dry, heat, fan
+  if (k == "mode") {
+    if (v == "off") return !power;
+    const int m = v == "auto" ? 0 : v == "cool" ? 1 : v == "dry" ? 2 : v == "heat" ? 3 : 4;
+    return power && (f[8] & 0x0F) == MODES[m];
+  }
+  static const uint8_t FANS[] = {0, 1, 3, 5, 6, 7};  // the set value of a status fan step
+  if (k == "fan") {
+    if (v == "turbo") return power && turbo;
+    if (v == "quiet") return power && quiet;
+    const int step = v == "auto" ? 0 : v == "low" ? 1 : v == "medium" ? 2 : 5;
+    return power && !turbo && !quiet && (f[10] & 0x07) == FANS[step];
+  }
+  if (k == "fan_step") return power && !turbo && !quiet && (f[10] & 0x07) == FANS[atoi(v.c_str())];
+  const bool swingV = f[10] & 0x38, swingH = f[11] & 0x08;
+  if (k == "swing") return swingV == (v == "vertical" || v == "both") && swingH == (v == "horizontal" || v == "both");
+  if (k == "target") return 31 - f[9] == atoi(v.c_str());
+  if (k == "vertical_louver") return (f[32] & 0x07) == atoi(v.c_str());
+  if (k == "horizontal_louver") return (f[33] & 0x07) == atoi(v.c_str());
+  if (k == "vertical_swing_range") return swingV && ((f[32] & 0x18) >> 3) == atoi(v.c_str());
+  if (k == "horizontal_swing_range") return swingH && ((f[33] & 0x38) >> 3) == atoi(v.c_str());
+  if (k == "beeper") return ((f[7] & 0x20) != 0) == (v == "on");
+  if (k == "display" && !power) return false;  // the frame of an off unit carries no display setting
+  const bool on = k == "eco" ? f[7] & 0x80 : k == "display" ? f[7] & 0x40 : k == "health" ? f[8] & 0x20
+                  : k == "comfort" ? f[8] & 0x10 : f[19] & 0x01;
+  return on == (v == "on");
+}
+static void testPairs() {
+  enum { COOL, FAN, HEAT, OFF };
+  static const PairCase CASES[] = {
+      // T1, T2: fan and fan_step are one setting, the newer one stands.
+      {COOL, "fan_step=1 fan=low", "fan_step", "fan_step"},
+      {COOL, "fan=low fan_step=1", "fan", "fan"},
+      {COOL, "fan_step=4 fan=quiet", "fan_step", "fan_step"},
+      {COOL, "fan=turbo fan_step=1", "fan", "fan"},
+      // T3: the frame of an off unit carries no fan speed, display, eco, sleep, health or comfort.
+      {COOL, "fan=low mode=off", "fan", "fan"},
+      {COOL, "mode=off fan=low", nullptr, nullptr},
+      {COOL, "fan_step=1 mode=off", "fan_step", "fan_step"},
+      {COOL, "mode=off fan_step=1", nullptr, nullptr},
+      {COOL, "display=off mode=off", "display", "display"},
+      {COOL, "mode=off display=off", nullptr, nullptr},
+      {COOL, "eco=on mode=off", "eco", "eco"},
+      {COOL, "mode=off eco=on", nullptr, nullptr},
+      {COOL, "sleep=on mode=off", "sleep", "sleep"},
+      {COOL, "health=on mode=off", "health", "health"},
+      {COOL, "comfort=on mode=off", "comfort", "comfort"},
+      {COOL, "eco=off mode=off", "", ""},
+      {COOL, "mode=off eco=off", "", ""},
+      {COOL, "beeper=on mode=off", "", ""},
+      // T4: a swing range needs the swing of its direction.
+      {COOL, "vertical_swing_range=2 swing=vertical", nullptr, "vertical_swing_range=2"},
+      {COOL, "swing=vertical vertical_swing_range=2", "", ""},
+      {COOL, "swing=vertical vertical_swing_range=2 swing=off", "vertical_swing_range", "vertical_swing_range"},
+      {COOL, "swing=both horizontal_swing_range=4 swing=vertical", "horizontal_swing_range", "horizontal_swing_range"},
+      {COOL, "vertical_louver=3 swing=off", "", ""},
+      // Own values taken back, three commands and fan first.
+      {COOL, "eco=on eco=off", "", ""},
+      {COOL, "fan=low fan_step=4 fan=high", "fan_step", "fan_step"},
+      {COOL, "fan=low mode=off mode=cool", "fan", "fan"},
+      {COOL, "fan=quiet sleep=on mode=off", "fan sleep", "fan sleep"},
+  };
+  // The recorded heat status with the mode byte of another state (byte 7: power 0x10, display 0x20 as recorded;
+  // status modes 1 cool, 2 fan, 4 heat), its check byte made again.
+  const struct { const char *name; uint8_t byte; } STATES[] = {
+      {"tcl cool", 0x11}, {"tcl fan", 0x12}, {"tcl heat", 0x14}, {"tcl off", 0x00}};
+  int runs = 0, broken = 0;
+  for (const PairCase &pc : CASES) {
+    const auto &st = STATES[pc.state];
+    std::vector<uint8_t> status = hx(HEAT24);
+    status[7] = st.byte;
+    status.back() = tclXor(status.data(), status.size() - 1);
+    TclSettings have;
+    float room, outdoor;
+    expect(tclParseStatus(status.data(), status.size(), have, room, outdoor), "pairs: status");
+    uint8_t present[TCL_SET_LEN];
+    runs++;
+    broken += pairCheck(st.name, pc, false, [&](const PairSeq &s) {
+      AcProtocol &p = tclProtocol();
+      PairOutcome o;
+      String err;
+      p.applyExtra("beeper", "off", err);
+      p.end();
+      fromAc.clear();
+      p.setListenOnly(false);
+      p.begin();
+      run();
+      fromAc = status;
+      run();
+      sent.clear();
+      pairGive(o, s, giveItem);
+      if (!o.accepted) return o;
+      run();
+      // No set frame: the unit keeps what it has, with the beeper as chosen.
+      TclSettings unchanged = have;
+      for (const PairItem &c : s)
+        if (c.key == "beeper") unchanged.beeper = c.value == "on";
+      tclBuildSet(unchanged, present);
+      const uint8_t *f = sent.size() == TCL_SET_LEN ? sent.data() : present;
+      for (const PairItem &c : s) o.carried.push_back(holds(f, c));
+      o.failed = p.failedKeys();
+      o.replaced = p.replacedKeys();
+      return o;
+    });
+  }
+  printf("tcl sequences: %d run, %d rules broken\n", runs, broken);
+  expect(broken == 0 && runs <= 40, "sequences: every loss is named, within the test budget");
+  tclProtocol().end();
+}
+
 int main() {
   testDropped();
   testFrames();
@@ -485,6 +762,9 @@ int main() {
   testLink();
   testReceiveOnly();
   testMoreSettings();
+  testCommandKeys();
+  testStream();
+  testPairs();
   printf("tcl: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

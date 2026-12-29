@@ -55,6 +55,12 @@ int parseSwitch(const char *v) {
 
 const char *jsonBool(bool b) { return b ? "true" : "false"; }
 
+// RestoreSnap::data of this module: the set state of the small status (AUX_SPEC.md 3.3).
+enum SnapAt : uint8_t { SN_MODE, SN_TARGET, SN_FAN, SN_FLAGS, SN_VLOUVER, SN_POWLIM };
+const uint8_t SNAP_TURBO = 0x01, SNAP_MUTE = 0x02, SNAP_SLEEP = 0x04, SNAP_HEALTH = 0x08, SNAP_MILDEW = 0x10,
+              SNAP_DISPLAY = 0x20, SNAP_FAHRENHEIT = 0x40, SNAP_HSWING = 0x80;
+const uint8_t SNAP_NO_POWLIM = 0xFF;  // else the percent, with 0x80 while the limit is on
+
 class AuxProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_AUX; }
@@ -70,6 +76,11 @@ class AuxProtocol : public AcProtocol {
   void loop() override { auxLoop(); }
 
   bool linkUp() const override { return auxLinkUp(); }
+  bool busy() const override { return auxBusy(); }
+  void numbered(uint16_t seq) override { auxNumbered(seq); }
+  uint16_t unfinished() const override { return auxUnfinished(); }
+  uint32_t failedKeys() const override { return auxFailedKeys(); }
+  uint32_t replacedKeys() const override { return auxReplacedKeys(); }
 
   // Built from the engine's state on every call, so it is never older than the last decoded frame.
   const ClimateState &state() const override {
@@ -106,12 +117,87 @@ class AuxProtocol : public AcProtocol {
 
   // Only with the unit off (AUX_SPEC.md 4.4, CLEAN row: allowed only when power is off); the engine checks that
   // again when it builds the set frame.
+  int8_t selfCleanRunning() const override {
+    const AcState &s = auxState();
+    if (!auxLinkUp() || !s.small_valid) return -1;
+    return s.clean && !s.power ? 1 : 0;  // the clean bit with power off (AUX_SPEC.md 3.3)
+  }
+  bool restoreSupported() const override { return auxRestoreEnabled; }
+  bool cleanNeedsOff() const override { return true; }
+  // The Della unit's clean took 63.1 to 63.9 minutes (.claude/scope/measured.md 2026-12-28): an end before 60 minutes
+  // means it was stopped, and none by 95 minutes is given up.
+  void cleanDuration(uint32_t &minS, uint32_t &maxS) const override {
+    minS = 60 * 60;
+    maxS = 95 * 60;
+  }
+  // Minutes since the last IR command, body byte 4 bits 0-5 (AUX_SPEC.md 3.3; auxproto.md:905: commands of a dongle
+  // do not reset it).
+  int16_t remoteMinutes() const override {
+    const AcState &s = auxState();
+    return s.small_valid ? static_cast<int16_t>(s.small_body[4] & 0x3F) : -1;
+  }
+
+  bool restoreSnapshot(RestoreSnap &out) const override {
+    const AcState &s = auxState();
+    ClMode mode = CL_OFF;
+    if (!auxLinkUp() || !s.small_valid || !s.power || !mapMode(s, mode)) return false;
+    out = RestoreSnap{};
+    out.proto = PROTO_AUX;
+    out.mode = static_cast<int8_t>(mode);
+    out.data[SN_MODE] = s.mode;
+    out.data[SN_TARGET] = static_cast<uint8_t>(lroundf(s.setpoint * 2.0f));
+    out.data[SN_FAN] = s.fan;
+    out.data[SN_FLAGS] = static_cast<uint8_t>((s.turbo ? SNAP_TURBO : 0) | (s.mute ? SNAP_MUTE : 0) |
+                                              (s.sleep ? SNAP_SLEEP : 0) | (s.health ? SNAP_HEALTH : 0) |
+                                              (s.mildew ? SNAP_MILDEW : 0) | (s.display ? SNAP_DISPLAY : 0) |
+                                              (s.fahrenheit ? SNAP_FAHRENHEIT : 0) |
+                                              (s.hlouver == 0x00 ? SNAP_HSWING : 0));
+    out.data[SN_VLOUVER] = s.vlouver;
+    out.data[SN_POWLIM] = s.big_valid && s.inverter
+                              ? static_cast<uint8_t>((s.powlim_val & 0x7F) | (s.powlim_on ? 0x80 : 0))
+                              : SNAP_NO_POWLIM;
+    return true;
+  }
+
+  // One set command with every setting, under the engine's own rules (auxQueueCommand).
+  bool restoreApply(const RestoreSnap &snap, String &err) override {
+    if (snap.proto != PROTO_AUX) { err = F("bad snapshot"); return false; }
+    const uint8_t f = snap.data[SN_FLAGS];
+    AcCommand a;
+    a.power = 1;
+    a.mode = snap.data[SN_MODE];
+    const float target = snap.data[SN_TARGET] / 2.0f;
+    if (snap.data[SN_MODE] != MODE_FAN && target >= 16 && target <= 32) a.setpoint = target;
+    // Every setting is set, whatever the status says after the clean (the Della unit reads mildew off then,
+    // .claude/scope/measured.md 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
+    const uint8_t fan = snap.data[SN_FAN];
+    if (fan == FAN_AUTO || fan == FAN_LOW || fan == FAN_MEDIUM || fan == FAN_HIGH) a.fan = fan;
+    a.turbo = (f & SNAP_TURBO) ? 1 : 0;
+    a.mute = (f & SNAP_MUTE) ? 1 : 0;
+    a.sleep = (f & SNAP_SLEEP) ? 1 : 0;
+    a.health = (f & SNAP_HEALTH) ? 1 : 0;
+    a.mildew = (f & SNAP_MILDEW) ? 1 : 0;
+    a.display = (f & SNAP_DISPLAY) ? 1 : 0;
+    a.fahrenheit = (f & SNAP_FAHRENHEIT) ? 1 : 0;
+    a.hswing = (f & SNAP_HSWING) ? 1 : 0;
+    if (snap.data[SN_VLOUVER] <= 7 && snap.data[SN_VLOUVER] != 6) a.vlouver = snap.data[SN_VLOUVER];
+    const uint8_t limit = snap.data[SN_POWLIM];
+    // The engine refuses the whole command for a power limit before a big status says inverter (after a restart).
+    const AcState &now = auxState();
+    if (now.big_valid && now.inverter && limit != SNAP_NO_POWLIM && (limit & 0x7F) >= 30 && (limit & 0x7F) <= 100) {
+      a.powlim_on = (limit & 0x80) ? 1 : 0;
+      a.powlim_val = limit & 0x7F;
+    }
+    return auxQueueCommand(a, err);
+  }
+
   bool startSelfClean(String &err) override {
     const AcState &s = auxState();
     if (!auxLinkUp() || !s.small_valid) { err = F("no status from the unit"); return false; }
     if (s.power) { err = F("self clean only while the unit is off"); return false; }
     AcCommand a;
     a.clean = 1;
+    a.scheduled = true;
     return auxQueueCommand(a, err);
   }
   CleanSend selfCleanOutcome() const override { return auxCleanOutcome(); }
@@ -149,7 +235,9 @@ class AuxProtocol : public AcProtocol {
       case CF_QUIET: a.mute = 1; break;
       default: err = F("bad fan"); return false;
     }
+    a.byFan = c.fan == CF_TURBO ? AK_TURBO : c.fan == CF_QUIET ? AK_MUTE : 0;
     if (c.swing != -1) {
+      a.bySwing = true;
       // AUX_SPEC.md 4.4 (swing rows): a fixed vertical position is kept when vertical swing is not wanted,
       // and 7 (stop) is sent if it was swinging.
       const AcState &s = auxPendingState();
@@ -260,5 +348,8 @@ class AuxProtocol : public AcProtocol {
 AuxProtocol instance;
 
 }  // namespace
+
+// On since the logged clean of the Della unit (.claude/scope/measured.md 2026-12-28).
+bool auxRestoreEnabled = true;
 
 AcProtocol &auxProtocol() { return instance; }

@@ -1,36 +1,36 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // web.cpp - web UI and JSON API (see web.h for the routes).
 #include "web.h"
+#include "boot.h"
+#include "upload.h"
 #include "acaux.h"
 #include "apiv1.h"
 #include "acuart.h"
 #include "bridge.h"
 #include "cleansched.h"
+#include "tzrule.h"
 #include "config.h"
 #include "diag.h"
-#include "imagecheck.h"
 #include "mqtt.h"
 #include "netmgr.h"
 #include "protodetect.h"
 #include "proto/registry.h"
 #include "settings.h"
 #include "version.h"
+#ifdef MSB_LAYOUT_4M
+#include "vault.h"
+#endif
 #include "web_assets.h"  // generated from web/ by tools/web_embed.py
-#include <ESP8266WebServer.h>
-#include <ESP8266WiFi.h>
-#include <Updater.h>
-#include <eboot_command.h>
+#include "hal/http.h"
+#include "hal/station.h"
+#include "hal/sys.h"
+#include "hal/wallclock.h"
+#include "hal/wifi.h"
 #include <memory>
 #include <time.h>
 
 BootMode gBootMode = BOOT_NORMAL;
-static ESP8266WebServer server(80);
-static String updateError;
-static bool updateStarted = false;  // Update.begin succeeded for this request
-static bool updateStaged = false;   // the image is stored, checked and handed to eboot
-static bool updateFirstChunk = false;
-static uint32_t updateStart = 0;    // flash address the upload is stored at
-static ImageCheck updateCheck;
+static hal::http::Server server(80);
 
 // ---------------------------------------------------------------- small helpers
 // A POST that names an Origin other than the address it was sent to comes from another site's page in a browser that
@@ -150,20 +150,46 @@ static const char *swingName(const AcState &s) {
   return "off";
 }
 
+// Members of stateJson(): head is ,"name": and each helper appends it with its value. One function each keeps the
+// String temporaries out of the many places that add a member.
+static void addBool(String &j, const char *head, bool v) {
+  j += head;
+  j += v ? "true" : "false";
+}
+static void addInt(String &j, const char *head, long v) {
+  j += head;
+  j += String(v);
+}
+static void addCount(String &j, const char *head, unsigned long v) {
+  j += head;
+  j += String(v);
+}
+static void addTenths(String &j, const char *head, float v) {
+  j += head;
+  j += String(v, 1);
+}
+// v is put between quotes as it is.
+static void addText(String &j, const char *head, const char *v) {
+  j += head;
+  j += '"';
+  j += v;
+  j += '"';
+}
+
 // The keys of firmware 1.0.2 that have a meaning for every protocol, filled from the neutral state.
 static void neutralLegacyKeys(String &j, const ClimateState &c) {
   if (!c.valid) return;
   const char *mode = apiModeName(c.mode);
-  j += ",\"power\":" + String(c.mode != CL_OFF ? "true" : "false");
-  j += ",\"mode\":\"" + String(mode) + "\"";
-  j += ",\"hvac_mode\":\"" + String(mode) + "\"";
-  if (!isnan(c.target)) j += ",\"setpoint\":" + String(c.target, 1);
-  j += ",\"fan\":\"" + String(apiFanName(c.fan)) + "\"";
-  j += ",\"fan_mode\":\"" + String(apiFanName(c.fan)) + "\"";
-  j += ",\"swing\":\"" + String(apiSwingName(c.swing)) + "\"";
-  if (!isnan(c.room)) j += ",\"ambient\":" + String(c.room, 1);
-  if (!isnan(c.outdoor)) j += ",\"t_outdoor\":" + String(c.outdoor, 1);
-  j += ",\"error_byte\":" + String(c.error);
+  addBool(j, ",\"power\":", c.mode != CL_OFF);
+  addText(j, ",\"mode\":", mode);
+  addText(j, ",\"hvac_mode\":", mode);
+  if (!isnan(c.target)) addTenths(j, ",\"setpoint\":", c.target);
+  addText(j, ",\"fan\":", apiFanName(c.fan));
+  addText(j, ",\"fan_mode\":", apiFanName(c.fan));
+  addText(j, ",\"swing\":", apiSwingName(c.swing));
+  if (!isnan(c.room)) addTenths(j, ",\"ambient\":", c.room);
+  if (!isnan(c.outdoor)) addTenths(j, ",\"t_outdoor\":", c.outdoor);
+  addCount(j, ",\"error_byte\":", c.error);
 }
 
 String stateJson() {
@@ -173,87 +199,99 @@ String stateJson() {
   const bool aux = p && p->id() == PROTO_AUX;
   uint32_t now = millis();
   String j;
-  j.reserve(1700);
+  j.reserve(1750);
   j = F("{\"fw\":\"" FW_VERSION "\"");
-  j += ",\"hostname\":\"" + jsonEsc(cfg.hostname) + "\"";
-  j += ",\"uptime_s\":" + String(now / 1000);
+  addText(j, ",\"hostname\":", jsonEsc(cfg.hostname).c_str());
+  addCount(j, ",\"uptime_s\":", now / 1000);
   // Local time from NTP and the time zone (netmgr.cpp); null until the clock has been set.
-  const time_t t_now = time(nullptr);
-  char when[20] = "";
-  if (t_now > 1600000000) strftime(when, sizeof(when), "%Y-%m-%d %H:%M", localtime(&t_now));
-  j += ",\"time\":" + (when[0] ? "\"" + String(when) + "\"" : String(F("null")));
-  j += ",\"boot_mode\":\"" + String(gBootMode == BOOT_NORMAL ? "normal" : gBootMode == BOOT_SAFE ? "safe" : "safe_defaults") + "\"";
-  if (gBootMode != BOOT_NORMAL) j += ",\"crash_count\":" + String(safeModeCrashCount());  // what led to safe mode
-  j += ",\"reset_reason\":\"" + String(resetReasonText()) + "\"";
-  j += ",\"prev\":" + diagPrevJson();
-  j += ",\"prev_text\":\"" + jsonEsc(diagPrevText().c_str()) + "\"";
-  j += ",\"wifi_disconnects\":" + String(diagDisconnects());
-  j += ",\"free_heap\":" + String(ESP.getFreeHeap());
-  j += ",\"wifi\":\"" + jsonEsc(netStatusText().c_str()) + "\"";
-  j += ",\"rssi\":" + String(WiFi.RSSI());
-  j += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
-  j += ",\"mqtt\":" + String(mqttConnected() ? "true" : "false");
-  j += ",\"uart\":\"" + jsonEsc(acUartDescribe().c_str()) + "\"";
-  j += ",\"uart_error\":\"" + jsonEsc(acUartError()) + "\"";
-  j += ",\"detect\":\"" + jsonEsc(detectStatus().c_str()) + "\"";
+  const time_t t_now = hal::wallclock::now();
+  char when[24] = "";
+  if (t_now > 1600000000) timeText(*localtime(&t_now), when);
+  if (when[0]) addText(j, ",\"time\":", when);
+  else j += F(",\"time\":null");
+  addText(j, ",\"boot_mode\":", gBootMode == BOOT_NORMAL ? "normal" : gBootMode == BOOT_SAFE ? "safe" : "safe_defaults");
+  if (gBootMode != BOOT_NORMAL) addCount(j, ",\"crash_count\":", safeModeCrashCount());  // what led to safe mode
+  addText(j, ",\"reset_reason\":", String(resetReasonText()).c_str());
+  j += ",\"prev\":";
+  j += diagPrevJson();
+  addText(j, ",\"prev_text\":", jsonEsc(diagPrevText().c_str()).c_str());
+  addCount(j, ",\"wifi_disconnects\":", diagDisconnects());
+  addCount(j, ",\"free_heap\":", hal::sys::freeHeap());
+  addText(j, ",\"wifi\":", jsonEsc(netStatusText().c_str()).c_str());
+  addInt(j, ",\"rssi\":", hal::station::rssi());
+  addText(j, ",\"ip\":", hal::station::localIpText().c_str());
+  addBool(j, ",\"mqtt\":", mqttConnected());
+  addText(j, ",\"uart\":", jsonEsc(acUartDescribe().c_str()).c_str());
+  addText(j, ",\"uart_error\":", jsonEsc(acUartError()).c_str());
+  addText(j, ",\"detect\":", jsonEsc(detectStatus().c_str()).c_str());
   const std::string ignored = settingsIgnoredPins(cfg);  // LED or button pins the UART wiring takes over
-  if (!ignored.empty()) j += ",\"pins_ignored\":\"" + jsonEsc(ignored.c_str()) + "\"";
+  if (!ignored.empty()) addText(j, ",\"pins_ignored\":", jsonEsc(ignored.c_str()).c_str());
   if (!p) j += F(",\"error\":\"no protocol active\"");
-  j += ",\"protocol\":" + (p ? "\"" + String(p->name()) + "\"" : String(F("null")));
-  j += ",\"climate\":" + climateJson();
-  j += ",\"self_clean_schedule\":" + String(cleanScheduler().json(cfg, t_now, p).c_str());
-  j += ",\"link\":" + String(p && p->linkUp() ? "true" : "false");
+  if (p) addText(j, ",\"protocol\":", p->name());
+  else j += F(",\"protocol\":null");
+  j += ",\"climate\":";
+  j += climateJson();
+  j += ",\"self_clean_schedule\":";
+  j += cleanScheduler().json(cfg, t_now, p).c_str();
+  addBool(j, ",\"link\":", p && p->linkUp());
   if (p && !aux) neutralLegacyKeys(j, p->state());
-  j += ",\"last_ping_ago_ms\":" + String(auxLastPingMs() ? now - auxLastPingMs() : 0);
-  j += ",\"engine_paused\":" + String(bridgeEnginePaused() ? "true" : "false");
-  j += ",\"bridge_client\":\"" + bridgeClientIp() + "\"";
-  j += ",\"bridge_dropped\":" + String(bridgeBytesDropped());
-  j += ",\"small_valid\":" + String(aux && s.small_valid ? "true" : "false");
+  addCount(j, ",\"last_ping_ago_ms\":", auxLastPingMs() ? now - auxLastPingMs() : 0);
+  addBool(j, ",\"engine_paused\":", bridgeEnginePaused());
+  addText(j, ",\"bridge_client\":", bridgeClientIp().c_str());
+  addCount(j, ",\"bridge_dropped\":", bridgeBytesDropped());
+  addBool(j, ",\"small_valid\":", aux && s.small_valid);
   if (aux && s.small_valid) {
-    j += ",\"small_age_s\":" + String((now - s.small_ms) / 1000);
-    j += ",\"power\":" + String(s.power ? "true" : "false");
-    j += ",\"mode\":\"" + String(modeName(s.mode)) + "\"";
-    j += ",\"hvac_mode\":\"" + String(s.power ? modeName(s.mode) : "off") + "\"";
-    j += ",\"setpoint\":" + String(s.setpoint, 1);
-    j += ",\"fan\":\"" + String(fanName(s.fan)) + "\"";
-    j += ",\"fan_mode\":\"" + String(fanModeName(s)) + "\"";
-    j += ",\"turbo\":" + String(s.turbo ? "true" : "false");
-    j += ",\"mute\":" + String(s.mute ? "true" : "false");
-    j += ",\"sleep\":" + String(s.sleep ? "true" : "false");
-    j += ",\"fahrenheit\":" + String(s.fahrenheit ? "true" : "false");
-    j += ",\"vertical_louver\":" + String(s.vlouver);
-    j += ",\"horizontal_louver\":" + String(s.hlouver);
-    j += ",\"swing\":\"" + String(swingName(s)) + "\"";
-    j += ",\"health\":" + String(s.health ? "true" : "false");
-    j += ",\"health_status\":" + String(s.health_status ? "true" : "false");
-    j += ",\"clean\":" + String(s.clean ? "true" : "false");
-    j += ",\"display\":" + String(s.display ? "true" : "false");
-    j += ",\"mildew\":" + String(s.mildew ? "true" : "false");
-    j += ",\"power_limit\":" + String(s.powlim_on ? "true" : "false");
-    j += ",\"power_limit_value\":" + String(s.powlim_val);
-    j += ",\"small_raw\":\"" + hex(s.small_body, 15) + "\"";
+    addCount(j, ",\"small_age_s\":", (now - s.small_ms) / 1000);
+    addBool(j, ",\"power\":", s.power);
+    addText(j, ",\"mode\":", modeName(s.mode));
+    addText(j, ",\"hvac_mode\":", s.power ? modeName(s.mode) : "off");
+    addTenths(j, ",\"setpoint\":", s.setpoint);
+    addText(j, ",\"fan\":", fanName(s.fan));
+    addText(j, ",\"fan_mode\":", fanModeName(s));
+    addBool(j, ",\"turbo\":", s.turbo);
+    addBool(j, ",\"mute\":", s.mute);
+    addBool(j, ",\"sleep\":", s.sleep);
+    addBool(j, ",\"fahrenheit\":", s.fahrenheit);
+    addCount(j, ",\"vertical_louver\":", s.vlouver);
+    addCount(j, ",\"horizontal_louver\":", s.hlouver);
+    addText(j, ",\"swing\":", swingName(s));
+    addBool(j, ",\"health\":", s.health);
+    addBool(j, ",\"health_status\":", s.health_status);
+    addBool(j, ",\"clean\":", s.clean);
+    addBool(j, ",\"display\":", s.display);
+    addBool(j, ",\"mildew\":", s.mildew);
+    addBool(j, ",\"power_limit\":", s.powlim_on);
+    addCount(j, ",\"power_limit_value\":", s.powlim_val);
+    addText(j, ",\"small_raw\":", hex(s.small_body, 15).c_str());
   }
-  j += ",\"big_valid\":" + String(aux && s.big_valid ? "true" : "false");
+  addBool(j, ",\"big_valid\":", aux && s.big_valid);
   if (aux && s.big_valid) {
-    j += ",\"big_age_s\":" + String((now - s.big_ms) / 1000);
-    j += ",\"inverter\":" + String(s.inverter ? "true" : "false");
-    j += ",\"ambient\":" + String(s.ambient, 1);
-    j += ",\"t_inbound\":" + String(s.t_inbound);
-    j += ",\"t_outdoor\":" + String(s.t_outdoor);
-    j += ",\"t_outbound\":" + String(s.t_outbound);
-    j += ",\"t_compressor\":" + String(s.t_compressor);
-    j += ",\"inverter_power\":" + String(s.inverter_power);
-    j += ",\"real_fan\":" + String(s.real_fan);
-    j += ",\"defrost\":" + String(s.defrost ? "true" : "false");
-    j += ",\"error_byte\":" + String(s.error_byte);
-    j += ",\"big_raw\":\"" + hex(s.big_body, s.big_len) + "\"";
+    addCount(j, ",\"big_age_s\":", (now - s.big_ms) / 1000);
+    addBool(j, ",\"inverter\":", s.inverter);
+    addTenths(j, ",\"ambient\":", s.ambient);
+    addInt(j, ",\"t_inbound\":", s.t_inbound);
+    addInt(j, ",\"t_outdoor\":", s.t_outdoor);
+    addInt(j, ",\"t_outbound\":", s.t_outbound);
+    addInt(j, ",\"t_compressor\":", s.t_compressor);
+    addCount(j, ",\"inverter_power\":", s.inverter_power);
+    addCount(j, ",\"real_fan\":", s.real_fan);
+    addBool(j, ",\"defrost\":", s.defrost);
+    addCount(j, ",\"error_byte\":", s.error_byte);
+    addText(j, ",\"big_raw\":", hex(s.big_body, s.big_len).c_str());
   }
-  j += ",\"stats\":{\"rx_frames\":" + String(t.rx_frames) + ",\"rx_crc_errors\":" + String(t.rx_crc_errors) +
-       ",\"rx_timeouts\":" + String(t.rx_timeouts) + ",\"rx_junk_bytes\":" + String(t.rx_junk_bytes) +
-       ",\"tx_frames\":" + String(t.tx_frames) + ",\"pings\":" + String(t.pings) + ",\"poll_ok\":" + String(t.poll_ok) +
-       ",\"poll_timeouts\":" + String(t.poll_timeouts) + ",\"cmd_ok\":" + String(t.cmd_ok) +
-       ",\"cmd_failed\":" + String(t.cmd_failed) + ",\"bridge_to_ac\":" + String(bridgeBytesToAc()) +
-       ",\"bridge_from_ac\":" + String(bridgeBytesFromAc()) + "}}";
+  addCount(j, ",\"stats\":{\"rx_frames\":", t.rx_frames);
+  addCount(j, ",\"rx_crc_errors\":", t.rx_crc_errors);
+  addCount(j, ",\"rx_timeouts\":", t.rx_timeouts);
+  addCount(j, ",\"rx_junk_bytes\":", t.rx_junk_bytes);
+  addCount(j, ",\"tx_frames\":", t.tx_frames);
+  addCount(j, ",\"pings\":", t.pings);
+  addCount(j, ",\"poll_ok\":", t.poll_ok);
+  addCount(j, ",\"poll_timeouts\":", t.poll_timeouts);
+  addCount(j, ",\"cmd_ok\":", t.cmd_ok);
+  addCount(j, ",\"cmd_failed\":", t.cmd_failed);
+  addCount(j, ",\"bridge_to_ac\":", bridgeBytesToAc());
+  addCount(j, ",\"bridge_from_ac\":", bridgeBytesFromAc());
+  j += "}}";
   return j;
 }
 
@@ -294,19 +332,22 @@ bool parseCommandField(const String &keyIn, const String &valIn, AcCommand &c, S
     else if (v == "low") c.fan = FAN_LOW;
     else if (v == "medium") c.fan = FAN_MEDIUM;
     else if (v == "high") c.fan = FAN_HIGH;
-    else if (v == "turbo") c.turbo = 1;
-    else if (v == "mute" || v == "quiet") c.mute = 1;
+    else if (v == "turbo") { c.turbo = 1; c.byFan = AK_TURBO; }
+    else if (v == "mute" || v == "quiet") { c.mute = 1; c.byFan = AK_MUTE; }
     else { err = F("bad fan"); return false; }
     return true;
   }
   if (key == "swing") {
     // aux.h:3267-3306: keep a fixed vertical position when vertical swing stops, 7 (stop) if it was swinging.
     int8_t keepV = (s.small_valid && s.vlouver != 0) ? s.vlouver : 7;
+    const int8_t louver = c.vlouver;  // given before it in the same command
+    c.bySwing = true;
     if (v == "off") { c.hswing = 0; c.vlouver = keepV; }
     else if (v == "both") { c.hswing = 1; c.vlouver = 0; }
     else if (v == "vertical") { c.hswing = 0; c.vlouver = 0; }
     else if (v == "horizontal") { c.hswing = 1; c.vlouver = keepV; }
     else { err = F("bad swing"); return false; }
+    if (louver >= 0 && louver != c.vlouver) c.lost |= keyBit(AK_VERTICAL_LOUVER);
     return true;
   }
   if (key == "vertical_louver") {
@@ -315,12 +356,18 @@ bool parseCommandField(const String &keyIn, const String &valIn, AcCommand &c, S
       err = F("bad vertical_louver (0..5, 7)");
       return false;
     }
-    c.vlouver = val[0] - '0';
+    const int8_t n = val[0] - '0';
+    // Given after a swing in the same command, a position is named too, and may turn that vertical swing off.
+    if (c.bySwing) {
+      c.swKeys |= keyBit(AK_VERTICAL_LOUVER);
+      if (!c.vlouver != !n) c.lost |= keyBit(AK_SWING);
+    }
+    c.vlouver = n;
     return true;
   }
   if (key == "horizontal_swing") return boolField(c.hswing);
-  if (key == "turbo") return boolField(c.turbo);
-  if (key == "mute") return boolField(c.mute);
+  if (key == "turbo") { c.swKeys |= keyBit(AK_TURBO); return boolField(c.turbo); }
+  if (key == "mute") { c.swKeys |= keyBit(AK_MUTE); return boolField(c.mute); }
   if (key == "sleep") return boolField(c.sleep);
   if (key == "fahrenheit") return boolField(c.fahrenheit);
   if (key == "health") return boolField(c.health);
@@ -359,6 +406,7 @@ static void handleApiCmd() {
 static void handleApiRaw() {
   if (!authOk()) return;
   if (gBootMode != BOOT_NORMAL) { server.send(409, F("application/json"), F("{\"error\":\"safe mode\"}")); return; }
+  cleanScheduler().userCommand(true, false);  // a raw frame may change power or mode
   const AcProtocol *active = apiProtocol();
   if (!active || active->id() != PROTO_AUX) {
     server.send(409, F("application/json"), active ? F("{\"error\":\"raw frames are AUX only\"}")
@@ -383,6 +431,7 @@ static void handleApiRaw() {
     server.send(409, F("application/json"), F("{\"error\":\"listen only: protocol detection running\"}"));
     return;
   }
+  cleanScheduler().userCommand();  // the frame went out: it counts in every phase of a run
   server.send(200, F("application/json"), F("{\"queued\":true}"));
 }
 
@@ -426,16 +475,12 @@ static bool settingsAuthOk() {
   return authOk();
 }
 
-// The addresses in use on the station interface (localIP, gatewayIP, subnetMask, dnsIP:
-// libraries/ESP8266WiFi/src/ESP8266WiFiSTA.h).
+// The addresses in use on the station interface.
 static LiveNet liveNet() {
   LiveNet l;
   l.valid = netStaConnected();
   if (!l.valid) return l;
-  const IPAddress a[4] = {WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), WiFi.dnsIP(0)};
-  uint8_t *const d[4] = {l.ip, l.gateway, l.netmask, l.dns};
-  for (int k = 0; k < 4; k++)
-    for (int i = 0; i < 4; i++) d[k][i] = a[k][i];
+  hal::wifi::addresses(l.ip, l.gateway, l.netmask, l.dns);
   return l;
 }
 
@@ -445,13 +490,13 @@ static void handleSettingsDescription() {
   if (!settingsAuthOk()) return;
   std::unique_ptr<Config> c(new Config);
   settingsRecord(*c);
-  const IPAddress second = WiFi.dnsIP(1);
+  const String second = hal::wifi::secondDnsText();
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, F("application/json"), "");
   server.sendContent(("{\"groups\":" + settingsDescribeGroups() + ",\"fields\":[").c_str());
   for (size_t i = 0; i < SETTINGS_NFIELDS; i++)
     server.sendContent(((i ? "," : "") + settingsDescribeField(i)).c_str());
-  server.sendContent(settingsDescribeTail(*c, liveNet(), second.isSet() ? second.toString().c_str() : "",
+  server.sendContent(settingsDescribeTail(*c, liveNet(), second.c_str(),
                                           gBootMode == BOOT_SAFE_DEFAULTS).c_str());
   server.sendContent("");  // the closing chunk
 }
@@ -486,6 +531,12 @@ static void saveFromRequest() {
     sendSaveError(400, r.error.c_str());
     return;
   }
+#ifdef MSB_LAYOUT_4M
+  if (vaultHeld()) {
+    sendSaveError(409, "the stored settings cannot be read; nothing is saved until a factory reset");
+    return;
+  }
+#endif
   if (!configWrite(*n)) {
     sendSaveError(500, "flash write failed");
     return;
@@ -521,88 +572,31 @@ static void handleApiConfigGet() {
 }
 
 // ---------------------------------------------------------------- firmware update
-// The free space behind the running sketch (cores/esp8266/Esp.cpp:623-634) less one sector, in whole sectors: the
-// largest size the upload handler asks Update.begin() for, and the limit the update page shows.
-uint32_t updateRoom() { return (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000; }
-
-void discardUpdate() {
-  // end(false) gives up an unfinished update, but stores the eboot command for one that has all its bytes
-  // (Updater.cpp:237), so the command is cleared afterwards in either case.
-  if (Update.isRunning()) Update.end(false);
-  eboot_command_clear();
-}
-
-static void updateRefuse(const String &why) {
-  updateError = why;
-  discardUpdate();
-}
-
+// The checks and the flash writes are in upload.cpp; here the request is checked.
 static void handleUpdateUpload() {
-  HTTPUpload &u = server.upload();
+  hal::http::Upload &u = server.upload();
   if (u.status == UPLOAD_FILE_START) {
-    updateError = "";
-    updateStarted = false;
-    updateStaged = false;
+    uploadNew();
     // Both before anything is stopped or written.
     if (!originAllowed()) {
-      updateError = F("cross-origin request refused");
+      uploadDeny(F("cross-origin request refused"));
       return;
     }
     if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
-      updateError = F("not authorized");
+      uploadDeny(F("not authorized"));
       return;
     }
-    discardUpdate();  // an earlier file of the same request
-    prepareForFlashWrite();
-    // The request length (ESP8266WebServer.h:77) is a little more than the file. Reserving that much instead of all
-    // the free space stores the upload as high as possible, which leaves eboot the most room to unpack a gzip image.
-    uint32_t size = updateRoom();
-    if (u.contentLength && u.contentLength < size) size = u.contentLength;
-    if (!Update.begin(size, U_FLASH)) {
-      updateError = "begin failed: " + Update.getErrorString();
-      return;
-    }
-    updateStart = imageStagingStart(size);
-    updateCheck.begin();
-    updateStarted = true;
-    updateFirstChunk = true;
+#ifdef MSB_LAYOUT_4M
+    uploadBegin(hal::http::requestLength(u), server.arg(F("vault")) == "skip");
+#else
+    uploadBegin(hal::http::requestLength(u), false);
+#endif
   } else if (u.status == UPLOAD_FILE_WRITE) {
-    if (!updateStarted || updateError.length()) return;
-    if (updateFirstChunk) {
-      updateFirstChunk = false;
-      // Anything that is not an ESP8266 image for this chip is refused before it is written.
-      const char *why = imageHeaderError(u.buf, u.currentSize, ESP.getFlashChipRealSize(), ESP.getFlashChipMode());
-      if (why) {
-        updateRefuse(why);
-        return;
-      }
-    }
-    updateCheck.add(u.buf, u.currentSize);
-    if (Update.write(u.buf, u.currentSize) != u.currentSize) updateRefuse("write failed: " + Update.getErrorString());
+    uploadData(u.buf, u.currentSize);
   } else if (u.status == UPLOAD_FILE_END) {
-    if (!updateStarted || updateError.length()) return;
-    // What was received, before Update.end hands anything to eboot.
-    if (const char *why = updateCheck.finish(updateStart)) {
-      updateRefuse(why);
-      return;
-    }
-    if (!Update.end(true)) {
-      updateRefuse("verify failed: " + Update.getErrorString());
-      return;
-    }
-    // What is now in flash. The last part is written by end(), so this runs after it; the command for eboot is held
-    // back until the stored image has passed.
-    const int mode = updateCheck.gzip() ? -1 : updateCheck.modeByte();
-    if (const char *why = imageCheckHeldBack(updateStart, updateCheck.length(), mode, ESP.getFlashChipRealSize(),
-                                             ESP.getFlashChipMode())) {
-      updateRefuse(String(F("stored image: ")) + why);
-      return;
-    }
-    updateStaged = true;
+    uploadEnd();
   } else if (u.status == UPLOAD_FILE_ABORTED) {
-    if (updateStarted) updateRefuse(F("upload aborted"));
-    // The done handler does not run after an abort; restore the stopped services.
-    if (flashWriteActive()) scheduleReboot(2000);
+    uploadAbort();
   }
   delay(0);
 }
@@ -624,11 +618,9 @@ static void handleUpdateDone() {
     server.requestAuthentication();
     return;
   }
-  const bool staged = updateStaged;
-  updateStaged = false;
-  updateStarted = false;
-  if (updateError.length() || !staged) {
-    String e = updateError.length() ? updateError : String(F("no file received"));
+  const bool staged = uploadTake();
+  if (uploadError().length() || !staged) {
+    String e = uploadError().length() ? uploadError() : String(F("no file received"));
     discardUpdate();
     if (flashWriteActive()) e += F("; the dongle restarts to restore normal operation");
     sendResult(500, false, "error", e);
@@ -656,7 +648,7 @@ static void handleSafeMode() {
 
 static void handleFactory() {
   if (!authOk()) return;
-  const bool done = configFactoryReset();
+  const bool done = factoryReset();
   if (server.hasArg(F("page")))  // the form of FACTORY_FORM_HTML: a person reads the answer
     server.send(done ? 200 : 500, F("text/html; charset=utf-8"), done ? F(FACTORY_DONE_HTML) : F(FACTORY_FAILED_HTML));
   else if (done)
@@ -678,11 +670,8 @@ static const char *startDetection() {
 
 // ---------------------------------------------------------------- setup
 void webBegin() {
-  server.collectHeaders("Origin", "Host");  // for originAllowed()
-  server.addHook([](const String &, const String &, WiFiClient *, ESP8266WebServer::ContentTypeFunction) {
-    diagNoteHttp();  // time of the last request, kept in the run record
-    return ESP8266WebServer::CLIENT_REQUEST_CAN_CONTINUE;
-  });
+  hal::http::collectOriginHeaders(server);  // for originAllowed()
+  hal::http::onRequest<diagNoteHttp>(server);  // time of the last request, kept in the run record
   ASSET_ROUTE("/", index_html, authOk);
   ASSET_ROUTE("/app.css", app_css, authOk);
   ASSET_ROUTE("/common.js", common_js, authOk);

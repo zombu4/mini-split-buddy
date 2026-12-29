@@ -2,6 +2,9 @@
 // Host-side test of src/settings.cpp: reading and checking the settings of the form and /api/config, and the raw
 // frame request. Addresses are from the documentation ranges of RFC 5737.
 // Build and run: sh test/native/run.sh
+#include "api_core.h"
+#include "autoname.h"
+#include <map>
 #include "acuart.h"
 #include "settings.h"
 #include "tzrule.h"
@@ -487,7 +490,84 @@ static void write_description(const char *path) {
   expect(f && fwrite(j.data(), 1, j.size(), f) == j.size() && !fclose(f), "description written");
 }
 
+// The host name follows a protocol chosen by hand (autoname.h).
+static std::map<std::string, std::string> discovery(const Config &c) {
+  DiscoveryInfo d;
+  d.id = d.base = settingsMqttBase(c);
+  d.name = c.hostname;
+  d.firmware = "1";
+  d.discPrefix = settingsDiscoveryPrefix(c);
+  d.protocol = "Midea";
+  d.caps = CAP_SELF_CLEAN;
+  d.targetMin = 16;
+  d.targetMax = 30;
+  d.auxSensors = false;
+  d.extras = apiExtras("{\"eco\":false}");
+  std::map<std::string, std::string> out;
+  apiDiscovery(d, [](void *ctx, const std::string &t, const std::string &p) {
+    (*static_cast<std::map<std::string, std::string> *>(ctx))[t] = p;
+  }, &out);
+  return out;
+}
+// The unique id of a payload, "" without one.
+static std::string uniqueId(const std::string &payload) {
+  const size_t at = payload.find("\"uniq_id\":\"");
+  return at == std::string::npos ? std::string() : payload.substr(at, payload.find('"', at + 11) - at);
+}
+
+static void auto_name() {
+  Config c = base(), n;
+  const std::string first = defaultDeviceName().c_str();
+  expect(first == c.hostname && std::string(defaultApSsid().c_str()) == first, "default name and hotspot");
+  SettingsResult r = apply(c, n, {{"protocol", "midea"}});
+  expect(r.error.empty() && !strcmp(n.hostname, "midea-123456") && first == n.mqtt_prefix && !r.reboot,
+         "a protocol chosen by hand renames, without a restart");
+  expect(settingsMqttBase(n) == first, "base topic unchanged");
+  const auto before = discovery(c), after = discovery(n);
+  bool same = before.size() == after.size();
+  for (const auto &m : before)
+    same = same && after.count(m.first) && uniqueId(after.at(m.first)) == uniqueId(m.second);
+  expect(same, "discovery topics and unique ids identical");
+  expect(std::string(defaultApSsid().c_str()) == first, "the hotspot keeps its name");
+
+  Config typed;
+  r = apply(c, typed, {{"protocol", "tcl"}, {"hostname", "den"}});
+  expect(r.error.empty() && !strcmp(typed.hostname, "den") && !typed.mqtt_prefix[0], "a typed name is kept");
+
+  Config other;
+  r = apply(n, other, {{"protocol", "haier"}});
+  expect(!strcmp(other.hostname, "haier-123456") && first == other.mqtt_prefix, "another protocol renames again");
+  Config auto_;
+  r = apply(other, auto_, {{"protocol", "0"}});
+  expect(!strcmp(auto_.hostname, "haier-123456"), "back to auto detect keeps the name until a match");
+
+  // Every automatic name passes the check of a typed one.
+  for (int id = PROTO_AUX; id <= PROTO_TCL; id++) {
+    Config out;
+    r = apply(c, out, {{"hostname", defaultDeviceNameFor(static_cast<ProtoId>(id)).c_str()}});
+    expect(r.error.empty(), "automatic name is a valid host name");
+  }
+  // A compiled or typed name is the user's.
+  Config own = base();
+  strcpy(own.hostname, "living-room-unit");
+  own.protocol = PROTO_AUX;
+  own.proto_detected = 1;
+  expect(!autoNameApply(own) && !strcmp(own.hostname, "living-room-unit") && !own.mqtt_prefix[0], "own name kept");
+  Config foreign = own;
+  strcpy(foreign.hostname, "midea-ABCDEF");  // another chip's
+  expect(!autoNameApply(foreign), "another chip's name kept");
+  // A restored backup with the first name and an empty base topic follows the rule at the next start.
+  Config restored = base();
+  restored.protocol = PROTO_TCL;
+  restored.proto_detected = 1;
+  expect(autoNameApply(restored) && !strcmp(restored.hostname, "tcl-123456") && first == restored.mqtt_prefix,
+         "restored record renamed at boot");
+  Config undetected = base();
+  expect(!autoNameApply(undetected), "no protocol, no rename");
+}
+
 int main(int argc, char **argv) {
+  auto_name();
   if (argc > 1) write_description(argv[1]);
   if (argc > 2) {
     const std::string j = settingsConfigDocument(base());

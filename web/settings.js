@@ -6,10 +6,12 @@
 "use strict";
 var $=MSB.$,get=MSB.get,el=MSB.el;
 // result: the outcome of the last save or restore, shown in the save bar until dismissed or a new edit.
-var schema=null,cfg=null,orig={},rows={},links={},result=null;
+var schema=null,cfg=null,orig={},rows={},result=null;
 var MAXFILE=8192;  // a backup of every setting at its longest is far below this
 
 function post(body,type){return MSB.post("/api/config",body,type||"application/x-www-form-urlencoded")}
+// A save or restore that was not answered may have been carried out.
+var LOST="The dongle did not answer. It may have saved the change: reload to check.";
 
 /* which fields are shown depends on other fields */
 var SHOW={
@@ -21,7 +23,7 @@ var SHOW={
   clean_weekday:"clean",clean_hour:"clean",clean_minute:"clean",
   led_inverted:function(v){return v.led_pin!=="-1"}
 };
-var GROUPSHOW={aux:function(v){return v.protocol==="0"||v.protocol==="1"}};
+var GROUPSHOW={aux:function(v){return v.protocol==="1"}};
 function vis(name,v){var s=SHOW[name];if(s==="mqtt")return v.mqtt_enabled==="1";if(s==="clean")return v.clean_enabled==="1";return s?s(v):true}
 
 function stored(f){
@@ -172,21 +174,19 @@ function changed(){
   });
   schema.groups.forEach(function(g){
     var s=$("g-"+g[0]);if(!s)return;
-    s.hidden=GROUPSHOW[g[0]]?!GROUPSHOW[g[0]](v):false;links[g[0]].hidden=s.hidden;
+    s.hidden=GROUPSHOW[g[0]]?!GROUPSHOW[g[0]](v):false;
   });
   document.querySelectorAll(".rows").forEach(function(r){var it=r.querySelectorAll(".item"),last=null;it.forEach(function(x){x.classList.remove("last");if(!x.hidden)last=x});if(last)last.classList.add("last")});
   drawBar();
 }
 function edited(){result=null;changed()}
 function build(){
-  var form=$("form"),jump=$("jump");form.textContent="";jump.textContent="";rows={};links={};
+  var form=$("form");form.textContent="";rows={};
   schema.groups.forEach(function(g){
     var fs=schema.fields.filter(function(f){return f.group===g[0]});if(!fs.length)return;
     var sec=el("section","card");sec.id="g-"+g[0];sec.appendChild(el("h2",null,g[1]));
     var list=el("div","rows");fs.forEach(function(f){list.appendChild(field(f))});sec.appendChild(list);form.appendChild(sec);
-    var a=el("a",null,g[1]);a.href="#g-"+g[0];jump.appendChild(a);links[g[0]]=a;
   });
-  var last=el("a",null,"Maintenance");last.href="#maint";jump.appendChild(last);
   schema.fields.forEach(function(f){var c=rows[f.name].ctl,s=stored(f);orig[f.name]=s;if(f.type==="bool")c.checked=s==="1";else c.value=s});
   changed();
 }
@@ -230,7 +230,7 @@ function save(e){
     Object.keys(rows).forEach(function(k){if(rows[k].clear&&sent.indexOf(k)>=0)rows[k].clear.checked=false});
     result={text:"Saved. The dongle restarts now. Open ",ok:true,href:where(v),after:RESTARTS};
     changed();
-  }).catch(function(err){outcome(err.message,false)})
+  }).catch(function(err){outcome(err.lost?LOST:err.message,false)})
   .then(function(){$("save").disabled=false});
 }
 
@@ -373,7 +373,7 @@ function offer(backup){
       inputs.forEach(function(x){if(x.i.value)body[x.a.f.name]=x.i.value});
       if(p.clearWifi)body.wifi_pass_clear="1";
       post(JSON.stringify(body),"application/json").then(function(j){return restored(body,j,p.where)})
-        .catch(function(e){outcome("Not restored: "+e.message,false)});
+        .catch(function(e){outcome(e.lost?LOST:"Not restored: "+e.message,false)});
     }
   });
 }

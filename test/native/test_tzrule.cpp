@@ -81,7 +81,21 @@ static void fixed_offsets() {
   }
 }
 
+// timeText() writes what strftime writes with "%Y-%m-%d %H:%M".
+static void time_text() {
+  for (long long at = 0; at < 4102444800LL; at += 8640061) {
+    const time_t t = static_cast<time_t>(at);
+    struct tm parts;
+    gmtime_r(&t, &parts);
+    char want[24], got[24];
+    strftime(want, sizeof(want), "%Y-%m-%d %H:%M", &parts);
+    timeText(parts, got);
+    if (strcmp(want, got)) expect(false, want);
+  }
+}
+
 int main() {
+  time_text();
   rules_taken();
   rules_refused();
   offered_zones_are_valid();

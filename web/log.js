@@ -2,7 +2,7 @@
 // The log page: the frames of GET /api/log, newest first, and the raw frame sender for AUX.
 (function(){
 "use strict";
-var $=MSB.$,get=MSB.get;
+var $=MSB.$,get=MSB.get,req=MSB.req;
 var timer=0,booted=null;  // booted: the browser's time at which the dongle's millisecond counter was zero
 // The dongle may have restarted: booted has to be read again before ages are computed from it.
 var stale=true,newest=0;
@@ -49,11 +49,10 @@ $("live").onchange=loop;
 $("rawsend").onclick=function(){
   var m=$("rawmsg"),t=$("rt").value.trim(),b=$("rb").value.trim();
   if(!/^[0-9a-f]{2}$/i.test(t)||!/^([0-9a-f]{2}( |$))*$/i.test(b)){MSB.say(m,"Write the type as two hex digits and the body as hex bytes separated by spaces.");return}
-  fetch("/api/raw",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"type="+encodeURIComponent(t)+"&body="+encodeURIComponent(b)})
-   .then(function(r){
+  req("/api/raw",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"type="+encodeURIComponent(t)+"&body="+encodeURIComponent(b)},function(r){
      return r.json().then(function(j){MSB.say(m,r.ok?"Sent.":(j.error||"Refused."),r.ok);if(r.ok)load()},
        // An answer that is not JSON, such as the login refusal.
-       function(){MSB.say(m,"Not sent: the dongle answered "+r.status+".")});
+       function(e){if(e.name==="AbortError")throw e;MSB.say(m,"Not sent: the dongle answered "+r.status+".")});
    })
    .catch(function(){MSB.say(m,"The dongle did not answer. The frame may not have been sent.")});
 };

@@ -13,11 +13,16 @@
 //   status     StatusData.h:82, 91, 115-135, StatusData.cpp:7-16, 28-37, 51-72
 //   network    include/Frame/FrameData.h:43-50, src/Frame/FrameData.cpp:48-53, src/Appliance/ApplianceBase.cpp:122-131
 //   caps       StatusData.h:161-169, src/Appliance/AirConditioner/Capabilities.cpp:11-34, 36-57, 250-257
-// The source contains no captured example frame, so every vector here is an oracle vector.
+// The source contains no captured example frame, so these are oracle vectors. The property frames (B0 / B1) are not in
+// that source: their vectors are the frames captured from a MRCOOL unit on 2026-12-27.
 // Build and run: sh test/native/run.sh
 #include "acuart.h"
+#include "api_core.h"
+#include "cleansched.h"
 #include "proto/midea_frame.h"
 #include "proto/proto_midea.h"
+#include "pairs.h"
+#include "tpl_dump.h"
 #include <ESP8266WiFi.h>
 #include <vector>
 
@@ -185,6 +190,34 @@ static void testFrames() {
   shortData[10] = mideaCrc8(shortData, 10);
   n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, shortData, 11);
   expect(!mideaDecodeStatus(f, n, st), "reply without byte 10 is not a status");
+
+  // The no-value byte 0xFF (midea_frame.cpp temperature()), built here as input from STATUS with tenths 7 in both
+  // nibbles of byte 15: indoor (byte 11), outdoor (byte 12) and both. The other reading stays as it was.
+  for (int which = 1; which <= 3; which++) {
+    uint8_t d[23];
+    memcpy(d, s.data() + MIDEA_OFS_DATA, sizeof(d));
+    if (which & 1) d[11] = 0xFF;
+    if (which & 2) d[12] = 0xFF;
+    d[15] = 0x77;
+    d[22] = mideaCrc8(d, 22);
+    n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, d, sizeof(d));
+    expect(mideaDecodeStatus(f, n, st), "no-value byte: status decoded");
+    expect((which & 1) ? std::isnan(st.room) : near(st.room, 25.7f), "no-value byte: indoor");
+    expect((which & 2) ? std::isnan(st.outdoor) : near(st.outdoor, -5.7f), "no-value byte: outdoor");
+  }
+  // The MRCOOL case: outdoor byte 0xFF showed 102.5; the state document says null.
+  {
+    uint8_t d[23];
+    memcpy(d, off.data() + MIDEA_OFS_DATA, sizeof(d));
+    d[12] = 0xFF;
+    d[22] = mideaCrc8(d, 22);
+    n = mideaBuildFrame(f, MIDEA_T_QUERY, 0, d, sizeof(d));
+    ClimateState c;
+    expect(mideaDecodeStatus(f, n, c) && c.mode == CL_OFF && std::isnan(c.outdoor), "MRCOOL: no outdoor reading");
+    const std::string j = apiClimateJson("Midea", true, &c, "", 1, 0);
+    expect(j.find("\"outdoor\":null") != std::string::npos && j.find("\"room\":25.3") != std::string::npos,
+           "MRCOOL: outdoor null in the state document");
+  }
 
   // Set frame built from the decoded raw status.
   MideaStatus ms;
@@ -463,7 +496,7 @@ static void testCapabilities() {
   feed(CAPS_REPLY);
   run();
   expect(sent.empty(), "nothing to follow up");
-  expect(!(p.caps() & CAP_SELF_CLEAN), "a reported active clean gives no start command");
+  expect(p.caps() & CAP_SELF_CLEAN, "a reported active clean: self clean offered");
   expect(!takes(-1, 16.5f), "the unit's mode (cool) sets the limit");
   expect(!takes(CL_COOL, 16.5f) && !takes(CL_COOL, 30.5f), "outside cool 17..30");
   expect(!takes(CL_HEAT, 15.5f) && !takes(CL_HEAT, 31.5f), "outside heat 16..31");
@@ -486,6 +519,10 @@ static void testCapabilities() {
   fake_ms += 1000;
   run(2);
   expect(sent.size() > MIDEA_OFS_TYPE && sent[MIDEA_OFS_TYPE] == MIDEA_T_QUERY, "no set frame for it");
+  // M6: the unit's report ruled it out, no command did: named as failed, not as replaced, and last_error says why.
+  String ex;
+  p.extrasJson(ex);
+  expect(p.failedKeys() == keyBit(AK_TARGET) && !p.replacedKeys() && strstr(ex.c_str(), "not sent"), "M6: named");
   p.end();
 
   // Two replies add up; a reported minimum below 16 does not lower the limit.
@@ -983,8 +1020,9 @@ static void testDroppedPreset() {
 
   startWith(STATUS);  // cool
   expect(p.applyExtra("turbo", "on", err) && p.applyExtra("eco", "on", err), "turbo, then eco");
+  expect(p.replacedKeys() == keyBit(AK_TURBO) && p.failedKeys() == keyBit(AK_TURBO), "replaced preset");
   run(2);
-  expect(reports("turbo not sent"), "replaced preset");
+  expect(!reports("turbo not sent") && p.replacedKeys() == keyBit(AK_TURBO), "replaced preset: no last_error");
   p.end();
 
   startWith(STATUS);
@@ -1010,12 +1048,1558 @@ static void testDroppedPreset() {
   expect(p.apply(heat, err) && p.applyExtra("freeze_protection", "on", err) && p.apply(cool, err),
          "freeze protection, then cool");
   run(2);
-  expect(reports("freeze_protection not sent"), "preset dropped by the mode");
+  expect(p.replacedKeys() == keyBit(AK_FREEZE_PROTECTION) && !reports("freeze_protection not sent"),
+         "preset dropped by the mode");
   p.end();
 
   ExtraInfo info;
   expect(p.extraInfo("fahrenheit", info) && info.help, "fahrenheit help");
   expect(p.extraInfo("beeper", info) && !info.help, "no help for the beeper");
+}
+
+// ---- Property frames (B0 / B1). Vectors: MRCOOL capture 2026-12-27 (the owner's unit, through the TCP bridge).
+static const char *CAP_B5_1 =
+    "AA3DAC00000000000203B50A12020101180001001402010115020101160201001A020101100201011F020100250207203C203C203C00400001000100C83A";
+static const char *CAP_B5_2 =
+    "AA2FAC00000000000203B5081E0201011302010122020100190201003900010142000101090001010A00010100008BC8";
+static const char *CAP_B1_CLEAN_OFF =
+    "AA13AC00000000000203B101390000010000C090";
+static const char *CAP_B1_BREEZE_OFF =
+    "AA13AC00000000000203B10142000001010064E2";
+static const char *CAP_B1_ANGLES =
+    "AA18AC00000000000203B10209000001000A0000010000C8A7";
+// The self clean start as sent to the unit, and its answer.
+static const char *CAP_B0_START =
+    "AA16ACBA000000000002B002390001011A00010021E772";
+static const char *CAP_B0_ACK =
+    "AA18AC00000000000202B00239000001011A00000100003FF1";
+
+typedef std::vector<uint8_t> Bytes;
+// A frame of the unit: data, then its CRC-8.
+static Bytes unitFrame(uint8_t type, Bytes data) {
+  data.push_back(mideaCrc8(data.data(), data.size()));
+  Bytes f(MIDEA_FRAME_MAX);
+  f.resize(mideaBuildFrame(f.data(), type, 0, data.data(), data.size()));
+  return f;
+}
+static void feedBytes(const Bytes &f) {
+  fromAc.insert(fromAc.end(), f.begin(), f.end());
+  run();
+}
+
+static void testPropertyFrames() {
+  uint8_t f[MIDEA_FRAME_MAX];
+  const MideaProp start[] = {{MIDEA_PROP_SELF_CLEAN, 1}, {MIDEA_PROP_BUZZER, 0}};
+  size_t n = mideaBuildPropertySet(f, 0x21, 0, start, 2);
+  expect(bytesAre(f, n, CAP_B0_START), "property set: the captured self clean start");
+  MideaProp six[6] = {};
+  expect(mideaBuildPropertySet(f, 0, 0, six, 5) != 0 && mideaBuildPropertySet(f, 0, 0, six, 6) == 0,
+         "property set: at most five");
+  n = mideaBuildPropertyQuery(f, 7, 0, MIDEA_PROP_ANION);
+  const uint8_t query[] = {0xB1, 0x01, 0x1E, 0x02, 0x07};
+  expect(n == 17 && mideaFrameValid(f, n) && f[MIDEA_OFS_TYPE] == MIDEA_T_QUERY &&
+             !memcmp(f + MIDEA_OFS_DATA, query, 5) && f[15] == mideaCrc8(query, 5),
+         "property query layout");
+
+  MideaCaps caps = {};
+  bool more = false;
+  auto a = hx(CAP_B5_1), b = hx(CAP_B5_2);
+  expect(mideaParseCapabilities(a.data(), a.size(), caps, more) && more, "captured first capability reply: more");
+  expect(caps.temperatures && caps.cool.min == 16.0f && caps.heat.max == 30.0f, "captured limits 16..30");
+  expect(!caps.activeClean && !caps.breezeAway && !caps.anion && !caps.swingAngleV && !caps.swingAngleH,
+         "first reply has none of the properties");
+  expect(mideaParseCapabilities(b.data(), b.size(), caps, more) && !more, "captured second capability reply");
+  expect(caps.activeClean && caps.breezeAway && caps.anion && caps.swingAngleV && caps.swingAngleH,
+         "captured reply: all five functions");
+
+  MideaPropEntry e[5];
+  size_t count = 0;
+  uint8_t kind = 0;
+  auto parse = [&](const Bytes &v) { return mideaParsePropertyReply(v.data(), v.size(), e, 5, count, kind); };
+  expect(parse(hx(CAP_B1_CLEAN_OFF)) && kind == 0xB1 && count == 1 && e[0].id == 0x39 && !e[0].result &&
+             e[0].len == 1 && e[0].value == 0, "B1 self clean off");
+  expect(parse(hx(CAP_B1_BREEZE_OFF)) && count == 1 && e[0].id == 0x42 && e[0].value == 1, "B1 breeze away off");
+  expect(parse(hx(CAP_B1_ANGLES)) && count == 2 && e[0].id == 0x09 && e[1].id == 0x0A && !e[0].value && !e[1].value,
+         "B1 swing angles");
+  expect(parse(hx(CAP_B0_ACK)) && kind == 0xB0 && count == 2 && e[0].id == 0x39 && !e[0].result && e[0].value == 1 &&
+             e[1].id == 0x1A, "B0 ack of the start");
+  expect(parse(unitFrame(2, {0xB0, 1, 0x39, 0, 0x11, 1, 0, 0})) && (e[0].result & MIDEA_PROP_REFUSED), "refused entry");
+  expect(parse(unitFrame(3, {0xB1, 2, 0x1E, 2, 0, 0, 0x39, 0, 0, 1, 1, 0})) && count == 2 && e[0].len == 0 &&
+             e[1].value == 1, "length 0 entry");
+  expect(parse(unitFrame(3, {0xB1, 1, 0x39, 0, 0, 9, 1, 0})) && count == 0, "overlong entry ignored");
+  expect(parse(unitFrame(3, {0xB1, 200, 0x39, 0, 0, 1, 1, 0})) && count == 1, "count bounded by the data");
+  expect(parse(unitFrame(3, {0xB1, 0, 0})) && count == 0, "no entries");
+  Bytes bad = hx(CAP_B1_ANGLES);
+  bad[bad.size() - 2] ^= 0x01;  // the data CRC; the checksum is then made right again
+  uint8_t sum = 0;
+  for (size_t i = 1; i + 1 < bad.size(); i++) sum -= bad[i];
+  bad.back() = sum;
+  expect(mideaFrameValid(bad.data(), bad.size()) && !parse(bad), "bad data CRC refused");
+  expect(!parse(hx(STATUS)) && !parse(b), "status and capability replies are not property replies");
+}
+
+// A simulated unit that answers what the module sends.
+struct Unit {
+  bool power = true;
+  uint8_t modeByte = 0x48;  // status data byte 2: cool, 24 C
+  uint8_t byte9 = 0;        // status data byte 9: ionizer
+  uint8_t clean = 0, breeze = 1, angleV = 0, angleH = 0;
+  Bytes status() const {
+    return unitFrame(3, {0xC0, static_cast<uint8_t>(power ? 1 : 0), modeByte, 0x50, 0, 0, 0, 0x3C, 0, byte9, 0, 0x65,
+                         0x28, 0, 0, 0x03, 0, 0, 0, 0, 0, 0, 0, 0});
+  }
+  uint8_t *value(uint16_t id) {
+    return id == 0x39 ? &clean : id == 0x42 ? &breeze : id == 0x09 ? &angleV : id == 0x0A ? &angleH : nullptr;
+  }
+};
+static Unit unit;
+
+// The frame the module sends next (one per 1000 ms period); empty if it sends none.
+static Bytes step() {
+  sent.clear();
+  fake_ms += 1000;
+  run(2);
+  Bytes f = sent;
+  sent.clear();
+  return f;
+}
+static bool isStatus(const Bytes &f) { return f.size() > MIDEA_OFS_DATA && f[MIDEA_OFS_DATA] == 0x41; }
+static bool isRead(const Bytes &f, uint16_t id) {
+  return f.size() > 14 && f[MIDEA_OFS_DATA] == 0xB1 && (f[12] | (f[13] << 8)) == id;
+}
+static bool isWrite(const Bytes &f) { return f.size() > 12 && f[MIDEA_OFS_DATA] == 0xB0; }
+static bool isSet(const Bytes &f) { return f.size() > 12 && f[MIDEA_OFS_DATA] == 0x40; }
+// The entries of a B0 frame as "id=value ..." in hex.
+static std::string writes(const Bytes &f) {
+  std::string s;
+  if (!isWrite(f)) return s;
+  for (size_t i = 0, at = 12; i < f[11]; i++, at += 4) {
+    char b[16];
+    snprintf(b, sizeof(b), "%s%X=%X", i ? " " : "", f[at] | (f[at + 1] << 8), f[at + 3]);
+    s += b;
+  }
+  return s;
+}
+// The unit's answer to a frame of the module.
+static void answer(const Bytes &f) {
+  if (isStatus(f)) feedBytes(unit.status());
+  else if (isSet(f)) {
+    unit.power = f[MIDEA_OFS_DATA + 1] & 1;
+    unit.modeByte = f[MIDEA_OFS_DATA + 2];
+    unit.byte9 = f[MIDEA_OFS_DATA + 9] & 0x20;
+    Bytes s = unit.status();
+    feedBytes(unitFrame(2, Bytes(s.begin() + 10, s.end() - 2)));
+  } else if (f.size() > 14 && f[MIDEA_OFS_DATA] == 0xB1) {
+    const uint16_t id = static_cast<uint16_t>(f[12] | (f[13] << 8));
+    feedBytes(unitFrame(3, {0xB1, 1, f[12], f[13], 0, 1, *unit.value(id), 0}));
+  } else if (isWrite(f)) {
+    Bytes d = {0xB0, f[11]};
+    for (size_t i = 0, at = 12; i < f[11]; i++, at += 4) {
+      const uint16_t id = static_cast<uint16_t>(f[at] | (f[at + 1] << 8));
+      if (uint8_t *v = unit.value(id)) *v = f[at + 3];
+      if (id == 0x39) unit.power = false;  // MRCOOL capture 2026-12-27: the start switches the unit off
+      d.insert(d.end(), {f[at], f[at + 1], 0, 1, f[at + 3]});
+    }
+    d.push_back(0);
+    feedBytes(unitFrame(2, d));
+  }
+}
+static void serve(int n) {
+  for (int i = 0; i < n; i++) answer(step());
+}
+// The next frame that is not a status poll, answering the polls; empty if none comes.
+static Bytes next() {
+  for (int i = 0; i < 40; i++) {
+    Bytes f = step();
+    if (!f.empty() && !isStatus(f)) return f;
+    answer(f);
+  }
+  return Bytes();
+}
+static std::string extras() {
+  String x;
+  mideaProtocol().extrasJson(x);
+  return x.c_str();
+}
+static bool has(const std::string &part) { return extras().find(part) != std::string::npos; }
+
+// A fresh module whose unit has answered the status and both captured capability replies.
+static void bringUp() {
+  mideaProtocol().begin();
+  fromAc.clear();
+  run();  // notify
+  Bytes f = step();
+  answer(f);  // status
+  f = step();
+  expect(f.size() > 10 && f[10] == 0xB5, "bring up: capability request");
+  feed(CAP_B5_1);
+  run();
+  sent.clear();
+  feed(CAP_B5_2);
+  run();
+  sent.clear();
+}
+// And whose properties have all been read.
+static void bringUpRead(bool power) {
+  unit = Unit();
+  unit.power = power;
+  bringUp();
+  serve(9);
+}
+
+static void testPropertyReading() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  unit = Unit();
+  p.begin();
+  expect(!(p.caps() & CAP_SELF_CLEAN) && !p.discoveryReady(), "nothing known at the start");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "not supported"), "no self clean before the capabilities");
+  p.end();
+
+  bringUp();
+  expect(p.caps() & CAP_SELF_CLEAN, "captured capabilities: self clean offered");
+  expect(!p.discoveryReady() && !has("self_clean") && !has("breeze_away") && !has("swing_angle"),
+         "values left out until read");
+  expect(has("\"ionizer\":false"), "ionizer is in the status");
+  const uint16_t order[] = {0x39, 0x42, 0x09, 0x0A};
+  for (uint16_t id : order) {
+    Bytes f = step();
+    expect(isRead(f, id), "first reads: self clean first, one id each");
+    answer(f);
+    f = step();
+    expect(isStatus(f), "a status poll between two reads");
+    answer(f);
+  }
+  expect(p.discoveryReady(), "all read: discovery may go");
+  expect(has("\"self_clean\":false,\"breeze_away\":false,\"ionizer\":false,\"swing_angle_v\":0,\"swing_angle_h\":0}"),
+         "extras of the unit's functions, angles as numbers");
+  // Routine reads: one in place of a request after five status polls, in turn.
+  int polls = 1;  // the one above
+  for (uint16_t id : {0x39, 0x42, 0x09, 0x0A, 0x39}) {
+    Bytes f = step();
+    while (isStatus(f) && polls < 8) { answer(f); polls++; f = step(); }
+    expect(polls == 5 && isRead(f, id), "every fifth poll one read, in turn");
+    answer(f);
+    polls = 0;
+  }
+  // While 0x0039 reads nonzero, every property slot asks for it.
+  unit.clean = 1;
+  unit.power = false;
+  for (int i = 0; i < 4; i++) answer(next());
+  expect(has("\"self_clean\":true"), "cleaning seen");
+  for (int i = 0; i < 3; i++) {
+    Bytes f = next();
+    expect(isRead(f, 0x39), "while cleaning only self clean is read");
+    answer(f);
+  }
+  p.end();
+}
+
+static void testSelfClean() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ClimateCommand on, offCmd, warm;
+  on.mode = CL_COOL;
+  offCmd.mode = CL_OFF;
+  warm.target = 22.0f;
+
+  // A running unit takes the start too (MRCOOL capture 2026-12-27).
+  bringUpRead(true);
+  expect(p.startSelfClean(err), "queued while on");
+  expect(writes(next()) == "39=1 1A=0", "and sent to the running unit");
+  p.end();
+
+  // Any command accepted before the frame goes out takes its place.
+  bringUpRead(true);
+  expect(p.startSelfClean(err) && p.apply(warm, err) && p.selfCleanOutcome() == CSEND_PENDING, "set point goes first");
+  expect(isSet(next()), "set frame");
+  p.end();
+  bringUpRead(true);
+  expect(p.startSelfClean(err) && p.applyExtra("swing_angle_v", "25", err), "start and a property");
+  expect(writes(next()) == "9=19 1A=0", "the property first");
+  expect(p.selfCleanOutcome() == CSEND_PENDING, "the start waits");
+  p.end();
+  bringUpRead(true);
+  ClimateCommand dry;
+  dry.mode = CL_DRY;
+  expect(p.startSelfClean(err) && p.apply(dry, err) && p.selfCleanOutcome() == CSEND_REPLACED, "another mode replaces");
+  p.end();
+
+  bringUpRead(false);
+  expect(p.startSelfClean(err) && p.selfCleanOutcome() == CSEND_PENDING, "queued while off");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "self clean already queued"), "not twice");
+  Bytes f = next();
+  expect(writes(f) == "39=1 1A=0" && f[MIDEA_OFS_TYPE] == MIDEA_T_CONTROL, "start frame with the buzzer off");
+  expect(p.selfCleanOutcome() == CSEND_PENDING, "pending until the reply");
+  // Neither the frame's own echo nor a late status ends it.
+  feedBytes(f);
+  Bytes s = unit.status();
+  feedBytes(unitFrame(2, Bytes(s.begin() + 10, s.end() - 2)));
+  expect(p.selfCleanOutcome() == CSEND_PENDING, "echo and a late status are not the answer");
+  expect(!p.startSelfClean(err), "not twice while on the wire");
+  unit.clean = 1;
+  feed(CAP_B0_ACK);
+  run();
+  expect(p.selfCleanOutcome() == CSEND_SENT && has("\"self_clean\":true"), "acknowledged: sent and running");
+  f = step();
+  expect(isRead(f, 0x39), "self clean read right after the start");
+  feedBytes(unitFrame(3, {0xB1, 1, 0x39, 0, 0, 1, 0, 0}));
+  expect(has("\"self_clean\":true"), "one contradicting read after the write is ignored");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "already cleaning"), "refused while cleaning");
+  const char *only = "cleaning: only power on is accepted";
+  expect(!p.apply(warm, err) && !strcmp(err.c_str(), only), "set point refused while cleaning");
+  expect(!p.apply(offCmd, err) && !strcmp(err.c_str(), only), "off refused while cleaning");
+  for (const char *k : {"eco", "fahrenheit", "beeper", "ionizer", "breeze_away", "swing_angle_v"})
+    expect(!p.applyExtra(k, "1", err) && !strcmp(err.c_str(), only), "extra refused while cleaning");
+  answer(step());  // status
+  f = step();
+  expect(isRead(f, 0x39), "asked again");
+  answer(f);
+  expect(p.apply(on, err), "power on accepted while cleaning");
+  unit.clean = 0;
+  f = step();
+  expect(isSet(f), "the power on goes out");
+  answer(f);
+  f = next();
+  expect(isRead(f, 0x39), "then self clean is read");
+  answer(f);
+  expect(has("\"self_clean\":false") && p.apply(warm, err), "no longer cleaning");
+  p.end();
+
+  // Refused by the unit.
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  next();
+  feedBytes(unitFrame(2, {0xB0, 1, 0x39, 0, 0x11, 1, 0, 0}));
+  expect(p.selfCleanOutcome() == CSEND_REFUSED && has("\"last_error\":\"unit refused self_clean\""), "refused");
+  p.end();
+
+  // No answer: the frame went out. One send, the link stays, 0x0039 is read.
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  expect(isWrite(next()), "start sent");
+  fake_ms += 1000;
+  f = step();
+  expect(p.selfCleanOutcome() == CSEND_SENT && p.linkUp(), "unanswered: sent, link up");
+  expect(isRead(f, 0x39), "never resent; self clean is read");
+  p.end();
+
+  // Switched on by someone else between queue and send: the start still goes, the unit takes it from on.
+  bringUpRead(false);
+  answer(step());
+  expect(p.startSelfClean(err), "queued");
+  sent.clear();
+  fake_ms += 1000;
+  run();  // the turn is given
+  unit.power = true;
+  feedBytes(unit.status());
+  run(2);
+  expect(writes(sent) == "39=1 1A=0", "unit on at send time: sent");
+  sent.clear();
+  p.end();
+
+  // A power on after the queued start replaces it.
+  bringUpRead(false);
+  expect(p.startSelfClean(err) && p.apply(on, err), "start, then power on");
+  expect(p.selfCleanOutcome() == CSEND_REPLACED, "replaced by the command");
+  for (int i = 0; i < 6; i++) {
+    f = step();
+    expect(!isWrite(f), "no start after the power on");
+    answer(f);
+  }
+  p.end();
+
+  // A set frame goes first.
+  bringUpRead(false);
+  expect(p.startSelfClean(err) && p.applyExtra("fahrenheit", "on", err), "start and a set command");
+  f = step();
+  expect(isSet(f), "set frame first");
+  answer(f);
+  expect(writes(next()) == "39=1 1A=0", "then the start");
+  p.end();
+
+  // Right after the capabilities 0x0039 is asked before a start goes out.
+  unit = Unit();
+  unit.power = false;
+  bringUp();
+  expect(p.startSelfClean(err), "queued before the first read");
+  f = step();
+  expect(isRead(f, 0x39), "read first");
+  answer(f);
+  expect(writes(next()) == "39=1 1A=0", "then start");
+  p.end();
+
+  // ... and a unit found cleaning gets no start.
+  unit = Unit();
+  unit.power = false;
+  unit.clean = 1;
+  bringUp();
+  expect(p.startSelfClean(err), "queued before the first read");
+  serve(8);
+  expect(p.selfCleanOutcome() == CSEND_RUNNING, "already cleaning: not sent");
+  p.end();
+
+  // The beeper setting is the buzzer of a write.
+  bringUpRead(false);
+  expect(p.applyExtra("beeper", "on", err) && p.startSelfClean(err), "beeper and start");
+  expect(writes(next()) == "39=1 1A=1", "buzzer on");
+  p.applyExtra("beeper", "off", err);
+  p.end();
+
+  // Ways a queued or waiting start ends.
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  p.setListenOnly(true);
+  expect(p.selfCleanOutcome() == CSEND_SILENCED, "listen only drops it");
+  p.setListenOnly(false);
+  p.end();
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  p.setPaused(true);
+  expect(p.selfCleanOutcome() == CSEND_SILENCED, "the bridge drops it");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "TCP bridge connected"), "refused with the bridge");
+  p.setPaused(false);
+  p.end();
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  p.end();
+  expect(p.selfCleanOutcome() == CSEND_NO_LINK, "module stopped");
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  fake_ms += 10000;
+  run();
+  expect(p.selfCleanOutcome() == CSEND_NO_LINK && !has("self_clean"), "link lost: dropped, values forgotten");
+  p.end();
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  expect(isWrite(next()), "on the wire");
+  fake_ms += 10000;
+  run();
+  expect(p.selfCleanOutcome() == CSEND_SENT, "link lost after the frame: sent");
+  p.end();
+}
+
+static void testBreezeAndAngles() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ExtraInfo info;
+  ClimateCommand heat;
+  heat.mode = CL_HEAT;
+
+  bringUpRead(true);
+  expect(p.applyExtra("breeze_away", "on", err), "breeze away in cool");
+  Bytes f = next();
+  expect(writes(f) == "42=2 1A=0", "breeze away on is 02");
+  answer(f);
+  expect(has("\"breeze_away\":true"), "taken from the reply");
+  f = step();
+  expect(isRead(f, 0x42), "read back at once");
+  answer(f);
+  expect(p.applyExtra("breeze_away", "off", err), "off");
+  f = next();
+  expect(writes(f) == "42=1 1A=0", "breeze away off is 01");
+  answer(f);
+  answer(step());
+  expect(has("\"breeze_away\":false"), "off read back");
+
+  expect(!p.applyExtra("swing_angle_v", "33", err) && !p.applyExtra("swing_angle_v", "25x", err) &&
+             !p.applyExtra("swing_angle_v", "", err) && !p.applyExtra("swing_angle_v", "10", err), "unlisted angle refused");
+  expect(!strcmp(err.c_str(), "bad value (1, 25, 50, 75, 100)"), "the writable angles named");
+  expect(!p.applyExtra("swing_angle_v", "0", err) &&
+             !strcmp(err.c_str(), "0 is set by the unit; turn swing on and off to return to default"), "vertical 0 refused");
+  expect(!p.applyExtra("swing_angle_h", "0", err) && !strcmp(err.c_str(), "0 is set by the unit"), "horizontal 0 refused");
+  expect(writes(next()).empty(), "nothing written for a refused angle");
+  expect(p.applyExtra("swing_angle_v", "25", err) && p.applyExtra("swing_angle_h", "100", err) &&
+             p.applyExtra("swing_angle_v", "75", err), "angles, newest wins");
+  f = next();
+  expect(writes(f) == "9=4B A=64 1A=0", "one frame for the waiting writes");
+  answer(f);
+  f = step();
+  expect(isRead(f, 0x09), "first read back");
+  answer(f);
+  answer(step());  // status
+  f = step();
+  expect(isRead(f, 0x0A), "second read back");
+  answer(f);
+  expect(has("\"swing_angle_v\":75,\"swing_angle_h\":100"), "angles reported");
+
+  // A refused write names the key; the value is read again.
+  expect(p.applyExtra("swing_angle_v", "1", err), "angle 1");
+  next();
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 0, 0}));
+  expect(has("\"last_error\":\"unit refused swing_angle_v\""), "refused write named");
+  expect(isRead(step(), 0x09), "value read again");
+  p.end();
+
+  // Replies that do not answer a query.
+  bringUpRead(true);
+  f = next();
+  expect(isRead(f, 0x39), "routine read");
+  feedBytes(f);                                                    // echo
+  feedBytes(unitFrame(3, {0xB1, 1, 0x42, 0, 0, 1, 2, 0}));         // another id
+  feed(CAP_B0_ACK);                                                // a write reply
+  run();
+  expect(has("\"self_clean\":false") && has("\"breeze_away\":false"), "not taken");
+  answer(f);
+  answer(step());
+  // Count 0: the unit does not have the id.
+  f = next();
+  expect(isRead(f, 0x42), "next routine read");
+  feedBytes(unitFrame(3, {0xB1, 0, 0}));
+  expect(!has("breeze_away"), "empty reply: unknown");
+  // A query that is not answered gives up alone.
+  f = next();
+  expect(isRead(f, 0x09), "next routine read");
+  fake_ms += 1000;
+  f = step();
+  expect(isStatus(f) && p.linkUp(), "property timeout keeps the link and the polls");
+  p.end();
+
+  // A write that is not answered is sent three times, then reported.
+  bringUpRead(true);
+  expect(p.applyExtra("swing_angle_h", "50", err), "angle");
+  expect(isWrite(next()), "sent");
+  for (int i = 0; i < 2; i++) {
+    fake_ms += 1000;
+    expect(isWrite(step()), "resent");
+  }
+  fake_ms += 1000;
+  f = step();
+  expect(p.linkUp() && has("\"last_error\":\"no reply to swing_angle_h\""), "given up, link up");
+  expect(isRead(f, 0x0A), "then read");
+  p.end();
+
+  // Modes and power.
+  bringUpRead(false);
+  expect(!p.applyExtra("breeze_away", "on", err), "no breeze away while off");
+  expect(!p.applyExtra("swing_angle_v", "25", err) && !strcmp(err.c_str(), "no swing angle while off"), "no angle off");
+  p.end();
+  unit = Unit();
+  unit.modeByte = 0x88;  // heat
+  bringUp();
+  serve(9);
+  expect(!p.applyExtra("breeze_away", "on", err) && !strcmp(err.c_str(), "not allowed in this mode"), "not in heat");
+  p.end();
+  // A later command changes the mode after the value was accepted: replaced, not sent.
+  bringUpRead(true);
+  expect(p.applyExtra("breeze_away", "on", err) && p.apply(heat, err), "breeze away, then heat");
+  expect(p.replacedKeys() == keyBit(AK_BREEZE_AWAY), "breeze away replaced by the mode");
+  f = step();
+  expect(isSet(f), "set frame first");
+  answer(f);
+  for (int i = 0; i < 5; i++) {
+    f = step();
+    expect(!isWrite(f), "no breeze away in heat");
+    answer(f);
+  }
+  expect(!has("last_error"), "a replacement sets no last_error");
+  p.end();
+  // The remote changes the mode after the value was accepted: not sent, and no command replaced it.
+  auto remoteHeat = [&]() {
+    unit.modeByte = 0x88;
+    feedBytes(unit.status());
+  };
+  bringUpRead(true);
+  expect(p.applyExtra("breeze_away", "on", err), "breeze away, then the remote");
+  remoteHeat();
+  for (int i = 0; i < 5; i++) {
+    f = step();
+    expect(!isWrite(f), "no breeze away in heat from the remote");
+    answer(f);
+  }
+  expect(has("\"last_error\":\"breeze_away not sent\""), "reported");
+  expect(p.failedKeys() == keyBit(AK_BREEZE_AWAY) && !p.replacedKeys(), "reported: not replaced");
+  p.end();
+
+  // Several properties of one frame: last_error names each of them.
+  auto bothAngles = [&]() {
+    bringUpRead(true);
+    expect(p.applyExtra("swing_angle_v", "25", err) && p.applyExtra("swing_angle_h", "50", err), "both angles");
+  };
+  bothAngles();
+  expect(writes(next()) == "9=19 A=32 1A=0", "both in one frame");
+  feedBytes(unitFrame(2, {0xB0, 2, 0x09, 0, 0x11, 0, 0x0A, 0, 0x11, 0, 0}));
+  expect(has("\"last_error\":\"unit refused swing_angle_v, swing_angle_h\""), "both refused writes named");
+  p.end();
+  bothAngles();
+  expect(isWrite(next()), "both sent");
+  for (int i = 0; i < 2; i++) {
+    fake_ms += 1000;
+    expect(isWrite(step()), "both resent");
+  }
+  fake_ms += 1000;
+  step();
+  expect(has("\"last_error\":\"no reply to swing_angle_v, swing_angle_h\""), "both unanswered named");
+  p.end();
+  bothAngles();
+  ClimateCommand stop;
+  stop.mode = CL_OFF;
+  expect(p.apply(stop, err), "then off");
+  for (int i = 0; i < 6; i++) {
+    f = step();
+    expect(!isWrite(f), "no angle write once off");
+    answer(f);
+  }
+  expect(p.replacedKeys() == (keyBit(AK_SWING_ANGLE_V) | keyBit(AK_SWING_ANGLE_H)) && !has("last_error"),
+         "both replaced by off");
+  p.end();
+  bothAngles();
+  unit.power = false;
+  feedBytes(unit.status());
+  for (int i = 0; i < 6; i++) {
+    f = step();
+    expect(!isWrite(f), "no angle write once the remote switched off");
+    answer(f);
+  }
+  expect(has("\"last_error\":\"swing_angle_v, swing_angle_h not sent\""), "both unsent named");
+  p.end();
+
+  // One property not sent and another refused or unanswered: last_error keeps both.
+  // Breeze away off and an angle, then the remote sets heat: one write that leaves breeze away out.
+  auto offAndAngle = [&]() {
+    bringUpRead(true);
+    expect(p.applyExtra("breeze_away", "off", err) && p.applyExtra("swing_angle_v", "25", err),
+           "breeze away off, angle");
+    remoteHeat();
+    for (int i = 0; i < 4 && !isWrite(f = step()); i++) answer(f);
+    expect(writes(f) == "9=19 1A=0", "angle alone");
+  };
+  offAndAngle();
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 0, 0}));
+  expect(has("\"last_error\":\"unit refused swing_angle_v; breeze_away not sent\""), "refused and unsent");
+  p.end();
+  offAndAngle();
+  for (int i = 0; i < 2; i++) {
+    fake_ms += 1000;
+    expect(isWrite(step()), "angle resent");
+  }
+  fake_ms += 1000;
+  step();
+  expect(has("\"last_error\":\"no reply to swing_angle_v; breeze_away not sent\""), "unanswered and unsent");
+  p.end();
+  // A command accepted while the write is on the wire clears the text: only the new failure is named.
+  offAndAngle();
+  expect(p.applyExtra("beeper", "on", err), "a command in between");
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 0, 0}));
+  expect(has("\"last_error\":\"unit refused swing_angle_v\""), "no old unsent note");
+  expect(p.applyExtra("beeper", "off", err), "beeper back off for the later tests");
+  p.end();
+  // Breeze away on waits behind the angle: left out after the angle was refused, both stay named.
+  bringUpRead(true);
+  expect(p.applyExtra("breeze_away", "on", err) && p.applyExtra("swing_angle_v", "25", err), "breeze away on, angle");
+  remoteHeat();
+  for (int i = 0; i < 4 && !isWrite(f = step()); i++) answer(f);
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 0, 0}));
+  for (int i = 0; i < 4; i++) answer(step());
+  expect(has("\"last_error\":\"unit refused swing_angle_v; breeze_away not sent\""), "held back one named too");
+  p.end();
+
+  for (const char *k : {"breeze_away", "ionizer"})
+    expect(p.extraInfo(k, info) && info.kind == EX_BOOL && info.available, k);
+  for (const char *k : {"swing_angle_v", "swing_angle_h"}) {
+    expect(p.extraInfo(k, info) && info.kind == EX_CHOICE && info.available, k);
+    const char *values[] = {"1", "25", "50", "75", "100"};
+    const char *names[] = {"1 %", "25 %", "50 %", "75 %", "100 %"};
+    for (int i = 0; i < 5; i++) expect(!strcmp(info.options[i], values[i]) && !strcmp(info.labels[i], names[i]), k);
+    expect(!info.options[5] && !info.labels[5], "five positions");
+  }
+  expect(p.extraReadOnly("self_clean") && !p.extraInfo("self_clean", info) && !p.extraReadOnly("breeze_away"),
+         "self clean is a reading");
+}
+
+static void testIonizer() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  bringUpRead(true);
+  expect(p.applyExtra("ionizer", "on", err), "ionizer on");
+  Bytes f = step();
+  expect(isSet(f) && (f[MIDEA_OFS_DATA + 9] & 0x20) && !(f[MIDEA_OFS_DATA + 10] & 0x04),
+         "ionizer alone sends a set frame: data byte 9 bit 0x20, Fahrenheit unchanged");
+  answer(f);
+  expect(has("\"ionizer\":true,") && has("\"fahrenheit\":false"), "reported from the status");
+  expect(p.applyExtra("ionizer", "on", err), "already on");
+  f = step();
+  expect(!isSet(f), "nothing to send");
+  answer(f);
+  expect(p.applyExtra("fahrenheit", "on", err), "another setting");
+  f = next();
+  expect(isSet(f) && (f[MIDEA_OFS_DATA + 9] & 0x20), "other set frames keep the ionizer");
+  answer(f);
+  expect(p.applyExtra("ionizer", "off", err), "off");
+  f = next();
+  expect(isSet(f) && !(f[MIDEA_OFS_DATA + 9] & 0x20), "bit cleared");
+  p.end();
+}
+
+// A unit whose capability reply has none of the functions gets no property frame.
+static void testNoProperties() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ExtraInfo info;
+  startWith(STATUS);
+  run();
+  feed(CAPS_REPLY_NONE_USABLE);
+  run();
+  expect(p.discoveryReady(), "answered: discovery may go");
+  unit = Unit();
+  for (int i = 0; i < 20; i++) {
+    Bytes f = step();
+    expect(f.size() > 10 && f[10] != 0xB0 && f[10] != 0xB1, "no property frame");
+    answer(f);
+  }
+  for (const char *k : {"breeze_away", "ionizer", "swing_angle_v", "swing_angle_h"}) {
+    expect(!p.applyExtra(k, "1", err) && !strcmp(err.c_str(), "not supported"), "not supported");
+    expect(p.extraInfo(k, info) && !info.available, "not available");
+  }
+  expect(!has("self_clean") && !has("ionizer"), "keys left out");
+  p.end();
+
+  // A capability request that is never answered does not hold discovery back for ever.
+  startWith(STATUS);
+  run();
+  expect(!p.discoveryReady(), "waiting for the capabilities");
+  for (int i = 0; i < 3; i++) {
+    fake_ms += 2000;
+    run();
+  }
+  expect(p.discoveryReady(), "given up: discovery may go");
+  p.end();
+}
+
+static void collect(void *ctx, const std::string &topic, const std::string &payload) {
+  tplDump(topic, payload);
+  static_cast<std::vector<std::pair<std::string, std::string>> *>(ctx)->emplace_back(topic, payload);
+}
+
+// The longest documents, and the new keys through the API and discovery.
+static void testDocuments() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  bringUpRead(true);
+  unit.angleV = unit.angleH = 100;
+  for (int i = 0; i < 4; i++) answer(next());
+  p.applyExtra("swing_angle_v", "100", err);
+  next();
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 0, 0}));
+  const std::string x = extras();
+  const std::string error = "unit refused swing_angle_v";
+  expect(x.find(error) != std::string::npos && x.find("\"swing_angle_h\":100") != std::string::npos, "all keys");
+  // Every switch false, three digit angles and the longest last_error text fit.
+  expect(x.size() - error.size() + (MIDEA_ERROR_MAX - 1) < MIDEA_EXTRAS_MAX - 1, "extras buffer holds the worst case");
+  const std::vector<JsonField> fields = apiExtras(x);
+  expect(fields.size() == 12, "twelve extras, a whole document");
+
+  const std::string caps = apiCapabilitiesJson(&p, fields);
+  expect(caps.size() < API_CAPABILITIES_RESERVE, "capabilities within the reserve");
+  expect(caps.find("{\"key\":\"self_clean\",\"type\":\"bool\",\"writable\":false,\"name\":\"Self clean running\"}") !=
+             std::string::npos, "self clean is not writable");
+  for (const char *name : {"Keep air off people", "Ionizer", "Vertical swing angle", "Horizontal swing angle"})
+    expect(caps.find(std::string("\"name\":\"") + name + "\"") != std::string::npos, name);
+  ApiCommand c;
+  std::string why;
+  std::vector<JsonField> in;
+  auto parse = [&](const char *json) {
+    return apiParseObject(json, in, why) && apiParseCommand(in, p, fields, -1, c, why);
+  };
+  expect(!parse("{\"self_clean\":true}") && why == "read-only key self_clean", "API refuses self_clean");
+  expect(parse("{\"swing_angle_v\":25}") && parse("{\"swing_angle_v\":\"25\"}") && parse("{\"ionizer\":true}"),
+         "API takes the new keys");
+  // 0 as a number or a string reaches the module, which refuses it with its own text.
+  for (const char *json : {"{\"swing_angle_v\":0}", "{\"swing_angle_v\":\"0\"}", "{\"swing_angle_h\":\"0\"}"})
+    expect(parse(json) && c.extras.size() == 1 && c.extras[0].second == "0", json);
+  expect(!parse("{\"swing_angle_v\":\"33\"}") && why == "bad value of swing_angle_v", "unlisted string refused");
+
+  DiscoveryInfo d;
+  d.id = "minisplit_1";
+  d.name = "minisplit-1";
+  d.firmware = "2.0.0";
+  d.protocol = p.name();
+  d.base = "minisplit/1";
+  d.discPrefix = "homeassistant";
+  d.caps = p.caps();
+  apiTargetSpan(p, d.targetMin, d.targetMax);
+  d.extras = fields;
+  for (const JsonField &f : fields) {
+    if (p.extraReadOnly(f.key.c_str())) d.readOnly.push_back(f.key);
+    ExtraInfo info;
+    if (p.extraInfo(f.key.c_str(), info)) d.info.emplace_back(f.key, info);
+  }
+  d.auxSensors = false;
+  std::vector<std::pair<std::string, std::string>> out;
+  apiDiscovery(d, collect, &out);
+  auto payload = [&](const char *topic) {
+    for (const auto &m : out)
+      if (m.first == topic) return m.second;
+    return std::string();
+  };
+  const std::string select = payload("homeassistant/select/minisplit_1_swing_angle_v/config");
+  expect(select.find("\"ops\":[\"1 %\",\"25 %\",\"50 %\",\"75 %\",\"100 %\"]") != std::string::npos, "select");
+  expect(select.size() + 80 < 1536, "select payload within the MQTT buffer");
+  expect(!payload("homeassistant/binary_sensor/minisplit_1_self_clean/config").empty() &&
+             payload("homeassistant/switch/minisplit_1_self_clean/config").empty(), "self clean: binary sensor");
+  expect(!payload("homeassistant/switch/minisplit_1_clean_schedule/config").empty(), "weekly self clean switch");
+  p.end();
+}
+
+// The scheduler and the module together: the night is recorded from what the unit answers.
+static void testScheduled() {
+  AcProtocol &p = mideaProtocol();
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  const time_t slot = 1798945200;  // Sunday 2027-01-03 03:00 UTC
+  for (int refuse = 0; refuse < 2; refuse++) {
+    Config c;
+    configDefaults(c);
+    c.clean_enabled = true;
+    CleanScheduler s;
+    bringUpRead(false);
+    s.tick(c, slot - 1, &p, false);
+    s.tick(c, slot, &p, false);
+    expect(writes(next()) == "39=1 1A=0", "scheduled start sent");
+    s.tick(c, slot + 30, &p, false);
+    expect(s.record().result == CLEAN_NONE, "not decided before the reply");
+    if (refuse) feedBytes(unitFrame(2, {0xB0, 1, 0x39, 0, 0x11, 1, 0, 0}));
+    else {
+      feed(CAP_B0_ACK);
+      run();
+    }
+    s.tick(c, slot + 31, &p, false);
+    expect(s.record().result == (refuse ? CLEAN_REFUSED : CLEAN_SENT), "night recorded from the reply");
+    p.end();
+  }
+  Config c;
+  configDefaults(c);
+  c.clean_enabled = true;
+  CleanScheduler s;
+  bringUpRead(true);
+  s.tick(c, slot - 1, &p, false);
+  s.tick(c, slot, &p, false);
+  expect(s.running() && writes(next()) == "39=1 1A=0", "unit on: started, and to be set back");
+  p.end();
+}
+
+// A whole night with a running unit: start, clean for 32 minutes, the settings back.
+static void testScheduledRestore() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  const time_t slot = 1798945200;
+  Config c;
+  configDefaults(c);
+  c.clean_enabled = true;
+  c.clean_armed_since = slot - 86400;
+  CleanScheduler s;
+  bringUpRead(true);
+  expect(p.applyExtra("swing_angle_v", "25", err) && p.applyExtra("breeze_away", "on", err), "settings before");
+  serve(8);
+  RestoreSnap snap = {};
+  expect(p.restoreSnapshot(snap) && snap.proto == PROTO_MIDEA && snap.mode == CL_COOL, "snapshot of a running unit");
+  time_t t = slot;
+  auto second = [&]() {
+    const Bytes f = step();
+    answer(f);
+    s.tick(c, t++, &p, false);
+    return f;
+  };
+  s.tick(c, t++, &p, false);
+  for (int i = 0; i < 30; i++) second();
+  expect(!unit.power && unit.clean == 1 && s.record().result == CLEAN_SENT && s.record().restore == RESTORE_PENDING,
+         "cleaning, unit off");
+  expect(p.selfCleanRunning() == 1 && !p.restoreSnapshot(snap), "running; no snapshot of a cleaning unit");
+  // The clean loses the angle and breeze away, so that the restore has something to write.
+  unit.angleV = 0;
+  unit.breeze = 1;
+  for (int i = 0; i < 32 * 60; i++) second();
+  unit.clean = 0;
+  bool set = false, angle = false, zero = false;
+  for (int i = 0; i < 90; i++) {
+    const Bytes f = second();
+    set = set || isSet(f);
+    angle = angle || writes(f).find("9=19") != std::string::npos;
+    zero = zero || (" " + writes(f)).find(" A=") != std::string::npos;
+  }
+  expect(set && unit.power && unit.modeByte == 0x48, "set frame: on, cool, 24 C");
+  expect(angle && unit.angleV == 25 && unit.breeze == 2, "angle and breeze away written again");
+  // The snapshot holds the horizontal angle 0 of a unit with no fixed one: it is not written and nothing is reported.
+  expect(!zero && !has("last_error"), "angle 0 not restored");
+  expect(s.record().restore == RESTORE_DONE && !s.running(), "restored");
+  p.end();
+}
+
+// What the review of the second round found (round2-review.md).
+static void testRound2Findings() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  uint32_t minS = 0, maxS = 0;
+  p.cleanDuration(minS, maxS);
+  expect(minS == 29 * 60 && maxS == 50 * 60, "Midea duration limits");
+
+  // A power off takes the place of a start that has not gone out.
+  bringUpRead(true);
+  ClimateCommand off;
+  off.mode = CL_OFF;
+  expect(p.startSelfClean(err) && p.apply(off, err), "start, then off");
+  expect(p.selfCleanOutcome() == CSEND_REPLACED, "the start is dropped");
+  for (int i = 0; i < 20; i++) {
+    const Bytes f = next();
+    expect(writes(f).find("39=1") == std::string::npos, "no start after the off");
+    answer(f);
+  }
+  p.end();
+
+  // Property writes of a restore wait while the set reply still shows the unit off.
+  for (int comesOn = 0; comesOn < 2; comesOn++) {
+    bringUpRead(true);
+    expect(p.applyExtra("swing_angle_v", "25", err), "angle");
+    serve(8);
+    RestoreSnap snap = {};
+    expect(p.restoreSnapshot(snap), "snapshot");
+    expect(p.apply(off, err), "off");
+    serve(8);
+    unit.angleV = 0;
+    expect(p.restoreApply(snap, err), "restore");
+    Bytes f = next();
+    for (int i = 0; i < 10 && !isSet(f); i++) {
+      answer(f);
+      f = next();
+    }
+    expect(isSet(f) && writes(f).empty(), "the set frame goes first");
+    unit.power = false;  // the reply to the set frame: still off
+    const Bytes still = unit.status();
+    feedBytes(unitFrame(2, Bytes(still.begin() + 10, still.end() - 2)));
+    unit.power = comesOn != 0;
+    bool angle = false;
+    for (int i = 0; i < 20; i++) {
+      const Bytes g = next();
+      angle = angle || writes(g).find("9=19") != std::string::npos;
+      answer(g);
+    }
+    expect(angle == (comesOn != 0), "angle written once the unit is on, dropped if it stays off");
+    p.end();
+  }
+}
+
+// What the review of the first round found (midea-props-review.md).
+static void testReviewFindings() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  // Discovery waits for the answer to the last first-round read, not only for its query.
+  unit = Unit();
+  bringUp();
+  for (int i = 0; i < 3; i++) {
+    answer(next());
+  }
+  const Bytes last = next();
+  expect(isRead(last, 0x0A) && !p.discoveryReady(), "fourth read sent, not answered: discovery waits");
+  answer(last);
+  expect(p.discoveryReady(), "answered");
+  p.end();
+  // A read that is never answered ends the wait with its timeout.
+  unit = Unit();
+  bringUp();
+  for (int i = 0; i < 3; i++) answer(next());
+  next();
+  serve(3);
+  expect(p.discoveryReady(), "timed out: discovery goes");
+  p.end();
+
+  // 0x0039 unanswered three times in a row: not known any more, and commands are taken again.
+  bringUpRead(false);
+  unit.clean = 1;
+  for (int i = 0; i < 4; i++) answer(next());
+  expect(p.selfCleanRunning() == 1, "cleaning");
+  for (int i = 0; i < 3; i++) {
+    expect(isRead(next(), 0x39), "asked");
+    serve(3);
+  }
+  ClimateCommand off;
+  off.mode = CL_OFF;
+  expect(p.selfCleanRunning() == -1 && p.apply(off, err), "unanswered: not stuck");
+  p.end();
+
+  // A late reply to an earlier write does not end a clean start.
+  bringUpRead(false);
+  expect(p.startSelfClean(err), "queued");
+  expect(isWrite(next()), "on the wire");
+  feedBytes(unitFrame(2, {0xB0, 1, 0x42, 0, 0, 1, 2, 0}));
+  expect(p.selfCleanOutcome() == CSEND_PENDING, "another write's reply is not ours");
+  feedBytes(unitFrame(2, {0xB0, 1, 0x39, 0, 0x11, 1, 0, 0}));
+  expect(p.selfCleanOutcome() == CSEND_REFUSED, "the refusal still arrives");
+  p.end();
+
+  // While the start is on the wire only a switch on is taken.
+  bringUpRead(true);
+  expect(p.startSelfClean(err), "queued");
+  expect(isWrite(next()), "on the wire");
+  ClimateCommand warm, cool;
+  warm.target = 22.0f;
+  cool.mode = CL_COOL;
+  expect(!p.apply(warm, err) && !p.apply(off, err) && !p.applyExtra("fahrenheit", "on", err), "refused on the wire");
+  // Mode and preset in one command.
+  expect(p.apply(cool, err), "switch on accepted");
+  p.end();
+  bringUpRead(false);
+  unit.clean = 1;
+  for (int i = 0; i < 4; i++) answer(next());
+  expect(!p.applyExtra("turbo", "on", err), "preset alone refused while cleaning");
+  expect(p.apply(cool, err) && p.applyExtra("turbo", "on", err), "preset with the switch on taken");
+  p.end();
+
+  // A system set to Fahrenheit: 72 F and 74 F.
+  bringUpRead(true);
+  warm.target = 22.2222f;
+  expect(p.apply(warm, err), "72 F taken");
+  answer(next());
+  expect(p.state().target == 22.0f, "as 22.0");
+  warm.target = 23.3333f;
+  expect(p.apply(warm, err), "74 F taken");
+  answer(next());
+  expect(p.state().target == 23.5f, "as 23.5");
+  ExtraInfo info;
+  expect(p.extraInfo("breeze_away", info) && info.help &&
+             !strcmp(info.help, "Aims the louvers so the air does not blow straight at people. Cool, dry and fan only."),
+         "help text");
+  p.end();
+}
+
+// The state document as apiv1.cpp builds it for this module.
+static std::string stateDoc(const CommandSeq &q) {
+  AcProtocol &p = mideaProtocol();
+  String x;
+  p.extrasJson(x);
+  return apiClimateJson(p.name(), p.linkUp(), &p.state(), x.c_str(), q.done, p.failedKeys());
+}
+static bool stateHas(const CommandSeq &q, const std::string &part) { return stateDoc(q).find(part) != std::string::npos; }
+
+// midea-props-design.md, Addendum 17 and its critique B1, B3, S6: "cmd_seq" follows the last number only while the
+// module has nothing outstanding, and "error_keys" names every setting that was taken and then not sent or refused.
+static void testCommandIdentity() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  CommandSeq q;
+  q.start(100);
+  // A POST as apiv1.cpp takes it: queued, numbered, and apiLoop() looks at the module.
+  auto post = [&]() {
+    const uint16_t n = q.take();
+    p.numbered(n);
+    q.poll(&p);
+    return n;
+  };
+  auto pass = [&](const Bytes &f) {
+    answer(f);
+    q.poll(&p);
+  };
+  auto nextWrite = [&]() {
+    Bytes f = next();
+    for (int i = 0; i < 8 && !isWrite(f); i++) {
+      pass(f);
+      f = next();
+    }
+    return f;
+  };
+  auto drain = [&](int n) {
+    for (int i = 0; i < n; i++) pass(step());
+  };
+  ClimateCommand cool, heat, warm, off, low;
+  cool.mode = CL_COOL;
+  heat.mode = CL_HEAT;
+  warm.target = 22.0f;
+  off.mode = CL_OFF;
+  low.fan = CF_LOW;
+
+  // Two commands merged into one frame finish together.
+  bringUpRead(true);
+  expect(!p.busy() && p.failedKeys() == 0, "seq: nothing outstanding after the start");
+  q.poll(&p);
+  expect(p.apply(heat, err), "seq: heat");
+  const uint16_t first = post();
+  expect(p.apply(warm, err), "seq: set point");
+  const uint16_t second = post();
+  expect(first == 101 && second == 102 && q.done == 100 && p.busy(), "seq: numbered, not finished while queued");
+  Bytes f = next();
+  expect(isSet(f) && q.done == 100 && p.busy(), "seq: one frame, on the wire, not finished");
+  pass(f);
+  expect(!p.busy() && q.done == 102 && stateHas(q, "\"cmd_seq\":102,\"extras\":"), "seq: both finished by the answer");
+
+  // One command split into two frames is finished by the second answer (a preset kept over a mode change).
+  bringUpRead(true);
+  q.poll(&p);
+  expect(p.applyExtra("turbo", "on", err) && p.apply(heat, err), "seq: heat with turbo");
+  const uint16_t split = post();
+  f = next();
+  expect(isSet(f), "seq: first frame");
+  pass(f);
+  expect(p.busy() && q.done != split, "seq: not finished between the frames");
+  f = next();
+  expect(isSet(f), "seq: second frame");
+  pass(f);
+  expect(!p.busy() && q.done == split, "seq: finished");
+
+  // A property write that is held back keeps the number back while a later set frame completes.
+  bringUpRead(false);
+  q.poll(&p);
+  expect(p.apply(cool, err) && p.applyExtra("swing_angle_v", "25", err), "held: switch on with an angle");
+  const uint16_t held = post();
+  f = next();
+  expect(isSet(f), "held: the set frame goes first");
+  answer(f);
+  q.poll(&p);
+  expect(p.busy() && q.done != held, "held: the write still waits");
+  f = next();
+  expect(isWrite(f), "held: then the write");
+  expect(p.busy() && q.done != held, "held: on the wire");
+  pass(f);
+  expect(!p.busy() && q.done == held && p.failedKeys() == 0, "held: finished by the write's reply");
+
+  // Round 17 review W4: a numbered write that is skipped leaves its number behind for no later one.
+  bringUpRead(true);
+  q.poll(&p);
+  expect(p.applyExtra("swing_angle_v", "25", err), "skipped: angle");
+  post();
+  expect(p.apply(off, err), "skipped: off before the write goes");
+  post();
+  drain(4);
+  expect(!p.busy() && (p.failedKeys() & keyBit(AK_SWING_ANGLE_V)), "skipped: not sent");
+  expect(p.apply(cool, err) && p.applyExtra("swing_angle_v", "25", err), "skipped: a write without a number waits");
+  p.numbered(0);
+  expect(p.apply(warm, err), "skipped: a set point behind it");
+  const uint16_t after = post();
+  f = next();
+  expect(isSet(f), "skipped: the set frame");
+  pass(f);
+  expect(p.busy() && q.done == after, "skipped: the set point is finished while the write waits");
+  drain(4);
+
+  // A command that writes no property is not held back by a write that waits.
+  bringUpRead(false);
+  q.poll(&p);
+  expect(p.apply(cool, err) && p.applyExtra("swing_angle_v", "25", err), "borrowed: an MQTT write waits");
+  p.numbered(0);
+  expect(p.apply(warm, err), "borrowed: a POSTed set point");
+  const uint16_t plain = post();
+  f = next();
+  expect(isSet(f), "borrowed: the set frame");
+  pass(f);
+  expect(p.busy() && q.done == plain, "borrowed: finished while the write waits");
+  drain(4);
+  // One that asks for the waiting write again waits for it.
+  bringUpRead(false);
+  q.poll(&p);
+  expect(p.apply(cool, err) && p.applyExtra("swing_angle_v", "25", err), "asked: a write waits");
+  p.numbered(0);
+  expect(p.applyExtra("swing_angle_v", "25", err), "asked: POSTed again");
+  const uint16_t asked = post();
+  f = next();
+  expect(isSet(f), "asked: the set frame");
+  pass(f);
+  expect(p.busy() && q.done != asked, "asked: held by the write");
+  drain(4);
+  expect(!p.busy() && q.done == asked, "asked: finished by it");
+
+  // Refused by the unit: the key is named until a newer command for it is taken; others stay.
+  expect(p.applyExtra("swing_angle_v", "50", err), "refused: angle");
+  post();
+  f = nextWrite();
+  feedBytes(unitFrame(2, {0xB0, 1, 0x09, 0, 0x11, 1, 0, 0}));
+  q.poll(&p);
+  expect(isWrite(f) && !p.busy() && p.failedKeys() == keyBit(AK_SWING_ANGLE_V) &&
+             stateHas(q, "\"error_keys\":[\"swing_angle_v\"],\"extras\":"), "refused: named");
+  drain(3);
+  expect(p.apply(warm, err) && p.failedKeys() == keyBit(AK_SWING_ANGLE_V), "refused: another command keeps it");
+  post();
+  drain(3);
+  expect(p.applyExtra("swing_angle_v", "75", err) && p.failedKeys() == 0, "refused: a newer one for the key clears it");
+  post();
+  drain(4);
+  expect(!stateHas(q, "error_keys"), "refused: left out when nothing failed");
+
+  // Unanswered write: named, unless a newer value for the key waits.
+  expect(p.applyExtra("swing_angle_h", "25", err), "unanswered: angle");
+  f = nextWrite();
+  expect(isWrite(f) && p.applyExtra("swing_angle_h", "50", err), "unanswered: a newer one while on the wire");
+  for (int i = 0; i < 2; i++) { fake_ms += 2000; run(); }
+  fake_ms += 2000;
+  sent.clear();
+  mideaProtocol().loop();
+  expect(p.failedKeys() == 0, "unanswered: the newer value is not failed");
+  drain(6);
+  expect(p.failedKeys() == 0 && !p.busy(), "unanswered: newer value written");
+  expect(p.applyExtra("swing_angle_h", "25", err), "unanswered: again");
+  f = nextWrite();
+  for (int i = 0; i < 3; i++) { fake_ms += 2000; run(); }
+  sent.clear();
+  expect(p.failedKeys() == keyBit(AK_SWING_ANGLE_H) && !p.busy(), "unanswered: named");
+
+  // Left out of the set frame: every one of them, not only the one "last_error" names.
+  bringUpRead(true);
+  expect(p.apply(low, err) && p.apply(off, err), "dropped: fan, then off");
+  drain(2);
+  expect(p.failedKeys() == keyBit(AK_FAN), "dropped: fan");
+  ClimateCommand both;
+  both.fan = CF_LOW;
+  both.swing = CS_BOTH;
+  bringUpRead(true);
+  expect(p.apply(both, err) && p.apply(off, err), "dropped: fan and swing, then off");
+  drain(2);
+  expect(p.failedKeys() == (keyBit(AK_FAN) | keyBit(AK_SWING)) &&
+             stateHas(q, "\"error_keys\":[\"fan\",\"swing\"]"), "dropped: both named");
+  // A preset replaced by another one.
+  bringUpRead(true);
+  expect(p.applyExtra("eco", "on", err) && p.applyExtra("turbo", "on", err) && p.failedKeys() == keyBit(AK_ECO),
+         "dropped: replaced preset");
+
+  // Link lost with a set frame on the wire and another command queued.
+  bringUpRead(true);
+  q.poll(&p);
+  expect(p.apply(heat, err), "link: heat");
+  post();
+  f = next();
+  expect(isSet(f) && p.apply(warm, err), "link: set point queued behind it");
+  const uint16_t lost = post();
+  fake_ms += 10000;
+  run();
+  q.poll(&p);
+  expect(p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_TARGET)) && !p.busy() && q.done == lost, "link: both named");
+
+  // The TCP bridge pauses the module: what waited is dropped and finished.
+  bringUpRead(true);
+  expect(p.failedKeys() == 0, "pause: begin() clears the keys");
+  expect(p.apply(heat, err) && p.applyExtra("swing_angle_v", "25", err), "pause: queued");
+  const uint16_t paused = post();
+  expect(q.done != paused, "pause: waiting");
+  p.setPaused(true);
+  q.poll(&p);
+  expect(!p.busy() && q.done == paused && p.failedKeys() == (keyBit(AK_MODE) | keyBit(AK_SWING_ANGLE_V)),
+         "pause: finished and named");
+  expect(stateHas(q, "\"error_keys\":[\"mode\",\"swing_angle_v\"]"), "pause: in the state");
+  p.setPaused(false);
+
+  // An unbroken stream: each frame's commands finish with its answer while newer ones wait (round 16 review V8).
+  bringUpRead(true);
+  q.poll(&p);
+  expect(p.apply(heat, err), "stream: heat");
+  uint16_t before = post();
+  f = next();
+  for (int i = 0; i < 4; i++) {
+    expect(isSet(f) && p.apply(i % 2 ? heat : cool, err), "stream: the next one while a frame is out");
+    const uint16_t after = post();
+    expect(q.done != before && p.busy(), "stream: not finished before its answer");
+    pass(f);
+    expect(p.busy() && q.done == before, "stream: finished while the next is queued");
+    before = after;
+    f = next();
+  }
+  pass(f);
+  expect(!p.busy() && q.done == before, "stream: the last");
+
+  // Off for a preset that is not selected queues nothing and so can fail nothing (round 16 review V3).
+  bringUpRead(true);
+  expect(p.applyExtra("turbo", "off", err) && !p.busy(), "unselected preset: nothing queued");
+  p.setPaused(true);
+  expect(p.failedKeys() == 0, "unselected preset: nothing fails at the pause");
+  p.setPaused(false);
+  bringUpRead(true);
+  expect(p.applyExtra("eco", "on", err) && p.applyExtra("turbo", "off", err), "unselected preset: beside a queued one");
+  p.setPaused(true);
+  expect(p.failedKeys() == keyBit(AK_ECO), "unselected preset: only the queued one fails");
+  p.setPaused(false);
+
+  // MQTT, /api/cmd and the self clean take no number: they only keep the module busy.
+  bringUpRead(true);
+  q.poll(&p);
+  const uint16_t done = q.done;
+  expect(p.apply(heat, err), "no number: queued");
+  q.poll(&p);
+  expect(p.busy() && q.done == done && q.last == done, "no number: busy, the count unchanged");
+  drain(3);
+  expect(!p.busy() && q.done == done, "no number: done");
+
+  // The restore of the self clean drops what a user still had queued.
+  bringUpRead(true);
+  RestoreSnap snap = {};
+  expect(p.restoreSnapshot(snap), "restore: snapshot");
+  expect(p.applyExtra("fahrenheit", "on", err) && p.applyExtra("swing_angle_v", "25", err), "restore: user settings");
+  expect(p.restoreApply(snap, err), "restore: applied");
+  expect((p.failedKeys() & keyBit(AK_FAHRENHEIT)) && !(p.failedKeys() & keyBit(AK_MODE)), "restore: user key named");
+  p.end();
+}
+
+// midea-props-design.md, Addendum 18 and its resolutions: the presets, fan and swing one setting turns off (M1..M8,
+// C4, C9, Q5). The set frame has to be that of the settings that stand, and the others are named.
+struct Cmd {
+  const char *key, *value;
+};
+static bool give(const Cmd &c) {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ClimateCommand n;
+  const std::string k = c.key, v = c.value;
+  if (k == "mode") n.mode = v == "off" ? CL_OFF : v == "heat" ? CL_HEAT : v == "auto" ? CL_AUTO : CL_COOL;
+  else if (k == "fan") n.fan = CF_LOW;
+  else if (k == "swing") n.swing = CS_BOTH;
+  else return p.applyExtra(c.key, c.value, err);
+  return p.apply(n, err);
+}
+// The set frame the module sends for cmds from a unit that is on and cooling.
+static Bytes setFor(const std::vector<Cmd> &cmds, const char *what) {
+  mideaProtocol().end();
+  bringUpRead(true);
+  for (const Cmd &c : cmds) expect(give(c), what);
+  return next();
+}
+static void testExclusions() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  const uint32_t turbo = keyBit(AK_TURBO), eco = keyBit(AK_ECO), fan = keyBit(AK_FAN), swing = keyBit(AK_SWING);
+  struct Case {
+    const char *what;
+    std::vector<Cmd> cmds, stand;
+    uint32_t gone;
+  };
+  const std::vector<Case> cases = {
+      {"M1 turbo, eco", {{"turbo", "on"}, {"eco", "on"}}, {{"eco", "on"}}, turbo},
+      {"M2 eco, turbo off", {{"eco", "on"}, {"turbo", "off"}}, {{"eco", "on"}}, 0},
+      {"M3 eco, heat", {{"eco", "on"}, {"mode", "heat"}}, {{"mode", "heat"}}, eco},
+      {"M4 fan, eco", {{"fan", "low"}, {"eco", "on"}}, {{"eco", "on"}}, fan},
+      {"M4 fan, auto mode", {{"fan", "low"}, {"mode", "auto"}}, {{"mode", "auto"}}, fan},
+      {"M5 fan, off", {{"fan", "low"}, {"mode", "off"}}, {{"mode", "off"}}, fan},
+      {"M5 swing, off", {{"swing", "both"}, {"mode", "off"}}, {{"mode", "off"}}, swing},
+      {"Q5 turbo, eco on and off, turbo", {{"turbo", "on"}, {"eco", "on"}, {"eco", "off"}, {"turbo", "on"}},
+       {{"turbo", "on"}}, 0},
+      {"Q5 turbo, eco, turbo", {{"turbo", "on"}, {"eco", "on"}, {"turbo", "on"}}, {{"turbo", "on"}}, eco},
+  };
+  for (const Case &c : cases) {
+    const Bytes want = setFor(c.stand, c.what);
+    const Bytes got = setFor(c.cmds, c.what);
+    if (got != want || p.failedKeys() != c.gone || p.replacedKeys() != c.gone)
+      printf("%s: failed %X replaced %X\n", c.what, unsigned(p.failedKeys()), unsigned(p.replacedKeys()));
+    expect(isSet(got) && got == want, c.what);
+    expect(p.failedKeys() == c.gone && p.replacedKeys() == c.gone && !has("last_error"), c.what);
+  }
+  expect(give({"eco", "on"}) && p.replacedKeys() == 0, "a newer command clears it");
+
+  // C4: the unit cools with sleep; eco is queued, heat drops it, and sleep off still reaches the unit.
+  const auto sleeping = [&](const std::vector<Cmd> &cmds) {
+    p.end();
+    bringUpRead(true);
+    Bytes st = unit.status();
+    st = Bytes(st.begin() + 10, st.end() - 2);
+    st[10] |= 0x01;  // midea_frame.cpp: byte 10, sleep
+    feedBytes(unitFrame(3, st));
+    run();
+    for (const Cmd &c : cmds) expect(give(c), "C4");
+    return next();
+  };
+  const Bytes want = sleeping({{"mode", "heat"}, {"sleep", "off"}});
+  const Bytes got = sleeping({{"eco", "on"}, {"mode", "heat"}, {"sleep", "off"}});
+  expect(isSet(got) && got == want && !(got[MIDEA_OFS_DATA + 10] & 0x01), "C4: sleep off is sent");
+  expect(p.replacedKeys() == eco && p.failedKeys() == eco, "C4: eco named");
+
+  // M8: a command that takes a waiting self clean's place is told by its outcome, not by a key.
+  p.end();
+  bringUpRead(true);
+  expect(p.startSelfClean(err) && give({"mode", "heat"}), "M8: clean, then heat");
+  expect(p.selfCleanOutcome() == CSEND_REPLACED && p.failedKeys() == 0 && p.replacedKeys() == 0, "M8: not a key");
+
+  // C9: a restore takes the place of what a user still has queued.
+  p.end();
+  bringUpRead(true);
+  RestoreSnap snap;
+  expect(p.restoreSnapshot(snap) && give({"eco", "on"}) && p.restoreApply(snap, err), "C9: eco, then a restore");
+  expect(p.replacedKeys() == eco && p.failedKeys() == eco, "C9: eco named");
+  p.end();
+}
+
+// ---- The command sequence test (pairs.h).
+// The unit: the status bytes C0, power, mode and set point, fan, ..., and the values of the properties.
+struct PairUnit {
+  Bytes st;
+  uint8_t clean, breeze, angleV, angleH;
+};
+static void pairAnswer(PairUnit &u, const Bytes &f) {
+  const uint8_t *d = f.data() + MIDEA_OFS_DATA;
+  if (isStatus(f)) feedBytes(unitFrame(3, u.st));
+  else if (isSet(f)) {
+    // StatusData.h:69-136: the bytes of a set frame where the status has them; eco is asked with 0x80 and reported
+    // with 0x10.
+    u.st[1] = d[1] & 0x01;
+    for (int i : {2, 3, 7, 8, 10, 21}) u.st[i] = d[i];
+    u.st[9] = static_cast<uint8_t>((d[9] & 0x20) | ((d[9] & 0x80) ? 0x10 : 0));
+    feedBytes(unitFrame(2, u.st));
+  } else if (f.size() > 14 && d[0] == 0xB1) {
+    const uint16_t id = static_cast<uint16_t>(f[12] | (f[13] << 8));
+    const uint8_t v = id == 0x39 ? u.clean : id == 0x42 ? u.breeze : id == 0x09 ? u.angleV : u.angleH;
+    feedBytes(unitFrame(3, {0xB1, 1, f[12], f[13], 0, 1, v, 0}));
+  } else if (isWrite(f)) {
+    Bytes r = {0xB0, f[11]};
+    for (size_t i = 0, at = 12; i < f[11]; i++, at += 4) {
+      const uint16_t id = static_cast<uint16_t>(f[at] | (f[at + 1] << 8));
+      if (id == 0x42) u.breeze = f[at + 3];
+      if (id == 0x09) u.angleV = f[at + 3];
+      if (id == 0x0A) u.angleH = f[at + 3];
+      r.insert(r.end(), {f[at], f[at + 1], 0, 1, f[at + 3]});
+    }
+    r.push_back(0);
+    feedBytes(unitFrame(2, r));
+  }
+}
+static RestoreSnap pairSnap;  // the settings of the unit before the sequence
+static bool giveItem(const PairItem &c) {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  ClimateCommand n;
+  const std::string &k = c.key, &v = c.value;
+  if (k == "selfclean") return p.startSelfClean(err);
+  if (k == "restore") return p.restoreApply(pairSnap, err);
+  if (k == "report") {
+    feed(CAPS_REPLY);
+    run();
+    return true;
+  }
+  if (k == "mode")
+    n.mode = v == "off" ? CL_OFF : v == "auto" ? CL_AUTO : v == "cool" ? CL_COOL : v == "dry" ? CL_DRY
+             : v == "heat" ? CL_HEAT : CL_FAN;
+  else if (k == "fan")
+    n.fan = v == "auto" ? CF_AUTO : v == "low" ? CF_LOW : v == "medium" ? CF_MEDIUM : v == "high" ? CF_HIGH
+            : v == "turbo" ? CF_TURBO : CF_QUIET;
+  else if (k == "swing") n.swing = v == "off" ? CS_OFF : v == "vertical" ? CS_VERTICAL : v == "horizontal" ? CS_HORIZONTAL : CS_BOTH;
+  else if (k == "target") n.target = static_cast<float>(atof(v.c_str()));
+  else return p.applyExtra(c.key.c_str(), c.value.c_str(), err);
+  return p.apply(n, err);
+}
+// Whether the unit's status and property values hold the value of c.
+static bool holds(const PairUnit &u, const PairItem &c) {
+  MideaStatus s;
+  const Bytes frame = unitFrame(3, u.st);
+  mideaParseStatus(frame.data(), frame.size(), s);
+  const std::string &k = c.key, &v = c.value;
+  if (k == "mode") {
+    if (v == "off") return !s.power;
+    const int m = v == "auto" ? MM_AUTO : v == "cool" ? MM_COOL : v == "dry" ? MM_DRY : v == "heat" ? MM_HEAT : MM_FAN_ONLY;
+    return s.power && s.mode == m;
+  }
+  if ((k == "fan" || k == "swing") && !s.power) return false;  // an off unit keeps what it had
+  if (k == "fan")
+    return s.fan == (v == "auto" ? MIDEA_FAN_AUTO : v == "low" ? MIDEA_FAN_LOW : v == "medium" ? MIDEA_FAN_MEDIUM
+                     : v == "high" ? MIDEA_FAN_HIGH : v == "turbo" ? MIDEA_FAN_TURBO : MIDEA_FAN_SILENT);
+  if (k == "swing")
+    return s.swing == (v == "off" ? MIDEA_SWING_OFF : v == "vertical" ? MIDEA_SWING_VERTICAL
+                       : v == "horizontal" ? MIDEA_SWING_HORIZONTAL : MIDEA_SWING_BOTH);
+  if (k == "target") return s.target == static_cast<float>(atof(v.c_str()));
+  if (k == "swing_angle_v") return u.angleV == atoi(v.c_str());
+  if (k == "swing_angle_h") return u.angleH == atoi(v.c_str());
+  if (k == "breeze_away") return (u.breeze == 2) == (v == "on");
+  if (k == "beeper") return true;  // no status carries it
+  bool on = false;
+  if (k == "eco") on = s.preset == MP_ECO;
+  else if (k == "turbo") on = s.preset == MP_TURBO;
+  else if (k == "sleep") on = s.preset == MP_SLEEP;
+  else if (k == "freeze_protection") on = s.preset == MP_FREEZE_PROTECTION;
+  else if (k == "fahrenheit") on = u.st[10] & MIDEA_RAW_FAHRENHEIT_BIT;
+  else if (k == "ionizer") on = u.st[9] & MIDEA_RAW_ANION_BIT;
+  return on == (v == "on");
+}
+static void testPairs() {
+  enum { COOL, FAN, HEAT, OFF };
+  static const PairCase CASES[] = {
+      // M1: a preset on drops a waiting other preset.
+      {COOL, "eco=on turbo=on", "eco", "eco"},
+      {COOL, "turbo=on eco=on", "turbo", "turbo"},
+      {HEAT, "sleep=on turbo=on", "sleep", "sleep"},
+      {HEAT, "turbo=on freeze_protection=on", "turbo", "turbo"},
+      // M2: a preset off leaves a waiting other preset queued.
+      {COOL, "eco=on turbo=off", "", ""},
+      {COOL, "turbo=off eco=on", "", ""},
+      {COOL, "eco=on eco=off", "", ""},
+      // M3: a mode without the preset drops it.
+      {COOL, "turbo=on mode=dry", "turbo", "turbo"},
+      {COOL, "mode=dry turbo=on", nullptr, nullptr},
+      {COOL, "eco=on mode=heat", "eco", "eco"},
+      {COOL, "mode=heat eco=on", nullptr, nullptr},
+      {HEAT, "freeze_protection=on mode=cool", "freeze_protection", "freeze_protection"},
+      {HEAT, "mode=cool eco=on", "", ""},
+      // M4: a preset or the auto mode keeps the fan at auto.
+      {COOL, "fan=low eco=on", "fan", "fan"},
+      {COOL, "eco=on fan=low", nullptr, nullptr},
+      {COOL, "fan=low mode=auto", "fan", "fan"},
+      {COOL, "mode=auto fan=low", nullptr, nullptr},
+      {COOL, "fan=turbo sleep=on", "fan", "fan"},
+      // M5: mode off has no fan and no swing.
+      {COOL, "fan=low mode=off", "fan", "fan"},
+      {COOL, "mode=off fan=low", nullptr, nullptr},
+      {COOL, "swing=vertical mode=off", "swing", "swing"},
+      {COOL, "mode=off swing=both", nullptr, nullptr},
+      {COOL, "swing=off mode=off", "swing", "swing"},
+      // M6: a set point outside the range of its mode. "report=caps" is the unit reporting narrower ranges (cool 17..30,
+      // heat 16..31): a command that no longer fits is refused after it, and one taken before it is not sent.
+      {HEAT, "report=caps target=16 mode=cool", nullptr, nullptr},
+      {HEAT, "report=caps mode=cool target=16", nullptr, nullptr},
+      {COOL, "report=caps target=16", nullptr, nullptr},
+      {COOL, "target=16 report=caps", "target", ""},
+      // M7: no breeze away or swing angle for a unit off, no breeze away for a mode without it.
+      {COOL, "swing_angle_v=25 mode=off", "swing_angle_v", "swing_angle_v"},
+      {COOL, "mode=off swing_angle_v=25", nullptr, nullptr},
+      {COOL, "breeze_away=on mode=heat", "breeze_away", "breeze_away"},
+      {COOL, "mode=heat breeze_away=on", nullptr, nullptr},
+      {COOL, "breeze_away=off mode=off", "breeze_away", "breeze_away"},
+      {COOL, "selfclean=now swing_angle_h=50", "", ""},
+      // M8: a mode command takes the place of a waiting self clean; told by the outcome, not by a key.
+      {COOL, "selfclean=now mode=heat", "", ""},
+      {COOL, "mode=heat selfclean=now", "", ""},
+      // C9: a restore takes the place of what a user still has queued.
+      {COOL, "eco=on restore=now", "eco", "eco"},
+      {COOL, "restore=now eco=on", "", ""},
+      {COOL, "swing_angle_v=25 restore=now", "", ""},
+      // Three commands and fan first.
+      {COOL, "fan=low eco=on eco=off", "fan", "fan"},
+      {COOL, "fan=turbo mode=off mode=cool", "fan", "fan"},
+      {COOL, "eco=on turbo=on eco=on", "turbo", "turbo"},
+      {COOL, "turbo=on mode=dry mode=cool", "turbo", "turbo"},
+  };
+  // Unit::status() with another mode byte (mode << 5 | set point 24) and no swing.
+  const struct { const char *name; uint8_t mode; bool power; } STATES[] = {
+      {"midea cool", MM_COOL, true}, {"midea fan", MM_FAN_ONLY, true}, {"midea heat", MM_HEAT, true},
+      {"midea off", MM_COOL, false}};
+  int runs = 0, broken = 0;
+  for (const PairCase &pc : CASES) {
+    const auto &st = STATES[pc.state];
+    runs++;
+    broken += pairCheck(st.name, pc, false, [&](const PairSeq &s) {
+      AcProtocol &p = mideaProtocol();
+      PairOutcome o;
+      p.end();
+      unit = Unit();
+      unit.power = st.power;
+      unit.modeByte = static_cast<uint8_t>(st.mode << 5 | 8);
+      // Breeze away starts as the opposite of what is asked, so that the unit's value shows whether it was written.
+      for (const PairItem &c : s)
+        if (c.key == "breeze_away" && c.value == "off") unit.breeze = 2;
+      String err;
+      bringUp();
+      serve(9);
+      const Bytes base = unit.status();
+      PairUnit u{Bytes(base.begin() + MIDEA_OFS_DATA, base.end() - 2), 0, unit.breeze, 0, 0};
+      u.st[7] = 0x30;
+      feedBytes(unitFrame(3, u.st));
+      p.applyExtra("beeper", "off", err);
+      expect(p.restoreSnapshot(pairSnap) == st.power, "pairs: snapshot");
+      sent.clear();
+      pairGive(o, s, giveItem);
+      if (!o.accepted) return o;
+      for (int i = 0; i < 16; i++) pairAnswer(u, step());
+      for (const PairItem &c : s) o.carried.push_back(c.bit && holds(u, c));
+      // M8: the clean that a mode command took the place of is told so; one queued after it is not.
+      if (s[0].key == "selfclean" && s.back().key == "mode" && p.selfCleanOutcome() != CSEND_REPLACED) o.accepted = false;
+      if (s.back().key == "selfclean" && p.selfCleanOutcome() == CSEND_REPLACED) o.accepted = false;
+      o.failed = p.failedKeys();
+      o.replaced = p.replacedKeys();
+      return o;
+    });
+  }
+  printf("midea sequences: %d run, %d rules broken\n", runs, broken);
+  expect(broken == 0 && runs <= 60, "sequences: every loss is named, within the test budget");
+  mideaProtocol().end();
 }
 
 int main() {
@@ -1035,7 +2619,21 @@ int main() {
   testRefused();
   testReceiver();
   testMoreSettings();
-  testDroppedPreset();  // last: the query message id grows over the whole run
+  testDroppedPreset();
+  testPropertyFrames();
+  testPropertyReading();
+  testSelfClean();
+  testBreezeAndAngles();
+  testExclusions();
+  testIonizer();
+  testNoProperties();
+  testDocuments();
+  testScheduledRestore();
+  testReviewFindings();
+  testRound2Findings();
+  testScheduled();  // the query message id grows over the whole run: nothing below here depends on it
+  testCommandIdentity();
+  testPairs();
   printf("midea: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

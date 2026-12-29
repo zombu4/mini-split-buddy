@@ -2,6 +2,7 @@
 // Host-side test of src/api_core.cpp: the neutral state document, command parsing and the discovery documents,
 // with a fake protocol module. Build and run: sh test/native/run.sh
 #include "api_core.h"
+#include "tpl_dump.h"
 #include <cstdio>
 #include <map>
 #include <string>
@@ -24,6 +25,12 @@ class Fake : public AcProtocol {
   void end() override {}
   void loop() override {}
   bool linkUp() const override { return true; }
+  bool isBusy = false;
+  uint16_t held = 0;  // unfinished()
+  bool busy() const override { return isBusy; }
+  void numbered(uint16_t seq) override { if (!held) held = seq; }
+  uint16_t unfinished() const override { return held; }
+  uint32_t failedKeys() const override { return 0; }
   const ClimateState &state() const override { return st; }
   uint32_t caps() const override { return capsValue; }
   // Different limits per mode, so that the span (16..31) differs from each of them.
@@ -73,33 +80,180 @@ static void testClimateJson() {
   s.room = 24.0f;
   s.outdoor = NAN;
   s.error = 0;
-  expect(apiClimateJson("Midea", true, &s, "{\"eco\":true}") ==
+  expect(apiClimateJson("Midea", true, &s, "{\"eco\":true}", 7, 0) ==
              "{\"protocol\":\"Midea\",\"link\":true,\"valid\":true,\"mode\":\"cool\",\"target\":22.5,\"fan\":\"turbo\","
-             "\"swing\":\"vertical\",\"room\":24.0,\"outdoor\":null,\"error\":0,\"extras\":{\"eco\":true}}",
+             "\"swing\":\"vertical\",\"room\":24.0,\"outdoor\":null,\"error\":0,\"cmd_seq\":7,\"extras\":{\"eco\":true}}",
          "fixed state");
 
   const char *modes[] = {"off", "auto", "cool", "dry", "heat", "fan_only"};
   for (int m = CL_OFF; m <= CL_FAN; m++) {
     s.mode = static_cast<ClMode>(m);
     std::string want = std::string("\"mode\":\"") + modes[m] + "\"";
-    expect(has(apiClimateJson("Midea", true, &s, "{}"), want.c_str()), "every mode");
+    expect(has(apiClimateJson("Midea", true, &s, "{}", 7, 0), want.c_str()), "every mode");
   }
   const char *fans[] = {"auto", "low", "medium", "high", "turbo", "quiet"};
   for (int f = CF_AUTO; f <= CF_QUIET; f++) {
     s.fan = static_cast<ClFan>(f);
     std::string want = std::string("\"fan\":\"") + fans[f] + "\"";
-    expect(has(apiClimateJson("Midea", true, &s, "{}"), want.c_str()), "every fan");
+    expect(has(apiClimateJson("Midea", true, &s, "{}", 7, 0), want.c_str()), "every fan");
   }
 
   s.valid = false;
   s.target = s.room = NAN;
-  expect(apiClimateJson("AUX", false, &s, "") ==
+  expect(apiClimateJson("AUX", false, &s, "", 65535, 0) ==
              "{\"protocol\":\"AUX\",\"link\":false,\"valid\":false,\"mode\":null,\"target\":null,\"fan\":null,"
-             "\"swing\":null,\"room\":null,\"outdoor\":null,\"error\":null,\"extras\":{}}",
+             "\"swing\":null,\"room\":null,\"outdoor\":null,\"error\":null,\"cmd_seq\":65535,\"extras\":{}}",
          "nothing reported: nulls");
-  expect(has(apiClimateJson(nullptr, false, nullptr, ""), "\"protocol\":null") &&
-             has(apiClimateJson(nullptr, false, nullptr, ""), "\"detail\":\"no protocol active\""),
+  // The expected text is the document of the no-protocol branch of apiClimateJson() at commit 618f408 (its literal
+  // with commandFields(9, 0, nullptr) = ,"cmd_seq":9 put in), compared byte for byte.
+  expect(apiClimateJson(nullptr, false, nullptr, "", 9, 0) ==
+             "{\"protocol\":null,\"link\":false,\"valid\":false,\"mode\":null,\"target\":null,\"fan\":null,"
+             "\"swing\":null,\"room\":null,\"outdoor\":null,\"error\":null,\"cmd_seq\":9,\"extras\":{},"
+             "\"detail\":\"no protocol active\"}",
          "no protocol active");
+
+  // "error_keys" names every bit in the order of the keys, beside the neutral fields and never inside the extras.
+  s.valid = true;
+  const std::string two = apiClimateJson("Midea", true, &s, "{}", 1, keyBit(AK_TARGET) | keyBit(AK_SWING_ANGLE_H));
+  expect(has(two, "\"cmd_seq\":1,\"error_keys\":[\"target\",\"swing_angle_h\"],\"extras\":{}}"), "failed keys");
+  // "replaced_keys" (Addendum 18): after "error_keys", before "error_seq", present only with a key to name.
+  uint16_t numbers[AK_COUNT] = {};
+  numbers[AK_TARGET] = 1;
+  const std::string rep = apiClimateJson("Midea", true, &s, "{}", 1, keyBit(AK_TARGET) | keyBit(AK_SWING_ANGLE_H),
+                                         numbers, keyBit(AK_SWING_ANGLE_H));
+  expect(has(rep, "\"error_keys\":[\"target\",\"swing_angle_h\"],\"replaced_keys\":[\"swing_angle_h\"],\"error_seq\":"),
+         "replaced keys");
+  expect(!has(two, "replaced_keys"), "no replaced keys");
+  const char *names[] = {"target", "mode", "fan", "swing", "power", "turbo", "mute", "sleep", "health", "clean",
+                         "display", "mildew", "fahrenheit", "power_limit", "power_limit_value", "vertical_louver",
+                         "horizontal_louver", "eco", "comfort", "beeper", "vertical_swing_range",
+                         "horizontal_swing_range", "fan_step", "quiet", "heat_10c", "lock_remote", "breeze_away",
+                         "ionizer", "freeze_protection", "swing_angle_v", "swing_angle_h"};
+  expect(sizeof(names) / sizeof(*names) == AK_COUNT, "one name for each key");
+  for (int i = 0; i < AK_COUNT; i++)
+    expect(has(apiClimateJson("Midea", true, &s, "{}", 1, 1u << i), (std::string("\"error_keys\":[\"") + names[i] + "\"]").c_str()),
+           names[i]);
+}
+
+// midea-props-design.md, Addendum 17 critique B2: a 16 bit number that starts at random, skips 0 and wraps, and the
+// finished number that follows it only while nothing is outstanding.
+static void testCommandSeq() {
+  CommandSeq q;
+  q.start(0x12340000u);
+  expect(q.last == 1 && q.done == 1, "a random 0 is not taken");
+  q.start(0x5555FFFEu);
+  expect(q.last == 0xFFFE && q.done == 0xFFFE, "the low 16 bits");
+  expect(q.take() == 0xFFFF && q.done == 0xFFFE, "taking is not finishing");
+  Fake p;
+  p.isBusy = true;
+  p.held = 0xFFFF;
+  q.poll(&p);
+  expect(q.done == 0xFFFE, "the oldest number held keeps it back");
+  expect(q.take() == 1, "wraps over 0");
+  p.held = 1;
+  q.poll(&p);
+  expect(q.done == 0xFFFF, "the number before 1 is 65535");
+  p.held = 0xFFFF;
+  q.poll(&p);
+  expect(q.done == 0xFFFF, "it never goes back");
+  p.isBusy = false;
+  q.poll(&p);
+  expect(q.done == 1, "idle: all finished, whatever was held before");
+  q.take();
+  p.isBusy = true;
+  p.held = 0;
+  q.poll(&p);
+  expect(q.done == 2, "busy with commands without a number only");
+  q.take();
+  q.poll(nullptr);
+  expect(q.done == 3, "no module: what was held is dropped, so finished");
+  expect(apiQueuedJson(65535) == "{\"queued\":true,\"seq\":65535}", "the answer");
+}
+
+// Round 16 review V6 and V9: "error_seq" and what a stopped module had failed.
+static void testFailedKeys() {
+  auto keys = [](const char *json) {
+    std::vector<JsonField> f;
+    std::string err;
+    apiParseObject(json, f, err);
+    return apiKeysOf(f);
+  };
+  const uint32_t modePower = keyBit(AK_MODE) | keyBit(AK_POWER);
+  expect(keys("{\"mode\":\"cool\"}") == modePower && keys("{\"power\":true}") == modePower, "power and mode name both");
+  expect(keys("{\"temperature\":22,\"fan\":\"low\"}") == (keyBit(AK_TARGET) | keyBit(AK_FAN)), "other names of the set point");
+  expect(keys("{\"setpoint\":22,\"vlouver\":1}") == (keyBit(AK_TARGET) | keyBit(AK_VERTICAL_LOUVER)), "1.0.2 names");
+  expect(keys("{\"hswing\":1}") == keyBit(AK_SWING) && keys("{\"nothing\":1}") == 0, "horizontal swing, unknown");
+
+  FailedKeys f;
+  const uint32_t fan = keyBit(AK_FAN);
+  f.observe(0, 0, 9);
+  f.named(fan, 10, true);
+  f.observe(0, fan, 9);
+  expect(f.seq[AK_FAN] == 10, "the failure is charged to the newest command of the key");
+  // A second client: observed before its command is applied, so the first number stays.
+  f.observe(0, fan, 9);
+  f.named(fan, 11, true);
+  f.observe(0, 0, 10);
+  expect(f.seq[AK_FAN] == 10, "a newer command does not hide the older failure");
+  f.observe(0, fan, 10);
+  expect(f.seq[AK_FAN] == 11, "its own failure takes the place");
+  f.named(fan, 0, true);
+  f.observe(0, fan, 11);
+  expect(f.seq[AK_FAN] == 11, "a command without a number is charged to nothing");
+  // A protocol change: the stopped module's keys stay until a command takes them.
+  f.named(keyBit(AK_MODE), 12, true);
+  f.observe(keyBit(AK_MODE), 0, 11);
+  expect(f.carried == keyBit(AK_MODE) && f.seq[AK_MODE] == 12, "carried over a protocol change");
+  f.named(keyBit(AK_MODE), 0, false);
+  expect(f.carried == keyBit(AK_MODE), "a command that was not taken as a whole keeps it");
+  f.named(keyBit(AK_MODE), 13, true);
+  expect(f.carried == 0 && f.seq[AK_MODE] == 12, "a newer command takes the name, not the number");
+  f.named(0, 268, true);
+  expect(f.seq[AK_MODE] == 0 && f.seq[AK_FAN] == 0, "numbers 256 or more behind are forgotten");
+
+  // Round 22 R22-6: "replaced" goes with a key over a protocol change, until a command takes the key.
+  FailedKeys r;
+  const uint32_t both = fan | keyBit(AK_TARGET);
+  r.observe(both, 0, 1, fan);
+  expect(r.replaced(0, 0) == fan, "a carried key stays replaced");
+  r.observe(0, 0, 1);
+  expect(r.replaced(0, 0) == fan && r.replaced(fan, 0) == 0, "until the running module fails it itself");
+  expect(r.replaced(keyBit(AK_TARGET), keyBit(AK_TARGET)) == both, "beside the running module's");
+  r.named(fan, 0, false);
+  expect(r.replaced(0, 0) == fan, "a command not taken as a whole keeps the mark");
+  r.named(fan, 2, true);
+  expect(r.replaced(0, 0) == 0 && r.carried == keyBit(AK_TARGET), "a newer command ends it");
+
+  // Round 17 review W3: a command that has finished without a failure is charged with no later one.
+  FailedKeys g;
+  g.named(fan, 20, true);
+  g.observe(0, 0, 19);  // not finished yet
+  g.observe(0, fan, 19);
+  expect(g.seq[AK_FAN] == 20, "a failure before the command is finished is its own");
+  g = FailedKeys();
+  g.named(fan, 20, true);
+  g.observe(0, 0, 20);
+  g.observe(0, fan, 40);  // the self clean's restore, days later
+  expect(g.seq[AK_FAN] == 0, "a finished command is not charged with a later failure");
+  g.named(fan, 65535, true);
+  g.observe(0, 0, 1);  // finished, over the wrap
+  g.observe(0, fan, 1);
+  expect(g.seq[AK_FAN] == 0, "finished over the wrap");
+  // The stopped module's keys are a failure too.
+  g.named(fan, 30, true);
+  g.observe(fan, 0, 30);
+  expect(g.seq[AK_FAN] == 30, "dropped by a protocol change");
+
+  uint16_t seq[AK_COUNT] = {};
+  seq[AK_MODE] = 41207;
+  seq[AK_SWING_ANGLE_H] = 7;
+  ClimateState s = {};
+  expect(has(apiClimateJson("Midea", true, &s, "{}", 1, 0, seq),
+             "\"cmd_seq\":1,\"error_seq\":{\"mode\":41207,\"swing_angle_h\":7},\"extras\":{}}"), "error_seq");
+  expect(has(apiClimateJson(nullptr, false, nullptr, "", 1, keyBit(AK_MODE), seq),
+             "\"cmd_seq\":1,\"error_keys\":[\"mode\"],\"error_seq\":{\"mode\":41207,"), "without a protocol");
+  uint16_t none[AK_COUNT] = {};
+  expect(!has(apiClimateJson("Midea", true, &s, "{}", 1, 0, none), "error_seq"), "left out when empty");
 }
 
 // JSON text -> command; false with err as apiParseObject / apiParseCommand give it.
@@ -176,7 +330,10 @@ static void testCommands() {
 }
 
 static std::map<std::string, std::string> published;
-static void collect(void *, const std::string &topic, const std::string &payload) { published[topic] = payload; }
+static void collect(void *, const std::string &topic, const std::string &payload) {
+  tplDump(topic, payload);
+  published[topic] = payload;
+}
 
 static void testDiscovery() {
   DiscoveryInfo d;
@@ -231,6 +388,10 @@ static void testDiscovery() {
   expect(has(published["homeassistant/switch/dev1_clean_schedule/config"], "\"cmd_t\":\"dev1/set/clean_schedule\"") &&
              has(published["homeassistant/sensor/dev1_clean_last/config"], "value_json.self_clean_schedule.last_result"),
          "self clean switch and last result");
+  expect(has(published["homeassistant/sensor/dev1_clean_last/config"], "self_clean_schedule.restore"),
+         "with the restore outcome");
+  expect(has(published["homeassistant/climate/dev1/config"], "\"temperature_unit\":\"C\""), "Celsius declared");
+  expect(has(published["homeassistant/sensor/dev1_error_byte/config"], "value_json.climate.error"), "error sensor");
 
   d.extras = apiExtras("{\"power_limit\":false,\"power_limit_value\":80,\"vertical_louver\":7}");
   published.clear();
@@ -372,8 +533,17 @@ static void testDiscoveryControls() {
   const std::string select = published["homeassistant/select/dev1_vertical_louver/config"];
   expect(has(select, "\"cmd_t\":\"dev1/set/vertical_louver\"") && has(select, "\"ops\":[\"swing\",\"stop\"]}") &&
              has(select, "\"cmd_tpl\":\"{{ {'swing':'0','stop':'7'}[value] }}\"") &&
-             has(select, "{'0':'swing','7':'stop'}.get("),
+             has(select, "\"val_tpl\":\"{% set v = value_json.climate.extras.vertical_louver | string %}"
+                         "{% if v == '0' %}swing{% elif v == '7' %}stop{% else %}{{ none }}{% endif %}\""),
          "select entity");
+  expect(has(number, "{% set v = value_json.climate.extras.power_limit_value | default(0) %}"
+                     "{{ v if v >= 30 and v <= 100 else 'None' }}"),
+         "number template without a chained comparison");
+  // openHAB up to 4.3 renders with Jinjava: no dict.get() and no chained comparison anywhere.
+  for (const auto &m : published) {
+    expect(!has(m.second, ".get("), "no .get() in a template");
+    expect(!has(m.second, "<="  " (") && !has(m.second, "default('none')"), "no chained comparison, None capitalised");
+  }
   expect(published["homeassistant/sensor/dev1_power_limit_value/config"].empty() &&
              published["homeassistant/sensor/dev1_vertical_louver/config"].empty(),
          "no sensor beside the control");
@@ -386,6 +556,46 @@ static void testDiscoveryControls() {
                         "homeassistant/select/dev1_vertical_louver/config",
                         "homeassistant/sensor/dev1_vertical_louver/config"})
     expect(published.count(t) && published[t].empty(), "unavailable setting removed");
+}
+
+// "online" on the status topic: after a delay of 2 to 8 s, not during a pass, at most once a minute.
+static void testRepublish() {
+  DiscoveryRepublish r;
+  expect(!r.due(1000), "nothing asked");
+  r.online(1000, 0, true);
+  expect(!r.due(20000), "ignored while a pass is under way");
+  r.online(1000, 0, false);
+  expect(!r.due(2999) && r.due(3000) && !r.due(3001), "shortest delay, once");
+  r.online(30000, 0, false);
+  expect(!r.due(40000), "not again within a minute");
+  r.online(63000, 6000, false);
+  expect(!r.due(70999) && r.due(71000), "longest delay");
+  r.online(200000, 6001, false);
+  r.online(200100, 3000, false);
+  expect(!r.due(201999) && r.due(202000), "a second one keeps the first one's time");
+  r.online(0xFFFFFF00u, 0, false);
+  expect(!r.due(0xFFFFFFFFu) && r.due(0x000007D0u), "across the wrap of millis()");
+  r.online(100000, 0, false);
+  r.clear();
+  expect(!r.due(200000), "cleared by a new connection");
+}
+
+// Fahrenheit systems send converted values: rounded to the unit's step before the limits.
+static void testRounding() {
+  Fake p;
+  ApiCommand c;
+  std::string err;
+  std::vector<JsonField> in{JsonField{"temperature", J_TEXT, "22.2222"}};
+  expect(apiParseCommand(in, p, {}, -1, c, err) && c.cmd.target == 22.0f, "half degree unit: 22.0");
+  in[0].value = "23.3333";
+  expect(apiParseCommand(in, p, {}, -1, c, err) && c.cmd.target == 23.5f, "half degree unit: 23.5");
+  p.capsValue = ALL_CAPS & ~CAP_HALF_DEG;
+  in[0].value = "22.2222";
+  expect(apiParseCommand(in, p, {}, -1, c, err) && c.cmd.target == 22.0f, "whole degree unit: 22");
+  in[0].value = "31.11";
+  expect(apiParseCommand(in, p, {}, -1, c, err) && c.cmd.target == 31.0f, "88 F at the upper limit");
+  in[0].value = "31.6";
+  expect(!apiParseCommand(in, p, {}, -1, c, err), "above the limit after rounding");
 }
 
 // The clip used on the MQTT refusal text.
@@ -409,14 +619,33 @@ static void testOrigin() {
   expect(!apiOriginAllowed("http://", ""), "no Host header");
 }
 
+// The pure parts of the MQTT birth message handling and of the command hooks (mqtt.cpp, apiv1.cpp).
+static void testHooks() {
+  const uint8_t *on = reinterpret_cast<const uint8_t *>("online");
+  const uint8_t *off = reinterpret_cast<const uint8_t *>("offline");
+  expect(apiBirthMessage("homeassistant/status", "ha/status", on, 6) == 1, "birth on the default topic");
+  expect(apiBirthMessage("ha/status", "ha/status", on, 6) == 1, "birth on the prefix topic");
+  expect(apiBirthMessage("ha/status", "ha/status", off, 7) == 0, "offline");
+  expect(apiBirthMessage("minisplit/set/power", "ha/status", on, 6) == -1, "another topic");
+  expect(apiHasPowerOrMode({JsonField{"power", J_TEXT, "off"}}) &&
+             apiHasPowerOrMode({JsonField{"target", J_TEXT, "22"}, JsonField{"mode", J_TEXT, "cool"}}),
+         "power and mode");
+  expect(!apiHasPowerOrMode({JsonField{"target", J_TEXT, "22"}}) && !apiHasPowerOrMode({}), "other commands");
+}
+
 int main() {
+  testHooks();
   testOrigin();
   testClip();
   testClimateJson();
+  testCommandSeq();
+  testFailedKeys();
   testCommands();
   testDiscovery();
   testDiscoveryPasses();
   testDiscoveryControls();
+  testRepublish();
+  testRounding();
   testCurrentKeys();
   testStreamSlot();
   testCapabilities();

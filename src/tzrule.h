@@ -5,6 +5,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <string>
 
 static const size_t TZ_RULE_SIZE = 64;  // cfg.time_zone: 63 characters and the terminating zero
@@ -23,3 +24,7 @@ void tzFromOffset(int16_t minutes, char (&out)[TZ_RULE_SIZE]);
 
 // The i-th zone the settings page offers: its rule and the cities it is known by. false past the last one.
 bool tzChoice(size_t i, std::string &rule, std::string &label);
+
+// "YYYY-MM-DD HH:MM" of a broken down time, as strftime's "%Y-%m-%d %H:%M" writes it; strftime itself takes about
+// 3 KB of flash, which the image needs to stay within the update room (tools/gzip_fw.py).
+void timeText(const struct tm &t, char (&out)[24]);

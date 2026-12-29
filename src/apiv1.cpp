@@ -10,8 +10,13 @@
 #include "proto/registry.h"
 #include "version.h"
 #include "web.h"
-#include <WiFiClient.h>
-#include <time.h>
+#ifdef MSB_LAYOUT_4M
+#include "vault.h"
+#endif
+#include "hal/net.h"
+#include "hal/rng.h"
+#include "hal/sys.h"
+#include "hal/wallclock.h"
 
 // tools/build_id.py passes the git short hash with -DBUILD_ID; without it the compile date and time stand in.
 #ifndef BUILD_ID
@@ -20,8 +25,20 @@
 
 namespace {
 
-ESP8266WebServer *web = nullptr;
+hal::http::Server *web = nullptr;
 char lastError[64] = "";
+// The numbers of the accepted POSTs to /api/v1/command (api_core.h). MQTT, /api/cmd and the self clean take none:
+// they only keep the module busy.
+CommandSeq commandSeq;
+FailedKeys failedSettings;  // "error_seq", and what stopped modules had failed
+
+// Takes note of what has failed by now; before every command is applied and on every pass of apiLoop().
+void observeFailures() {
+  const AcProtocol *p = protoActive();
+  uint32_t droppedReplaced;
+  const uint32_t dropped = protoDroppedKeys(&droppedReplaced);
+  failedSettings.observe(dropped, p ? p->failedKeys() : 0, commandSeq.done, droppedReplaced);
+}
 
 // The last mode other than off the unit was seen in, for "power on" on modules without a power setting.
 int lastMode = -1;
@@ -31,14 +48,18 @@ ProtoId lastModeOf = PROTO_NONE;
 const size_t SSE_MAX = 2;
 const uint32_t SSE_POLL_MS = 250;        // how often the state is compared with what was sent
 const uint32_t SSE_KEEPALIVE_MS = 15000;
-const uint32_t SSE_STALL_MS = 30000;     // a client that takes nothing this long is dropped
-const uint32_t SSE_WRITE_MS = 50;        // bound of a write; only writes that fit the send buffer are made
+const uint32_t SSE_STALL_MS = 30000;     // a client that has not taken its text this long after it was due is dropped
+// The longest write() waits where lwIP has no memory for the bytes although the send buffer has room for them
+// (ClientContext.h, _write_from_source). A write of at most availableForWrite() bytes does not wait otherwise.
+const uint32_t SSE_WRITE_MS = 1;
+const char SSE_COMMENT[] = ": keep-alive\n\n";
 
 struct EventClient {
-  WiFiClient client;
+  hal::net::TcpClient client;
   bool used = false;
-  String sent;        // state document of the last event
-  uint32_t lastMs = 0;  // last successful write
+  String text;        // what is being sent, or was sent last: the response header, or an event and the keep-alive after it
+  size_t off = 0;     // how much of text the send buffer has taken
+  uint32_t lastMs = 0;  // when text became the one to send, or went out completely
   uint32_t opened = 0;  // running number of the client, to find the oldest
 };
 EventClient streams[SSE_MAX];
@@ -46,45 +67,66 @@ uint32_t streamsOpened = 0;
 uint32_t sseMs = 0;
 
 void dropStream(EventClient &s) {
-  s.client.stop(1);  // waits at most 1 ms for unacknowledged data
-  s.client = WiFiClient();
+  hal::net::stopWithin(s.client, 1);  // waits at most 1 ms for unacknowledged data
+  s.client = hal::net::TcpClient();
   s.used = false;
-  s.sent = String();
+  s.text = String();
+  s.off = 0;
 }
 
-// Write data if the send buffer takes all of it, so that loop() does not wait for a slow client. False if nothing
-// was written; a client that took only a part is dropped.
-bool streamWrite(EventClient &s, const String &data) {
-  if (s.client.availableForWrite() < static_cast<int>(data.length())) return false;
-  if (s.client.write(reinterpret_cast<const uint8_t *>(data.c_str()), data.length()) != data.length()) {
-    dropStream(s);
-    return false;
-  }
-  s.lastMs = millis();
-  return true;
+// Hands the send buffer as much of the unsent rest as it has room for, so that loop() does not wait for a slow
+// client. A rest stays in text for a later pass; what the buffer took is in the stream, so nothing is sent twice.
+// lastMs: when the last text became the one to send, or went out completely.
+void pumpStream(EventClient &s, uint32_t now) {
+  const size_t left = s.text.length() - s.off;
+  const size_t room = left ? hal::net::availableForWrite(s.client) : 0;
+  if (!room) return;
+  s.off += s.client.write(reinterpret_cast<const uint8_t *>(s.text.c_str()) + s.off, std::min(room, left));
+  if (s.off == s.text.length()) s.lastMs = now;
 }
 
+// Every pass: the rests. Every SSE_POLL_MS: a client that has no rest gets the state if it has changed, else the
+// keep-alive when it is due. A client that has not taken its text SSE_STALL_MS after lastMs is closed.
 void serveStreams() {
-  uint32_t now = millis();
-  if (now - sseMs < SSE_POLL_MS) return;
-  sseMs = now;
-  String state;
+  const uint32_t now = millis();
   for (EventClient &s : streams) {
     if (!s.used) continue;
-    if (!s.client.connected() || now - s.lastMs >= SSE_STALL_MS) {
-      dropStream(s);
+    if (!s.client.connected() || now - s.lastMs >= SSE_STALL_MS) dropStream(s);
+    else pumpStream(s, now);
+  }
+  if (now - sseMs < SSE_POLL_MS) return;
+  sseMs = now;
+  // The event of this state is put together only for a client that does not have it yet.
+  static const char HEAD[] = "event: state\ndata: ";
+  const size_t head = sizeof(HEAD) - 1;
+  String state;
+  for (EventClient &s : streams) {
+    if (!s.used || s.off < s.text.length()) continue;
+    if (!state.length()) state = climateJson();
+    const size_t n = state.length();
+    const char *had = s.text.c_str();
+    if (s.text.length() < head + n + 2 || strncmp(had, HEAD, head) || strncmp(had + head, state.c_str(), n) ||
+        strncmp(had + head + n, "\n\n", 2)) {
+      s.text = HEAD + state + "\n\n";
+      s.off = 0;
+    } else if (now - s.lastMs >= SSE_KEEPALIVE_MS) {
+      // A comment line. It is kept behind the event, which still says what the client has.
+      if (!s.text.endsWith(SSE_COMMENT) && !s.text.concat(SSE_COMMENT)) continue;
+      s.off = s.text.length() - (sizeof(SSE_COMMENT) - 1);
+    } else {
       continue;
     }
-    if (!state.length()) state = climateJson();
-    if (state != s.sent) {
-      if (streamWrite(s, "event: state\ndata: " + state + "\n\n")) s.sent = state;
-    } else if (now - s.lastMs >= SSE_KEEPALIVE_MS) {
-      streamWrite(s, F(": keep-alive\n\n"));  // a comment line
-    }
+    s.lastMs = now;
+    pumpStream(s, now);
   }
 }
 
 // ---------------------------------------------------------------- commands
+// Tells the self clean scheduler of a command of a user (cleansched.h, userCommand).
+void noteUserCommand(const std::vector<JsonField> &fields, bool accepted) {
+  cleanScheduler().userCommand(apiHasPowerOrMode(fields), accepted);
+}
+
 std::vector<JsonField> extrasOf(const AcProtocol &p) {
   String x;
   p.extrasJson(x);
@@ -152,11 +194,14 @@ void handleInfo() {
   j += std::string(",\"detecting\":") + (detectRunning() ? "true" : "false");
   j += ",\"detect\":\"" + apiEscape(detectStatus().c_str()) + "\"";
   j += ",\"last_command_error\":\"" + apiEscape(lastError) + "\"";
-  j += ",\"update_free\":" + std::to_string(updateRoom());  // what the upload check takes (web.cpp)
-  // The running sketch and the real chip size (cores/esp8266/Esp.cpp:591-621 and :289-292).
-  j += ",\"sketch_size\":" + std::to_string(ESP.getSketchSize());
-  j += ",\"flash_size\":" + std::to_string(ESP.getFlashChipRealSize());
-  j += ",\"self_clean_schedule\":" + cleanScheduler().json(cfg, time(nullptr), p) + "}";
+  j += ",\"update_free\":" + std::to_string(updateRoom());  // what the upload check takes (upload.cpp)
+  // The running sketch and the real chip size (hal/sys.h).
+  j += ",\"sketch_size\":" + std::to_string(hal::sys::sketchSize());
+  j += ",\"flash_size\":" + std::to_string(hal::sys::flashChipSize());
+#ifdef MSB_LAYOUT_4M
+  j += std::string(",\"flash_layout\":\"4m\",\"vault\":\"") + vaultStateName() + "\"";
+#endif
+  j += ",\"self_clean_schedule\":" + cleanScheduler().json(cfg, hal::wallclock::now(), p) + "}";
   sendJson(200, j);
 }
 
@@ -190,12 +235,23 @@ void handleCommand() {
     }
   }
   int status = 409;
-  if (AcProtocol *p = commandTarget(err)) status = execute(*p, fields, err, applied);
+  observeFailures();
+  AcProtocol *p = commandTarget(err);
+  if (p) {
+    p->numbered(0);  // Midea: tells this command's property writes from those already waiting
+    status = execute(*p, fields, err, applied);
+  }
+  noteUserCommand(fields, status == 200 || applied.length());
   finish(status, err);
+  const uint32_t keys = apiKeysOf(fields);
   if (status == 200) {
-    sendJson(200, "{\"queued\":true}");
+    const uint16_t n = commandSeq.take();
+    p->numbered(n);
+    failedSettings.named(keys, n, true);
+    sendJson(200, apiQueuedJson(n));
     return;
   }
+  if (applied.length()) failedSettings.named(keys, 0, false);
   std::string j = "{\"error\":\"" + apiEscape(err.c_str()) + "\"";
   if (applied.length()) j += ",\"applied\":\"" + apiEscape(applied.c_str()) + "\"";
   sendJson(status, j + "}");
@@ -217,17 +273,18 @@ void handleEvents() {
   if (slot.used) dropStream(slot);
   slot.client = web->client();
   slot.client.setTimeout(SSE_WRITE_MS);
-  slot.client.setNoDelay(true);
+  hal::net::setNoDelay(slot.client, true);
+  hal::net::setSync(slot.client, false);  // a write returns without waiting for the acknowledgement, and lwIP copies the bytes
   slot.used = true;
   slot.opened = ++streamsOpened;
-  slot.sent = String();
   slot.lastMs = millis();
-  // A client that did not get the header cannot read events. retry is the time in ms an EventSource waits before it
-  // reconnects (https://html.spec.whatwg.org/multipage/server-sent-events.html): with more clients than slots each
-  // new connection closes the oldest, and this keeps the closed one from coming straight back.
-  if (!streamWrite(slot, F("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                           "Connection: close\r\n\r\nretry: 30000\n\n")))
-    dropStream(slot);
+  // retry is the time in ms an EventSource waits before it reconnects
+  // (https://html.spec.whatwg.org/multipage/server-sent-events.html): with more clients than slots each new connection
+  // closes the oldest, and this keeps the closed one from coming straight back.
+  slot.text = F("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\nretry: 30000\n\n");
+  slot.off = 0;
+  pumpStream(slot, slot.lastMs);
 }
 
 }  // namespace
@@ -238,13 +295,20 @@ AcProtocol *apiProtocol() { return detectRunning() ? nullptr : protoActive(); }
 
 String climateJson() {
   const AcProtocol *p = apiProtocol();
-  if (!p) return String(apiClimateJson(nullptr, false, nullptr, "").c_str());
+  // Also while a detection runs: what it dropped stays named.
+  const AcProtocol *a = protoActive();
+  const uint32_t live = a ? a->failedKeys() : 0;
+  const uint32_t failed = failedSettings.carried | live;
   String x;
-  p->extrasJson(x);
-  return String(apiClimateJson(p->name(), p->linkUp(), &p->state(), x.c_str()).c_str());
+  if (p) p->extrasJson(x);
+  return String(apiClimateJson(p ? p->name() : nullptr, p && p->linkUp(), p ? &p->state() : nullptr, x.c_str(),
+                               commandSeq.done, failed, failedSettings.seq,
+                               failedSettings.replaced(live, a ? a->replacedKeys() : 0)).c_str());
 }
 
-int apiKeyCommand(const std::vector<JsonField> &fields, String &err) {
+namespace {
+
+int runKeyCommand(const std::vector<JsonField> &fields, String &err, String &applied) {
   AcProtocol *p = commandTarget(err);
   if (!p) return finish(409, err);
   if (fields.empty()) {
@@ -252,7 +316,6 @@ int apiKeyCommand(const std::vector<JsonField> &fields, String &err) {
     return finish(400, err);
   }
   if (p->id() != PROTO_AUX) {
-    String applied;
     return finish(execute(*p, fields, err, applied), err);
   }
   // AUX: every key of the 1.0.2 API, several of them in one set command.
@@ -265,10 +328,22 @@ int apiKeyCommand(const std::vector<JsonField> &fields, String &err) {
   return finish(200, err);
 }
 
+}  // namespace
+
+int apiKeyCommand(const std::vector<JsonField> &fields, String &err) {
+  String applied;
+  observeFailures();
+  const int status = runKeyCommand(fields, err, applied);
+  if (status == 200 || applied.length()) failedSettings.named(apiKeysOf(fields), 0, status == 200);
+  noteUserCommand(fields, status == 200 || applied.length());
+  return status;
+}
+
 const char *apiLastError() { return lastError; }
 
-void apiBegin(ESP8266WebServer &s) {
+void apiBegin(hal::http::Server &s) {
   web = &s;
+  commandSeq.start(hal::rng::next());
   s.on("/api/v1/info", HTTP_GET, handleInfo);
   s.on("/api/v1/state", HTTP_GET, handleState);
   s.on("/api/v1/capabilities", HTTP_GET, handleCapabilities);
@@ -284,6 +359,8 @@ void apiLoop() {
       lastModeOf = p->id();
     }
   }
+  observeFailures();
+  commandSeq.poll(apiProtocol());  // before the events, so that they carry it
   serveStreams();
 }
 

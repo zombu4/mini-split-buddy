@@ -8,11 +8,13 @@
 #include "web.h"
 #include "proto/registry.h"
 #include "settings.h"
-#include <ESP8266WiFi.h>
+#include "hal/net.h"
+#include "hal/sys.h"
+#include "hal/wifi.h"
 #include <PubSubClient.h>
 #include <memory>
 
-static WiFiClient net;
+static hal::net::TcpClient net;
 static PubSubClient mq(net);
 static bool enabled = false;
 static uint32_t lastTry = 0, lastPub = 0, lastLook = 0;
@@ -24,6 +26,10 @@ static size_t discNext = 0;   // number of the next discovery message to publish
 static bool discPending = false;  // the discovery under way has messages left
 static uint32_t lastBigMs = 0;    // time of the AUX big status at the last publish
 static String refusal;        // a refused command still to be reported on <prefix>/error
+static DiscoveryRepublish republish;
+// The birth topic openHAB's Home Assistant binding publishes to, and Home Assistant's default
+// (https://www.home-assistant.io/integrations/mqtt/, "Birth and last will").
+static const char HA_STATUS[] = "homeassistant/status";  // also matched by apiBirthMessage()
 
 static const size_t DISCOVERY_PER_PASS = 4;  // each may wait on the socket
 
@@ -55,8 +61,18 @@ static void publishShort(const char *t, const char *payload, bool retained) {
   if (mq.connected() && !mq.publish(t, payload, retained)) net.stop();
 }
 
+// <discovery prefix>/status, where the prefix is not "homeassistant".
+static String prefixStatus() { return String(settingsDiscoveryPrefix(cfg)) + "/status"; }
+
 static void onMessage(char *t, uint8_t *payload, unsigned int len) {
   String tp(t);
+  const int birth = apiBirthMessage(t, prefixStatus().c_str(), payload, len);
+  if (birth >= 0) {
+    // Only a flag: nothing is published from here, the client has one buffer for both directions.
+    if (cfg.mqtt_discovery && birth)
+      republish.online(millis(), static_cast<uint32_t>(random(0x7FFFFFFF)), discPending);
+    return;
+  }
   String base = topic("set/");
   if (!tp.startsWith(base)) return;
   String key = tp.substring(base.length());
@@ -92,6 +108,10 @@ static void emitDiscovery(void *, const std::string &t, const std::string &paylo
 // then), nothing is sent and the retained documents stay as they are. The messages go out a few per pass, in the
 // order apiDiscovery numbers them. look: compare with what was published, so that a change starts over.
 static void discoveryLoop(bool look) {
+  if (republish.due(millis())) {
+    lastDiscovery = String();  // everything is published again from message 0
+    look = true;
+  }
   if (!look && !discPending) return;
   const AcProtocol *p = apiProtocol();
   if (!p) return;
@@ -103,6 +123,7 @@ static void discoveryLoop(bool look) {
   p->extrasJson(x);
   d.extras = apiExtras(x.c_str());
   if (d.extras.empty()) return;  // no status yet
+  if (!p->discoveryReady()) return;  // what the unit has is not all known yet
   String sig = String(d.protocol) + ' ' + String(d.caps) + ' ' + String(d.targetMin, 1) + ' ' + String(d.targetMax, 1);
   for (const JsonField &f : d.extras) {
     // last_error comes and goes; its entity does not depend on it.
@@ -160,7 +181,7 @@ void mqttPublishStateSoon() { pubSoon = true; }
 bool mqttConnected() { return enabled && mq.connected(); }
 
 void mqttLoop() {
-  if (!enabled || WiFi.status() != WL_CONNECTED) return;
+  if (!enabled || !hal::wifi::connected()) return;
   uint32_t now = millis();
   if (!mq.connected()) {
     if (lastTry && now - lastTry < 60000) return;
@@ -169,12 +190,17 @@ void mqttLoop() {
     availTopic = avail;
     const char *user = cfg.mqtt_user[0] ? cfg.mqtt_user : nullptr;
     const char *pass = cfg.mqtt_user[0] ? cfg.mqtt_pass : nullptr;
-    String cid = String(cfg.hostname) + "-" + String(ESP.getChipId(), HEX);
+    String cid = String(cfg.hostname) + "-" + String(hal::sys::chipId(), HEX);
     bool ok = mq.connect(cid.c_str(), user, pass, avail.c_str(), 0, true, "offline");
     diagFeed();
     if (!ok) return;
     publishShort(avail.c_str(), "online", true);
     mq.subscribe(topic("set/#").c_str());
+    if (cfg.mqtt_discovery) {
+      mq.subscribe(HA_STATUS);
+      if (prefixStatus() != HA_STATUS) mq.subscribe(prefixStatus().c_str());
+    }
+    republish.clear();  // a new connection publishes discovery anyway
     lastDiscovery = String();
     discPending = false;
     pubSoon = true;

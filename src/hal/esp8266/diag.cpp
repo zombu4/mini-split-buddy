@@ -1,10 +1,10 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // diag.cpp - see diag.h.
-#include "diag.h"
+#include "../../diag.h"
 #include <Ticker.h>
 #include <ESP8266WiFi.h>
 #include <user_interface.h>
-#include "safemode.h"
+#include "../../safemode.h"
 
 static const uint32_t RTC_DIAG_OFFSET = 104;      // blocks 104..123 (80 bytes; Esp.cpp:177 limit offset*4+size <= 512)
 static const uint32_t DIAG_MAGIC = 0xD1A60102;

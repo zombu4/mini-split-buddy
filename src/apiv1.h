@@ -10,9 +10,9 @@
 #pragma once
 #include "api_core.h"
 #include <Arduino.h>
-#include <ESP8266WebServer.h>
+#include "hal/http.h"
 
-void apiBegin(ESP8266WebServer &s);  // register the routes
+void apiBegin(hal::http::Server &s);  // register the routes
 void apiLoop();                      // serve the event streams; call on every loop() pass
 void apiStop();                      // close the event streams (before a flash write)
 

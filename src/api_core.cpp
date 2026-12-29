@@ -195,6 +195,18 @@ std::string jinjaMap(const char *const *from, const char *const *to) {
   return o + "}";
 }
 
+// The value at path translated to its label by an if/elif chain, none for any other one: dict.get() is not parsed
+// by the Jinjava of openHAB 4 and older (openhab-critique.md B2). The texts are the firmware's own, as above.
+// {{ none }} prints "None" in Python Jinja, which resets a Home Assistant select, and nothing in Jinjava
+// (test/native/JinjavaCheck.java), which openHAB takes as NULL: its select refuses the text "None" and keeps the old
+// option (openHAB 4.3.0 TextValue.parseMessage, read in addendum6-critique.md B3).
+std::string jinjaChain(const std::string &path, const char *const *from, const char *const *to) {
+  std::string o = "{% set v = " + path + " | string %}";
+  for (size_t i = 0; from[i] && to[i]; i++)
+    o += std::string(i ? "{% elif v == '" : "{% if v == '") + flash(from[i]) + "' %}" + flash(to[i]);
+  return o + "{% else %}{{ none }}{% endif %}";
+}
+
 // ---------------------------------------------------------------- discovery
 // Every extras key the modules report, with the entity name. An entity of one of these that the active module does
 // not have is removed, so nothing stays behind after a protocol change.
@@ -216,6 +228,8 @@ const KnownText KNOWN_EXTRAS[] PROGMEM = {
     {"freeze_protection", "Freeze protection"},                {"lock_remote", "Remote control lock"},
     {"horizontal_louver", "Horizontal louver"},                {"fan_step", "Fan step"},
     {"vertical_swing_range", "Vertical swing range"},          {"horizontal_swing_range", "Horizontal swing range"},
+    {"breeze_away", "Keep air off people"},                            {"ionizer", "Ionizer"},
+    {"swing_angle_v", "Vertical swing angle"},                 {"swing_angle_h", "Horizontal swing angle"},
 };
 
 // Entities published under abbreviated keys by earlier builds of this firmware. Their retained config messages stay
@@ -241,8 +255,14 @@ struct Builder {
   size_t first, count;  // the window of message numbers that go to emit
   mutable size_t n;     // number of the next message
 
+  // Every message is asked about with wanted() first, so that only the payloads of the window are built.
+  bool wanted() const {
+    if (n >= first && n - first < count) return true;
+    n++;
+    return false;
+  }
   void out(const std::string &t, const std::string &payload) const {
-    if (n >= first && n - first < count) emit(ctx, t, payload);
+    emit(ctx, t, payload);
     n++;
   }
 
@@ -259,10 +279,14 @@ struct Builder {
   std::string state() const { return jsonText(d.base + "/state"); }
 
   void climate() const {
+    if (!wanted()) return;
     const std::string st = state();
     const std::string set = d.base + "/set/";
     std::string p = "{\"name\":null" + common(d.id + "_climate") + ",\"modes\":" + modeList(d.caps) +
                     ",\"fan_modes\":" + fanList(d.caps);
+    // The API is Celsius: a system set to Fahrenheit then converts both ways (without this it takes our numbers as
+    // its own unit).
+    p += ",\"temperature_unit\":\"C\"";
     p += ",\"min_temp\":" + number(d.targetMin) + ",\"max_temp\":" + number(d.targetMax) +
          ",\"temp_step\":" + ((d.caps & CAP_HALF_DEG) ? "0.5" : "1") + ",\"precision\":0.1";
     p += ",\"mode_cmd_t\":" + jsonText(set + "mode") + ",\"mode_stat_t\":" + st +
@@ -274,24 +298,42 @@ struct Builder {
     if (d.caps & (CAP_SWING_V | CAP_SWING_H))
       p += ",\"swing_modes\":" + swingList(d.caps) + ",\"swing_mode_cmd_t\":" + jsonText(set + "swing") +
            ",\"swing_mode_stat_t\":" + st + ",\"swing_mode_stat_tpl\":\"{{ value_json.climate.swing }}\"";
-    p += ",\"curr_temp_t\":" + st + ",\"curr_temp_tpl\":\"{{ value_json.climate.room }}\"}";
+    p += ",\"curr_temp_t\":" + st + ",\"curr_temp_tpl\":" + jsonText("{{ value_json.climate.room }}") + "}";
     out(topic("climate", d.id), p);
   }
 
-  // value is a path below value_json; temperature sensors are measurements in degrees C.
+  // value is a path below value_json; temperature sensors are measurements in degrees C. A reading the unit does not
+  // report is null in the state document (number()): the bare template prints "None" in Python Jinja and nothing in
+  // Jinjava (test/native/JinjavaCheck.java), which openHAB takes as NULL; the text "None" is no number to openHAB up
+  // to 5.0 (NumberValue.parseMessage, round4-review.md).
   void sensor(const char *key, const std::string &name, const std::string &value, const char *unit,
               bool temperature, bool present) const {
+    if (!wanted()) return;
     const std::string object = d.id + "_" + key;
     if (!present) { out(topic("sensor", object), ""); return; }
     std::string p = "{\"name\":" + jsonText(name) + common(object) + ",\"stat_t\":" + state() +
-                    ",\"val_tpl\":\"{{ value_json." + value + " }}\"";
+                    ",\"val_tpl\":" + jsonText("{{ value_json." + value + " }}");
     if (unit) p += ",\"unit_of_meas\":" + jsonText(unit);
     if (temperature) p += ",\"dev_cla\":\"temperature\",\"stat_cla\":\"measurement\"";
     out(topic("sensor", object), p + "}");
   }
 
+  // The result of the last weekly self clean, with what became of the settings of a unit that was on.
+  void cleanLast() const {
+    if (!wanted()) return;
+    const std::string object = d.id + "_clean_last";
+    if (!(d.caps & CAP_SELF_CLEAN)) { out(topic("sensor", object), ""); return; }
+    out(topic("sensor", object),
+        "{\"name\":\"Last weekly self clean\"" + common(object) + ",\"stat_t\":" + state() +
+            ",\"val_tpl\":" +
+            jsonText(S("{% set r = value_json.self_clean_schedule.restore | default('none') %}"
+                       "{{ value_json.self_clean_schedule.last_result }}{% if r != 'none' %}, {{ r }}{% endif %}")) +
+            "}");
+  }
+
   // Turns the weekly self clean on and off; removed for a module that cannot start one.
   void cleanSwitch() const {
+    if (!wanted()) return;
     const std::string object = d.id + "_clean_schedule";
     if (!(d.caps & CAP_SELF_CLEAN)) { out(topic("switch", object), ""); return; }
     out(topic("switch", object),
@@ -306,8 +348,8 @@ struct Builder {
   std::string numberEntity(const Known &k, const ExtraInfo &x) const {
     const std::string v = S("value_json.climate.extras.") + k.key;
     std::string p = S("{\"name\":") + jsonText(k.name) + common(d.id + "_" + k.key) + S(",\"stat_t\":") + state() +
-                    S(",\"val_tpl\":\"{{ ") + v + S(" if ") + std::to_string(x.min) + S(" <= (") + v + S(" | default(0)) <= ") +
-                    std::to_string(x.max) +
+                    S(",\"val_tpl\":\"{% set v = ") + v + S(" | default(0) %}{{ v if v >= ") + std::to_string(x.min) +
+                    S(" and v <= ") + std::to_string(x.max) +
                     S(" else 'None' }}\",\"cmd_t\":") + jsonText(d.base + "/set/" + k.key) +
                     S(",\"cmd_tpl\":\"{{ value | int }}\",\"min\":") + std::to_string(x.min) +
                     S(",\"max\":") + std::to_string(x.max) + S(",\"step\":") + std::to_string(x.step) +
@@ -323,8 +365,7 @@ struct Builder {
     std::string p = S("{\"name\":") + jsonText(k.name) + common(d.id + "_" + k.key) + S(",\"stat_t\":") + state() +
                     S(",\"cmd_t\":") + jsonText(d.base + "/set/" + k.key);
     if (x.labels) {
-      p += S(",\"val_tpl\":") +
-           jsonText("{{ " + jinjaMap(x.options, x.labels) + S(".get(") + v + S(" | string, 'None') }}"));
+      p += S(",\"val_tpl\":") + jsonText(jinjaChain(v, x.options, x.labels));
       p += S(",\"cmd_tpl\":") + jsonText("{{ " + jinjaMap(x.labels, x.options) + S("[value] }}"));
     } else {
       p += S(",\"val_tpl\":") + jsonText("{{ " + v + " }}");
@@ -355,7 +396,8 @@ struct Builder {
     const bool isSensor = (f && f->type != J_BOOL && !isNumber && !isSelect) || lastError;
     const std::string value = std::string("{{ value_json.climate.extras.") + k.key;
 
-    if (isSwitch) {
+    if (!wanted()) {
+    } else if (isSwitch) {
       out(topic("switch", object),
           "{\"name\":" + jsonText(k.name) + common(object) + ",\"stat_t\":" + state() +
               ",\"val_tpl\":\"{{ 'ON' if value_json.climate.extras." + k.key + " else 'OFF' }}\"" +
@@ -363,22 +405,24 @@ struct Builder {
     } else {
       out(topic("switch", object), "");
     }
-    if (isBinary) {
+    if (!wanted()) {
+    } else if (isBinary) {
       out(topic("binary_sensor", object),
           "{\"name\":" + jsonText(k.name) + common(object) + ",\"stat_t\":" + state() +
               ",\"val_tpl\":\"{{ 'ON' if value_json.climate.extras." + k.key + " else 'OFF' }}\"}");
     } else {
       out(topic("binary_sensor", object), "");
     }
-    if (isSensor) {
+    if (!wanted()) {
+    } else if (isSensor) {
       out(topic("sensor", object),
           "{\"name\":" + jsonText(k.name) + common(object) + ",\"stat_t\":" + state() + ",\"val_tpl\":\"" + value +
-              " | default('none') }}\"}");
+              " | default('None') }}\"}");
     } else {
       out(topic("sensor", object), "");
     }
-    out(topic("number", object), isNumber ? numberEntity(k, *x) : std::string());
-    out(topic("select", object), isSelect ? selectEntity(k, *x) : std::string());
+    if (wanted()) out(topic("number", object), isNumber ? numberEntity(k, *x) : std::string());
+    if (wanted()) out(topic("select", object), isSelect ? selectEntity(k, *x) : std::string());
   }
 };
 
@@ -505,24 +549,144 @@ void apiTargetSpan(const AcProtocol &p, float &lo, float &hi) {
   }
 }
 
-std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras) {
-  if (!protocol || !st) {
-    return "{\"protocol\":null,\"link\":false,\"valid\":false,\"mode\":null,\"target\":null,\"fan\":null,"
-           "\"swing\":null,\"room\":null,\"outdoor\":null,\"error\":null,\"extras\":{},"
-           "\"detail\":\"no protocol active\"}";
+void CommandSeq::start(uint32_t random) {
+  last = static_cast<uint16_t>(random);
+  if (!last) last = 1;
+  done = last;
+}
+
+uint16_t CommandSeq::take() {
+  if (!++last) last = 1;
+  return last;
+}
+
+std::string apiQueuedJson(uint16_t seq) { return "{\"queued\":true,\"seq\":" + std::to_string(seq) + "}"; }
+
+// The names of the ApiKey values (protocol.h), in their order, each ended by a NUL.
+static const char KEY_NAMES[] PROGMEM =
+    "target\0mode\0fan\0swing\0power\0turbo\0mute\0sleep\0health\0clean\0display\0mildew\0fahrenheit\0power_limit\0"
+    "power_limit_value\0vertical_louver\0horizontal_louver\0eco\0comfort\0beeper\0vertical_swing_range\0"
+    "horizontal_swing_range\0fan_step\0quiet\0heat_10c\0lock_remote\0breeze_away\0ionizer\0freeze_protection\0"
+    "swing_angle_v\0swing_angle_h";
+
+// The name at `at` of a list of NUL ended names in flash into out; returns the place of the next one.
+static const char *keyName(const char *at, char (&out)[24]) {  // the longest name has 22 characters
+  strcpy_P(out, at);
+  return at + strlen_P(at) + 1;
+}
+
+// "cmd_seq" and, if any, "error_keys", "replaced_keys" and "error_seq", each with its leading comma.
+static std::string commandFields(uint16_t cmdSeq, uint32_t failed, const uint16_t *errorSeq, uint32_t replaced) {
+  std::string j = ",\"cmd_seq\":" + std::to_string(cmdSeq);
+  std::string numbers, gone;
+  char one[40];
+  const char *at = KEY_NAMES;
+  char before = '[';
+  if (failed) j += ",\"error_keys\":";
+  for (uint8_t i = 0; i < AK_COUNT; i++) {
+    char name[24];
+    at = keyName(at, name);
+    if (failed & (1u << i)) {
+      snprintf_P(one, sizeof(one), PSTR("%c\"%s\""), before, name);
+      j += one;
+      before = ',';
+      if (replaced & (1u << i)) {
+        snprintf_P(one, sizeof(one), PSTR(",\"%s\""), name);
+        gone += one;
+      }
+    }
+    if (errorSeq && errorSeq[i]) {
+      snprintf_P(one, sizeof(one), PSTR("%c\"%s\":%u"), numbers.empty() ? '{' : ',', name, errorSeq[i]);
+      numbers += one;
+    }
   }
-  const bool v = st->valid;
-  std::string j = "{\"protocol\":" + jsonText(protocol);
-  j += std::string(",\"link\":") + boolText(link) + ",\"valid\":" + boolText(v);
-  j += ",\"mode\":" + (v ? jsonText(apiModeName(st->mode)) : std::string("null"));
-  j += ",\"target\":" + number(st->target);
-  j += ",\"fan\":" + (v ? jsonText(apiFanName(st->fan)) : std::string("null"));
-  j += ",\"swing\":" + (v ? jsonText(apiSwingName(st->swing)) : std::string("null"));
-  j += ",\"room\":" + number(st->room);
-  j += ",\"outdoor\":" + number(st->outdoor);
-  j += ",\"error\":" + (v ? std::to_string(st->error) : std::string("null"));
-  j += ",\"extras\":" + (extras.empty() ? std::string("{}") : extras) + "}";
+  if (failed) j += ']';
+  if (!gone.empty()) {
+    gone[0] = '[';
+    ((j += ",\"replaced_keys\":") += gone) += ']';
+  }
+  if (!numbers.empty()) ((j += ",\"error_seq\":") += numbers) += '}';
   return j;
+}
+
+void CommandSeq::poll(const AcProtocol *p) {
+  uint16_t to = last;
+  const uint16_t held = p && p->busy() ? p->unfinished() : 0;
+  if (held) to = held == 1 ? 65535 : held - 1;
+  if (static_cast<int16_t>(to - done) > 0) done = to;
+}
+
+uint32_t apiKeysOf(const std::vector<JsonField> &fields) {
+  uint32_t keys = 0;
+  for (const JsonField &f : fields) {
+    const char *k = apiCurrentKey(f.key.c_str());
+    if (!strcmp_P(k, PSTR("temperature")) || !strcmp_P(k, PSTR("setpoint"))) keys |= keyBit(AK_TARGET);
+    if (!strcmp_P(k, PSTR("horizontal_swing"))) keys |= keyBit(AK_SWING);  // the 1.0.2 name of the AUX engine's
+    const char *at = KEY_NAMES;
+    for (uint8_t i = 0; i < AK_COUNT; i++, at += strlen_P(at) + 1)
+      if (!strcmp_P(k, at)) keys |= 1u << i;
+  }
+  const uint32_t one = keyBit(AK_MODE) | keyBit(AK_POWER);
+  return keys & one ? keys | one : keys;
+}
+
+void FailedKeys::observe(uint32_t dropped, uint32_t live, uint16_t done, uint32_t droppedReplaced) {
+  carried |= dropped;
+  carriedReplaced = (carriedReplaced & ~dropped) | droppedReplaced;
+  live |= carried;
+  for (uint8_t i = 0; i < AK_COUNT; i++, live >>= 1) {
+    if (!post[i]) continue;
+    if (live & 1) seq[i] = post[i];
+    else if (static_cast<int16_t>(done - post[i]) >= 0) post[i] = 0;
+  }
+}
+
+void FailedKeys::named(uint32_t keys, uint16_t n, bool accepted) {
+  if (accepted) {
+    carried &= ~keys;
+    carriedReplaced &= ~keys;
+  }
+  for (uint8_t i = 0; i < AK_COUNT; i++) {
+    if (keys & (1u << i)) post[i] = n;
+    // A number 256 or more behind is one no client waits for (docs/api.md, "cmd_seq").
+    if (n && static_cast<uint16_t>(n - seq[i]) >= 256) seq[i] = 0;
+    if (n && static_cast<uint16_t>(n - post[i]) >= 256) post[i] = 0;
+  }
+}
+
+std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras,
+                           uint16_t cmdSeq, uint32_t failedKeys, const uint16_t *errorSeq,
+                           uint32_t replacedKeys) {
+  static const char MEMBERS[] PROGMEM = "protocol\0link\0valid\0mode\0target\0fan\0swing\0room\0outdoor\0error";
+  const unsigned NAMES = 1u << 0 | 1u << 3 | 1u << 5 | 1u << 6;  // the members that are quoted
+  const bool on = protocol && st, v = on && st->valid;
+  const std::string target = number(on ? st->target : NAN), room = number(on ? st->room : NAN),
+                    outdoor = number(on ? st->outdoor : NAN), error = v ? std::to_string(st->error) : std::string();
+  // protocol is quoted unescaped into one[]: only a module's fixed name() literal may be passed (api_core.h).
+  const char *const values[] = {on ? protocol : nullptr,
+                                boolText(on && link),
+                                boolText(v),
+                                v ? apiModeName(st->mode) : nullptr,
+                                target.c_str(),
+                                v ? apiFanName(st->fan) : nullptr,
+                                v ? apiSwingName(st->swing) : nullptr,
+                                room.c_str(),
+                                outdoor.c_str(),
+                                v ? error.c_str() : nullptr};
+  std::string j;
+  const char *at = MEMBERS;
+  for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+    char name[24], one[48];
+    at = keyName(at, name);
+    const char *q = values[i] && (NAMES >> i & 1) ? "\"" : "";
+    snprintf_P(one, sizeof(one), PSTR("%c\"%s\":%s%s%s"), i ? ',' : '{', name, q, values[i] ? values[i] : "null", q);
+    j += one;
+  }
+  j += commandFields(cmdSeq, failedKeys, errorSeq, replacedKeys);
+  j += S(",\"extras\":");
+  j += !on || extras.empty() ? "{}" : extras.c_str();
+  if (!on) j += S(",\"detail\":\"no protocol active\"");
+  return j += '}';
 }
 
 std::vector<JsonField> apiExtras(const std::string &extrasJson) {
@@ -618,7 +782,11 @@ bool apiParseCommand(const std::vector<JsonField> &in, const AcProtocol &p, cons
         if (f.type == J_STRING && p.extraInfo(k.c_str(), info) && info.kind == EX_CHOICE) {
           bool listed = false;
           for (size_t i = 0; info.options[i]; i++) listed = listed || !strcmp_P(value.c_str(), info.options[i]);
-          if (!listed) { err = S("bad value of ") + k; return false; }
+          // A swing angle of "0" is not listed; it goes on to the module, which says why it cannot be written.
+          if (!listed && !(value == "0" && !k.compare(0, 12, "swing_angle_"))) {
+            err = S("bad value of ") + k;
+            return false;
+          }
         } else if (!text && f.type != e->type) {
           err = "wrong type: " + k;
           return false;
@@ -654,6 +822,8 @@ bool apiParseCommand(const std::vector<JsonField> &in, const AcProtocol &p, cons
     out.hasCmd = true;
   }
   if (!std::isnan(out.cmd.target)) {
+    // To the module's step first: a system set to Fahrenheit sends converted values (protocol.h, setPointStep).
+    out.cmd.target = setPointStep(out.cmd.target, caps & CAP_HALF_DEG);
     // With a mode in the command its limits apply; else the widest span, and the module judges the mode it is in.
     float lo, hi;
     if (out.cmd.mode > CL_OFF) p.targetRange(static_cast<ClMode>(out.cmd.mode), lo, hi);
@@ -665,6 +835,32 @@ bool apiParseCommand(const std::vector<JsonField> &in, const AcProtocol &p, cons
   }
   if (!out.hasCmd && out.extras.empty()) { err = "no command"; return false; }
   return true;
+}
+
+void DiscoveryRepublish::online(uint32_t now, uint32_t random, bool passRunning) {
+  if (passRunning || pending_) return;
+  if (done_ && now - last_ < REPUBLISH_MIN_MS) return;
+  pending_ = true;
+  at_ = now + REPUBLISH_DELAY_MIN_MS + random % (REPUBLISH_DELAY_MAX_MS - REPUBLISH_DELAY_MIN_MS + 1);
+}
+
+bool DiscoveryRepublish::due(uint32_t now) {
+  if (!pending_ || static_cast<int32_t>(now - at_) < 0) return false;
+  pending_ = false;
+  done_ = true;
+  last_ = now;
+  return true;
+}
+
+int apiBirthMessage(const char *topic, const char *prefixStatus, const uint8_t *payload, size_t len) {
+  if (strcmp(topic, "homeassistant/status") && strcmp(topic, prefixStatus)) return -1;
+  return len == 6 && !memcmp(payload, "online", 6) ? 1 : 0;
+}
+
+bool apiHasPowerOrMode(const std::vector<JsonField> &fields) {
+  for (const JsonField &f : fields)
+    if (f.key == "power" || f.key == "mode") return true;
+  return false;
 }
 
 size_t apiStreamSlot(const bool *used, const uint32_t *opened, size_t n) {
@@ -692,8 +888,7 @@ size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_
   b.sensor("t_compressor", "Compressor temperature", "t_compressor", degC, true, d.auxSensors);
   b.sensor("inverter_power", "Inverter power", "inverter_power", "%", false, d.auxSensors);
   // The weekly self clean, for a module that can start one.
-  b.sensor("clean_last", "Last weekly self clean", "self_clean_schedule.last_result", nullptr, false,
-           d.caps & CAP_SELF_CLEAN);
+  b.cleanLast();
   b.cleanSwitch();
 
   for (const KnownText &t : KNOWN_EXTRAS) {
@@ -707,9 +902,10 @@ size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_
     const Known k{f.key.c_str(), f.key.c_str()};
     b.extra(k);
   }
-  for (const Retired &r : RETIRED_ENTITIES) b.out(b.topic(r.component, d.id + "_" + r.key), "");
+  for (const Retired &r : RETIRED_ENTITIES)
+    if (b.wanted()) b.out(b.topic(r.component, d.id + "_" + r.key), "");
 
-  b.out(b.topic("binary_sensor", d.id + "_link"),
+  if (b.wanted()) b.out(b.topic("binary_sensor", d.id + "_link"),
         "{\"name\":\"AC link\"" + b.common(d.id + "_link") + ",\"stat_t\":" + b.state() +
             ",\"val_tpl\":\"{{ 'ON' if value_json.climate.link else 'OFF' }}\",\"dev_cla\":\"connectivity\"}");
   return b.n;

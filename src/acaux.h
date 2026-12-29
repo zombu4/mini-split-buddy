@@ -48,9 +48,14 @@ struct AcCommand {
   int8_t turbo = -1, mute = -1, sleep = -1, fahrenheit = -1;
   int8_t vlouver = -1;        // 0..5, 7
   int8_t hswing = -1;         // 1 swing, 0 off
+  bool bySwing = false;       // hswing and vlouver came as the neutral swing: that is the setting a failure names
+  uint8_t byFan = 0;          // ApiKey of the flag, turbo or mute, that came as a fan speed: its failure names "fan"
+  uint8_t swKeys = 0;         // keyBit()s named beside byFan or bySwing: turbo, mute, vertical_louver
+  uint32_t lost = 0;          // keyBit()s of fields that a later field of the same command overwrote
   int8_t health = -1, clean = -1, display = -1, mildew = -1;
   int8_t powlim_on = -1;
   int16_t powlim_val = -1;    // 30..100
+  bool scheduled = false;     // the self clean schedule's own command: its clean is not listed as replaced
 };
 
 struct AcStats {
@@ -65,6 +70,14 @@ bool auxLinkUp();                  // a ping arrived in the last 10 s
 uint32_t auxLastPingMs();
 const AcState &auxState();
 const AcStats &auxStats();
+bool auxBusy();                    // a command is queued, or its sequence has not ended
+// The settings (keyBit, proto/protocol.h) of commands that were taken and then not sent or not acknowledged. A bit is
+// cleared when a newer command for that setting is taken, and all of them by auxBegin().
+uint32_t auxFailedKeys();
+uint32_t auxReplacedKeys();  // those of them that a later command turned off or overwrote
+// The command just queued has the number seq; auxUnfinished() is the oldest number not finished, 0 = none.
+void auxNumbered(uint16_t seq);
+uint16_t auxUnfinished();
 // Queue a change; queued commands take effect in the order given.
 bool auxQueueCommand(const AcCommand &cmd, String &err);
 // What became of the queued clean = 1 command: pending until its set frame is on the wire or is not going to be.

@@ -99,6 +99,8 @@ class TclProtocol : public AcProtocol {
     statusKnown_ = false;
     lastError_ = "";
     clearPending();
+    failed_ = replaced_ = 0;
+    sentKeys_ = 0;
     st_ = TclSettings{};
     display_ = true;            // TCLAC packages/core.yaml:158-164: display on by default
     neutral_ = ClimateState{};
@@ -144,6 +146,7 @@ class TclProtocol : public AcProtocol {
           if (!listenOnly_) sendSet(now);
         } else {
           setOnWire_ = false;
+          failed_ |= sentKeys_ & ~queuedKeys_;  // a newer value that waits is not failed
           lastError_ = PSTR("no answer to the set command");
           pollNow_ = true;
         }
@@ -167,6 +170,15 @@ class TclProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+  bool busy() const override { return hasPending() || setOnWire_; }
+  uint32_t failedKeys() const override { return failed_; }
+  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  void numbered(uint16_t seq) override {
+    if (hasPending() && !queuedSeq_) queuedSeq_ = seq;
+  }
+  uint16_t unfinished() const override {
+    return olderSeq(hasPending() ? queuedSeq_ : 0, setOnWire_ ? wireSeq_ : 0);
+  }
 
   // Modes, both swings, turbo and quiet (TCLAC tclac.cpp:360-451), outdoor temperature (PROTO:169). Whole degrees
   // only (TCLAC climate.py:33). These are what the protocol carries; a given unit may lack some of them.
@@ -181,13 +193,14 @@ class TclProtocol : public AcProtocol {
   }
 
   // Queued field by field, the newest value of a field wins. Refused without a link and a status.
-  bool apply(const ClimateCommand &c, String &err) override {
+  bool apply(const ClimateCommand &in, String &err) override {
+    ClimateCommand c = in;
+    c.target = setPointStep(c.target, false);
     if (silenced(err)) return false;
     if (c.mode < -1 || c.mode > CL_FAN) { err = F("bad mode"); return false; }
     if (c.fan < -1 || c.fan > CF_QUIET) { err = F("bad fan"); return false; }
     if (c.swing < -1 || c.swing > CS_BOTH) { err = F("bad swing"); return false; }
-    if (!std::isnan(c.target) &&
-        !(c.target >= TCL_TARGET_MIN && c.target <= TCL_TARGET_MAX && c.target == std::floor(c.target))) {
+    if (!std::isnan(c.target) && !(c.target >= TCL_TARGET_MIN && c.target <= TCL_TARGET_MAX)) {
       err = F("bad target (16..31, whole degrees)");
       return false;
     }
@@ -198,20 +211,24 @@ class TclProtocol : public AcProtocol {
     // The set frame of an off unit carries no fan speed.
     bool on = c.mode != -1 ? c.mode != CL_OFF : planned(now).power;
     if (c.fan != -1 && !on) { err = F("no fan speed while off"); return false; }
+    accept(commandKeys(c) & ~keyBit(AK_POWER));
     if (c.mode != -1) pending_.mode = c.mode;
     if (!std::isnan(c.target)) pending_.target = static_cast<int8_t>(c.target);
     if (c.fan != -1) {
-      if (pending_.fanStep != -1) pending_.dropped = PSTR("fan_step not sent");
+      if (pending_.fanStep != -1) replace(keyBit(AK_FAN_STEP));
       pending_.fan = c.fan;
       pending_.fanStep = -1;  // the newer of the two fan settings wins
     }
     if (c.swing != -1) pending_.swing = c.swing;
+    // A queued mode off or swing rules out waiting settings at once, whatever the unit's state.
+    replace(takeNotSent(pending_.mode != CL_OFF, pending_.swing < 0 || (pending_.swing & CS_VERTICAL),
+                        pending_.swing < 0 || (pending_.swing & CS_HORIZONTAL)));
     lastError_ = "";
     return true;
   }
 
   // Functions of the unit; "{}" until it has reported its status. "last_error" is there while a set command has gone
-  // unanswered, or a queued setting was dropped, and no command has been accepted since.
+  // unanswered, or a queued setting was left out of a frame, and no command has been accepted since.
   void extrasJson(String &out) const override {
     if (!statusKnown_) { out = "{}"; return; }
     char buf[320];  // the longest form is under 280 characters
@@ -273,23 +290,25 @@ class TclProtocol : public AcProtocol {
     int8_t *field = nullptr;
     const char *const *options = nullptr;
     bool needsOn = false;  // refused for an off unit whatever the value
+    ApiKey which = AK_BEEPER;
     const bool isBeeper = !strcmp(k, "beeper");
-    if (!strcmp(k, "eco")) field = &pending_.eco;
-    else if (!strcmp(k, "sleep")) field = &pending_.sleep;
-    else if (!strcmp(k, "health")) field = &pending_.health;
-    else if (!strcmp(k, "comfort")) field = &pending_.comfort;
-    else if (!strcmp(k, "display")) { field = &pending_.display; needsOn = true; }
-    else if (!strcmp(k, "vertical_louver")) { field = &pending_.posV; options = LOUVER_POSITIONS; }
-    else if (!strcmp(k, "horizontal_louver")) { field = &pending_.posH; options = LOUVER_POSITIONS; }
-    else if (!strcmp(k, "vertical_swing_range")) { field = &pending_.rangeV; options = RANGE_V; }
-    else if (!strcmp(k, "horizontal_swing_range")) { field = &pending_.rangeH; options = RANGE_H; }
-    else if (!strcmp(k, "fan_step")) { field = &pending_.fanStep; options = FAN_STEPS; needsOn = true; }
+    if (!strcmp(k, "eco")) { field = &pending_.eco; which = AK_ECO; }
+    else if (!strcmp(k, "sleep")) { field = &pending_.sleep; which = AK_SLEEP; }
+    else if (!strcmp(k, "health")) { field = &pending_.health; which = AK_HEALTH; }
+    else if (!strcmp(k, "comfort")) { field = &pending_.comfort; which = AK_COMFORT; }
+    else if (!strcmp(k, "display")) { field = &pending_.display; needsOn = true; which = AK_DISPLAY; }
+    else if (!strcmp(k, "vertical_louver")) { field = &pending_.posV; options = LOUVER_POSITIONS; which = AK_VERTICAL_LOUVER; }
+    else if (!strcmp(k, "horizontal_louver")) { field = &pending_.posH; options = LOUVER_POSITIONS; which = AK_HORIZONTAL_LOUVER; }
+    else if (!strcmp(k, "vertical_swing_range")) { field = &pending_.rangeV; options = RANGE_V; which = AK_VERTICAL_SWING_RANGE; }
+    else if (!strcmp(k, "horizontal_swing_range")) { field = &pending_.rangeH; options = RANGE_H; which = AK_HORIZONTAL_SWING_RANGE; }
+    else if (!strcmp(k, "fan_step")) { field = &pending_.fanStep; options = FAN_STEPS; needsOn = true; which = AK_FAN_STEP; }
     else if (!isBeeper) { err = F("unknown key"); return false; }
     const int value = options ? optionValue(options, v) : parseSwitch(v);
     if (value < 0) { err = F("bad value"); return false; }
     if (!ready(err)) return false;
     if (isBeeper) {
       beeper_ = value == 1;
+      failed_ &= ~keyBit(AK_BEEPER);
       lastError_ = "";
       return true;
     }
@@ -298,10 +317,11 @@ class TclProtocol : public AcProtocol {
     if (next.power && next.mode < 0) { err = F("unit mode unknown"); return false; }
     if (field == &pending_.rangeV && !next.swingV) { err = F("vertical swing is off"); return false; }
     if (field == &pending_.rangeH && !next.swingH) { err = F("horizontal swing is off"); return false; }
+    accept(keyBit(which));
     *field = static_cast<int8_t>(value);
     if (field == &pending_.fanStep && pending_.fan != -1) {
+      replace(keyBit(AK_FAN));
       pending_.fan = -1;  // the newer of the two fan settings wins
-      pending_.dropped = PSTR("fan speed not sent");
     }
     lastError_ = "";
     return true;
@@ -337,12 +357,12 @@ class TclProtocol : public AcProtocol {
     int8_t posV, posH;                   // louver positions
     int8_t rangeV, rangeH;               // swing ranges
     int8_t fanStep;                      // status fan step
-    const char *dropped;  // in flash: the queued setting a newer command replaced, nullptr for none
   };                      // -1 = leave, in every setting
 
   void updateSilence() {
     bool silent = detecting_ || paused_;
     if (silent && !listenOnly_) {
+      dropKeys();
       waiting_ = false;
       setOnWire_ = false;
       clearPending();
@@ -363,7 +383,21 @@ class TclProtocol : public AcProtocol {
     return true;
   }
 
-  void clearPending() { pending_ = Pending{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, nullptr}; }
+  // A command for keys was taken: it is queued, and what failed before for these settings is over.
+  void accept(uint32_t keys) {
+    failed_ &= ~keys;
+    replaced_ &= ~keys;
+    queuedKeys_ |= keys;
+  }
+  // A later command turned these waiting settings off or overwrote them.
+  void replace(uint32_t keys) {
+    failed_ |= keys;
+    replaced_ |= keys;
+    queuedKeys_ &= ~keys;
+  }
+  // Everything queued and the set command on the wire will not be confirmed.
+  void dropKeys() { failed_ |= queuedKeys_ | (setOnWire_ ? sentKeys_ : 0); }
+  void clearPending() { queuedSeq_ = 0; queuedKeys_ = 0; pending_ = Pending{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}; }
   bool hasPending() const {
     return pending_.mode != -1 || pending_.target != -1 || pending_.fan != -1 || pending_.swing != -1 ||
            pending_.eco != -1 || pending_.sleep != -1 || pending_.health != -1 || pending_.comfort != -1 ||
@@ -375,6 +409,7 @@ class TclProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+    dropKeys();
     clearPending();
     if (setOnWire_) waiting_ = false;
     setOnWire_ = false;
@@ -447,7 +482,31 @@ class TclProtocol : public AcProtocol {
     }
     if (pending_.rangeV != -1 && !want.swingV) return PSTR("vertical_swing_range not sent");
     if (pending_.rangeH != -1 && !want.swingH) return PSTR("horizontal_swing_range not sent");
-    return pending_.dropped;
+    return nullptr;
+  }
+
+  // Takes out of the queue every setting that a frame with this power state and these swing directions does not carry,
+  // by the rules of notSent() above, and returns their keys; a fan step or fan speed that a newer one replaced was
+  // counted when it was replaced.
+  uint32_t takeNotSent(bool power, bool swingV, bool swingH) {
+    uint32_t k = 0;
+    auto take = [&k](int8_t &field, ApiKey key) {
+      if (field == -1) return;
+      field = -1;
+      k |= keyBit(key);
+    };
+    if (!power) {
+      take(pending_.fan, AK_FAN);
+      take(pending_.fanStep, AK_FAN_STEP);
+      take(pending_.display, AK_DISPLAY);
+      if (pending_.eco == 1) take(pending_.eco, AK_ECO);
+      if (pending_.sleep == 1) take(pending_.sleep, AK_SLEEP);
+      if (pending_.health == 1) take(pending_.health, AK_HEALTH);
+      if (pending_.comfort == 1) take(pending_.comfort, AK_COMFORT);
+    }
+    if (!swingV) take(pending_.rangeV, AK_VERTICAL_SWING_RANGE);
+    if (!swingH) take(pending_.rangeH, AK_HORIZONTAL_SWING_RANGE);
+    return k;
   }
 
   // The queued command as one set frame built on the last status.
@@ -455,9 +514,14 @@ class TclProtocol : public AcProtocol {
     TclSettings want = planned(st_);
     // Said here, when the frame is made: the commands of one request can no longer clear it.
     if (const char *why = notSent(want)) lastError_ = why;
+    const uint32_t lost = takeNotSent(want.power, want.swingV, want.swingH);
+    failed_ |= lost;
+    const uint32_t keys = queuedKeys_ & ~lost;
+    wireSeq_ = queuedSeq_;
     clearPending();
     // The unit's mode may have changed to one outside the list since the command was taken.
     if (want.power && want.mode < 0) {
+      failed_ |= keys;
       lastError_ = PSTR("command dropped, unit mode unknown");
       return;
     }
@@ -469,6 +533,7 @@ class TclProtocol : public AcProtocol {
     tclBuildSet(present, have);
     if (!memcmp(wire_, have, TCL_SET_LEN)) return;
     sent_ = want;
+    sentKeys_ = keys;
     setOnWire_ = true;
     setLeft_ = SET_SENDS;
     sendSet(now);
@@ -551,7 +616,12 @@ class TclProtocol : public AcProtocol {
   bool statusKnown_ = false;  // a status since begin()
   TclSettings st_ = {};
   bool display_ = true;     // the display bit of the last status of a running unit
-  Pending pending_ = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, nullptr};
+  Pending pending_ = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  uint32_t failed_ = 0;      // failedKeys()
+  uint32_t replaced_ = 0;    // replacedKeys()
+  uint32_t queuedKeys_ = 0;  // the keys of what is queued
+  uint32_t sentKeys_ = 0;    // the keys of the set command on the wire
+  uint16_t queuedSeq_ = 0, wireSeq_ = 0;  // the oldest command number (numbered()) queued and on the wire
   bool beeper_ = false;  // the beeper setting; kept across begin()
   const char *lastError_ = "";
   ClimateState neutral_ = {};

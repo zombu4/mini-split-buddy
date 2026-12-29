@@ -1,7 +1,7 @@
 # Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 # Writes the images test_imagecheck.cpp reads: a raw image with the length and CRC that the core's tools/elf2bin.py
 # stores at 0x1010 and 0x1014 (lines 34-35 and 174-183), and the same image packed by tools/gzip_fw.py.
-# Use: make_images.py <raw out> <gzip out>
+# Use: make_images.py <raw out> <gzip out> [<gzip of a 4 MB image out>]
 import gzip
 import importlib.util
 import os
@@ -25,3 +25,13 @@ with open(sys.argv[1], "wb") as f:
     f.write(raw)
 with open(sys.argv[2], "wb") as f:
     f.write(packed)
+if len(sys.argv) > 3:
+    # the same image with flash size code 4: a 4 MB build's file
+    raw[3] = 0x40
+    struct.pack_into("<II", raw, 0x1010, 0, 0)
+    struct.pack_into("<II", raw, 0x1010, len(raw), gzip_fw.crc8266(raw))
+    four = gzip_fw.pack(bytes(raw))
+    if four[12:14] != b"M4" or packed[12:14] != b"MS":
+        sys.exit("the gzip header does not name the layout")
+    with open(sys.argv[3], "wb") as f:
+        f.write(four)

@@ -1,6 +1,8 @@
 # Mini Split Buddy local API
 
-HTTP on port 80 of the dongle, and MQTT. `<dongle>` below is its host name (`<hostname>.local`) or IP address.
+HTTP on port 80 of the dongle, and MQTT. `<dongle>` below is its host name (`<hostname>.local`) or IP address. An
+automatic host name (`minisplitbuddy-<chip id>`) changes to `aux-`, `midea-`, `haier-` or `tcl-<chip id>` once the
+protocol is known; the MQTT base topic stays what it was.
 The values in the examples are illustrative; the field names, types and messages are the firmware's
 (`src/api_core.cpp`, `src/apiv1.cpp`, `src/web.cpp`, `src/mqtt.cpp`).
 
@@ -41,7 +43,7 @@ curl http://<dongle>/api/v1/info
  "protocol":"AUX","detected":true,"detecting":false,"detect":"using AUX","last_command_error":"",
  "update_free":425984,"sketch_size":529040,"flash_size":1048576,
  "self_clean_schedule":{"enabled":true,"supported":true,"next":"Sun 2027-01-03 03:00","last":null,
-  "last_result":"none","text":"Next self clean: Sun 2027-01-03 03:00 / last: none"}}
+  "last_result":"none","restore":"none","text":"Next self clean: Sun 2027-01-03 03:00 / last: none"}}
 ```
 
 - `name`: the host name. `protocol`: `AUX`, `Midea`, `Haier`, `TCL`, or `null` while no module is active.
@@ -50,8 +52,12 @@ curl http://<dongle>/api/v1/info
 - `last_command_error`: why the last refused command was refused; empty after an accepted one.
 - `update_free`: the largest firmware file, in bytes, that an upload can store beside the running firmware.
 - `sketch_size`: the size of the running firmware; `flash_size`: the size of the flash chip, both in bytes.
-- `self_clean_schedule.next` and `.last` are local dates or `null`. `last_result` is `none`,
-  `start sent (not confirmed by the unit)` or one of the `skipped: ...` reasons.
+- `flash_layout` and `vault` are given by the 4 MB build only (README, "Flash"). `flash_layout` is `"4m"`. `vault`
+  says how the copy of the settings above 1 MB stands: `verified`, `behind` (it holds an earlier record), `none`,
+  `failed`, `unreadable` (damaged or from a newer version, left as it is) or `unsupported`.
+- `self_clean_schedule.next` and `.last` are local dates or `null`. `last_result` is `none`, `start sent` or one of the
+  `skipped: ...` reasons. `restore` says what became of the settings of a unit that was on: `none`, `pending`,
+  `restored`, `cancelled by user`, `interrupted`, `failed`, `not restored: restart` or `timed out`.
 
 ### GET /api/v1/state
 
@@ -61,7 +67,7 @@ curl http://<dongle>/api/v1/state
 
 ```json
 {"protocol":"AUX","link":true,"valid":true,"mode":"cool","target":24.0,"fan":"auto","swing":"off",
- "room":25.5,"outdoor":18.0,"error":0,
+ "room":25.5,"outdoor":18.0,"error":0,"cmd_seq":41207,
  "extras":{"turbo":false,"mute":false,"sleep":false,"health":false,"clean":false,"display":true,"mildew":false,
   "fahrenheit":false,"power_limit":false,"power_limit_value":0,"vertical_louver":7}}
 ```
@@ -71,7 +77,82 @@ the unit's error code (0 = none). With no protocol active:
 
 ```json
 {"protocol":null,"link":false,"valid":false,"mode":null,"target":null,"fan":null,"swing":null,"room":null,
- "outdoor":null,"error":null,"extras":{},"detail":"no protocol active"}
+ "outdoor":null,"error":null,"cmd_seq":41207,"extras":{},"detail":"no protocol active"}
+```
+
+#### What became of a command: `cmd_seq` and `error_keys`
+
+`cmd_seq` is the number of the newest command of `POST /api/v1/command` up to which the dongle has finished every
+command. Every accepted POST is answered with its number (`seq`). Numbers run from 1 to 65535 and start over at 1; 0 is
+never one, and the first number after a start of the dongle is a random one. The command with number `seq` is finished
+once `(cmd_seq - seq) & 0xFFFF` is below 256: its exchange with the unit has been answered, given up or dropped. A
+difference of 256 or more means "not yet", or a number from before a restart; so give up after a time of your own (the
+web page takes 10 s).
+
+Commands that went out in one frame finish together. Under a stream of commands `cmd_seq` advances frame by frame. A
+write that is held back (a Midea swing angle while the unit is switching on) keeps `cmd_seq` below its command's number
+until it has gone out; a command that asked for no such write does not wait for it. Commands from MQTT, `/api/cmd` and
+the weekly self clean have no number of their own.
+
+`error_keys` lists the settings that were accepted and then not sent, refused by the unit, left unanswered or dropped:
+by a TCP bridge client, a lost link, a protocol detection or a change of protocol. It is left out while there is none.
+The names are `target`, `mode`, `fan`, `swing`, `power` and the keys of the extras. A power command of a protocol
+without a `power` extra (AUX, Midea, TCL) is the mode and is named `mode`. A `fan` value `turbo` or `quiet` is a switch
+of the unit on AUX and Haier, and its failure is named `fan`. Haier names `turbo` or `quiet` beside it only when the flag
+was left out before the set frame went out (another switch took its place, or the unit's state no longer allowed it); a
+set frame that the unit refuses or leaves unanswered, and a command dropped as a whole, name `fan` alone. A request
+(`/api/cmd` or `POST /api/v1/command`) that also has the switch's own field (`turbo`; `mute` on AUX, `quiet` on Haier)
+has that name listed too. A `swing` of `/api/cmd` or MQTT is named `swing` alone.
+
+`replaced_keys` is the part of `error_keys` that was left out because a later command, or a later field of the same
+request, replaced it or ruled it out. It is left out while it names nothing. It is in the document of `/api/v1/state`,
+and as `climate.replaced_keys` in `/api/state` and on MQTT. A replacement sets no `last_error`. It is decided when the
+later command is accepted: a waiting Haier (hOn) `turbo` followed by mode `fan_only` and then by mode `cool` stays
+replaced. It covers:
+
+- AUX: a switch turned on and still waiting that a later command turns off (`turbo` by a `fan` speed, `mute`, `health`
+  or the mode dry; `mute` by a `fan` speed, `turbo` or `health`; `sleep` by the mode dry or `fan_only`, or `health`;
+  `health` by `sleep`; `mildew` by `clean`); a waiting `fan` speed that `turbo` or `mute` takes over; `clean` that a
+  command switching the unit on rules out; `swing` and `vertical_louver`, of which the later one stands.
+- Haier: `turbo`, `quiet`, `sleep` and `heat_10c` exclude each other and a `fan` speed; a mode, a power switch or a swing
+  rules out what cannot go with it (for example `display` by power off, a louver position by the swing of its direction,
+  an auto `fan` by a power switch that brings the unit back in fan-only mode). `fan` `turbo` or `quiet` is not listed
+  when a later switch turns its flag on again.
+- Midea: a preset by another preset or by a mode that does not have it; `fan` by a preset or the auto mode; `fan`,
+  `swing`, the swing angles and `breeze_away` by a mode that rules them out. A self clean's restore of the unit's settings
+  replaces what a user still has waiting.
+- TCL: `fan` and `fan_step` replace each other; off replaces `fan`, `fan_step`, `display`, `eco`, `sleep`, `health` and
+  `comfort`; swing off replaces the swing range of its direction.
+
+A switch that was turned off again before the frame left, and a flag that only an earlier `fan` value had asked for when
+another `fan` value follows, are replaced without being listed. A scheduled self clean that a command takes the place of
+is reported by the schedule and is not in `replaced_keys`; on AUX its start is still named in `error_keys`, unless the
+command was `clean` off. The control page puts no message in the row of a setting that its own later tap replaced while
+it was waiting, and says so where another client's command replaced it. A value that had left in a frame and was turned
+off by a later command before the page received a state showing it is in neither list; the page then says that the unit
+did not confirm.
+
+A name stays until a newer command for that setting is accepted, from any client, and keeps its place in
+`replaced_keys` over a change of protocol. The settings
+the weekly self clean sends itself (its start on AUX, the restore of a unit that was on) are listed in the same way.
+
+`error_seq` gives for each setting the number of the newest numbered command of it that failed, for example
+`"error_seq":{"mode":41207}`. It stays when a newer command takes the name out of `error_keys`, so a client can tell
+that its own command failed although another client has commanded the same setting since: the command with number `seq`
+failed for a setting if `error_seq` has `seq` for it. A command that has finished without failing is not charged with a
+later failure of the setting (for example of the self clean's restore). It is left out while it names nothing, and an entry goes once 256
+newer numbers have been given. A setting that neither field names once its command is finished has not necessarily taken
+effect: read its value.
+
+A Midea unit's answer to a property write (`breeze_away`, the swing angles) is matched by the property it names. No
+capture shows that the unit repeats the request's message id, so an answer that came seconds after its write had been
+given up, while a newer write of the same property was out, would be counted for the newer one. The dongle reads the
+property back after every write, and the extras show what the unit holds.
+
+```json
+{"protocol":"Midea","link":true,"valid":true,"mode":"cool","target":24.0,"fan":"auto","swing":"off","room":25.5,
+ "outdoor":18.0,"error":0,"cmd_seq":41207,"error_keys":["swing_angle_v"],"error_seq":{"swing_angle_v":41207},
+ "extras":{"last_error":"unit refused swing_angle_v"}}
 ```
 
 The extras depend on the protocol; `{}` until the unit has reported its status.
@@ -79,7 +160,7 @@ The extras depend on the protocol; `{}` until the unit has reported its status.
 | Protocol | Extras |
 |---|---|
 | AUX | `turbo`, `mute`, `sleep`, `health`, `clean`, `display`, `mildew`, `fahrenheit` (the unit's Fahrenheit display), `power_limit` (booleans), `power_limit_value` (percent; 30-100 when written), `vertical_louver` (0-5, 7). The two power limit keys are accepted on inverter units only |
-| Midea | `eco`, `turbo`, `sleep`, `freeze_protection` (heat mode only), `fahrenheit`, `beeper`; `last_error` (text, only while there is one) |
+| Midea | `eco`, `turbo`, `sleep`, `freeze_protection` (heat mode only), `fahrenheit`, `beeper`; only on units that report the function: `self_clean` (read-only), `breeze_away` ("Keep air off people": cool, dry and fan only), `ionizer`, `swing_angle_v`, `swing_angle_h` (write 1, 25, 50, 75 or 100; 0 is only reported); `last_error` (text, only while there is one) |
 | Haier | `power`, `turbo`, `quiet`, `health`, `heat_10c`, `display`; hOn also `sleep`, `beeper`, `fahrenheit`, `lock_remote` (disables the unit's remote control), `vertical_louver` (1, 2, 4, 6, 8, 10, 3), `horizontal_louver` (3, 4, 0, 5, 6), and `self_clean`, `sterilize_clean` (read-only); `last_error` (text, only while there is one) |
 | TCL | `eco`, `sleep`, `health`, `comfort`, `display`, `beeper`, `vertical_louver`, `horizontal_louver` (0-5), `vertical_swing_range` (1-3), `horizontal_swing_range` (1-4), `fan_step` (0, 1, 4, 2, 5, 3: auto, low, middle, medium, high, focus); `last_error` (text, only while there is one) |
 
@@ -90,7 +171,21 @@ of power alone (`5D 01`) has no beeper field, so what the unit does then is its 
 always asks for no beep.
 
 Untried on hardware: Haier `fahrenheit` and `lock_remote` and Midea `fahrenheit`. Their bit positions are from the
-protocol headers, and the reference control code never writes them.
+protocol headers, and the reference control code never writes them. Midea `breeze_away`, `ionizer`, `swing_angle_v`
+and `swing_angle_h` were written and read back on a MRCOOL unit (2026-12-28). The swing angles take 1, 25, 50, 75 or
+100; the unit reports 0 when no angle is set (the web page shows "Default"), and a write of 0 is refused, so a client
+that used to send 0 or "Off" must stop doing so.
+
+The Midea properties (`self_clean`, `breeze_away`, the swing angles) are left out until the unit has named their value.
+They are read one at a time between the status polls, so a change made with the remote control can take up to half a
+minute to show. A swing angle outside the listed positions is reported as the number and cannot be written back. While
+`self_clean` is `true`, only a command that switches the unit on is accepted
+(`cleaning: only power on is accepted`). If the unit leaves three reads of it in a row unanswered, `self_clean` is left
+out again and commands are accepted. The weekly self clean can start from a unit that is on and writes its settings
+back afterwards (see the README).
+
+A set point may carry any fraction: it is rounded to the unit's step (0.5 or 1 degree) before the limits are checked,
+so that a converted Fahrenheit value (72 °F is 22.22 °C) is accepted.
 
 Refusals that depend on the unit's state: `display` (Haier, TCL) and `fan_step` need the unit on; a Haier louver
 position needs the swing of its direction off; a TCL swing range needs the swing of its direction on. Some TCL units
@@ -98,8 +193,14 @@ switch to auto when the display is turned off (not confirmed on hardware).
 
 `fan` and `fan_step` both set the fan speed and are refused together in one request. A queued setting that a later
 command replaces or rules out before it was sent (for example `display` followed by power off, a louver position
-followed by swing, or a Midea preset followed by a mode that does not have it) is named in `last_error` (Midea, Haier,
-TCL).
+followed by swing, or a Midea preset followed by a mode that does not have it) is named in `replaced_keys`, not in
+`last_error`. `last_error` (Midea, Haier, TCL) names a queued setting that was left out because of the unit's own state
+when its frame was made (for example `display` after the remote control switched the unit off).
+
+When several Midea properties of one request (`breeze_away`, `swing_angle_v`, `swing_angle_h`) are refused by the unit,
+not answered or not sent, `last_error` names each, separated by commas (`unit refused swing_angle_v, swing_angle_h`). When
+one is refused or unanswered and another is not sent, both texts are kept, separated by `; `
+(`unit refused swing_angle_v; breeze_away not sent`).
 
 ### GET /api/v1/capabilities
 
@@ -150,10 +251,11 @@ curl -H 'Content-Type: application/json' -d '{"mode":"cool","target":23.5,"fan":
 curl -d power=off http://<dongle>/api/v1/command
 ```
 
-Accepted (HTTP 200): the change is queued for the unit; read the state to see it take effect.
+Accepted (HTTP 200): the change is queued for the unit; read the state to see it take effect. `seq` is the number of
+this command (see `cmd_seq` under `GET /api/v1/state`).
 
 ```json
-{"queued":true}
+{"queued":true,"seq":41207}
 ```
 
 Refused:
@@ -168,13 +270,17 @@ Refused:
 ```
 
 `applied` appears when part of the request had already been queued: `state` stands for mode, target, fan, swing and
-power, followed by the extras taken before the refused one.
+power, followed by the extras taken before the refused one. A refused request gets no `seq`, also when part of it was
+queued.
 
 ### GET /api/v1/events
 
 Server-Sent Events. A `state` event carries the document of `GET /api/v1/state`: one after connecting, then one for
 each change (compared every 250 ms). After 15 s without an event a comment line keeps the connection open. At most 2
-clients; a third one takes the place of the oldest, and a client that takes no data for 30 s is dropped. The stream
+clients; a third one takes the place of the oldest. An event or comment line that a client's connection has no room
+for is sent piece by piece as room appears, without holding up the dongle's other work; a change in the meantime is sent
+after it, as one event with the newest state. A client that has not taken an event or comment line 30 s after it became
+due is dropped. The stream
 starts with `retry: 30000`, so an `EventSource` whose connection closed waits 30 s before it connects again.
 
 ```sh
@@ -185,7 +291,7 @@ curl -N http://<dongle>/api/v1/events
 retry: 30000
 
 event: state
-data: {"protocol":"AUX","link":true,"valid":true,"mode":"cool","target":24.0,"fan":"auto","swing":"off","room":25.5,"outdoor":18.0,"error":0,"extras":{}}
+data: {"protocol":"AUX","link":true,"valid":true,"mode":"cool","target":24.0,"fan":"auto","swing":"off","room":25.5,"outdoor":18.0,"error":0,"cmd_seq":41207,"extras":{}}
 
 : keep-alive
 
@@ -294,17 +400,40 @@ with status 500 (403 for another site's `Origin`); the running firmware stays.
 curl -F "firmware=@firmware.bin.gz" http://<dongle>/update
 ```
 
+The 4 MB build refuses an upload while its settings vault cannot be brought up to date; `POST /update?vault=skip`
+uploads all the same.
+
+The transition firmware (README, "Flash") has only these: `GET /` and `GET /update` (its page), `POST /update` (as
+above, the answer in plain text), `GET /status`, `GET /backup`, `POST /choose` and `POST /reboot`, all behind the
+stored web login. `/status` answers `{"firmware":"transition","version":...,"build_id":...,"flash_layout":"1m",
+"flash_size":...,"vault":...,"settings":"stored"|"vault"|"none","vault_differs":true|false,"update_free":...}`; `vault`
+has the values above, and `verified` there also covers the copies of the SDK sectors. There it can also read `choose`
+(both layouts hold settings saved since they last matched; `POST /choose` with `side=1m` or `side=4m` says which the
+4 MB build gets) or `unchecked` (safe mode: nothing was checked or written). `vault_differs` is true when the vault
+holds other settings than the 1 MB layout. `/backup` is the stored settings record as a binary file and
+`/backup?side=4m` the vault's record. With a web login set the files hold the passwords; without one the password
+fields are blank. Status 404 means there are no stored settings.
+
 ### Frame log, raw frames, detection, maintenance
 
 | Request | Result |
 |---|---|
 | `GET /api/log` | `[{"ms":1234,"dir":"R","hex":"BB 00 01 00 00 00 00 00 43 FF"}]` (AUX frames) |
 | `POST /api/raw` with `type=06&body=21 01` | AUX only: header and CRC are added; `{"queued":true}`, or 400 for unreadable values, or 409 with one of `safe mode`, `raw frames are AUX only`, `no protocol active`, `TCP bridge connected`, `AUX engine disabled`, `AC UART not open`, `no TX pin`, `listen only: protocol detection running` |
-| `POST /api/detect` | listen, then read-only status queries; `{"detecting":true}`, or 409 `{"error":"safe mode or update running"}` or `{"error":"TCP bridge connected"}` |
+| `POST /api/detect` | listen, then read-only status queries, also with a saved protocol; `{"detecting":true}`, or 409 `{"error":"safe mode or update running"}` or `{"error":"TCP bridge connected"}` |
 | `POST /api/reboot` | `{"reboot":true}` |
 | `POST /reboot` | `{"ok":true,"detail":"restarting"}` |
 | `POST /safemode` | restart into safe mode: `{"ok":true,"detail":"restarting into safe mode"}` |
 | `POST /factory` | erase all settings and restart: `{"ok":true,"detail":"..."}`, or status 500 `{"ok":false,"error":"..."}` if the flash write failed. With the form field `page` (the button of the settings login refusal) the answer is an HTML page |
+
+With no protocol saved the dongle also searches by itself: it listens, then sends the read-only status queries of Midea,
+Haier and TCL, and starts again 60 s after each sweep ends until a unit is found (`detecting` and `detect` in `/api/v1/state`). The
+10-minute relisten of a saved protocol sends no queries. No query is sent while a TCP bridge client has the module
+paused or on a receive-only wiring, and there is no search in safe mode.
+
+The plug of a Midea dongle carries 5 V logic, not USB: pin 1 5 V, pin 2 (the D- position) RX of the dongle, pin 3 (the
+D+ position) TX of the dongle, pin 4 GND. Crossed RX and TX are changed on the solder pads of the dongle; the firmware
+does not swap them.
 
 ## MQTT
 
@@ -330,6 +459,12 @@ On by default when MQTT is on (discovery prefix `homeassistant`). The dongle pub
 are published once the unit has reported its status, and again when the protocol, its capabilities, set point limits
 or extras change. An empty retained message removes an entity the active protocol, or this unit, does not have.
 
+The dongle subscribes to `homeassistant/status` (and `<discovery prefix>/status` when the prefix differs) and publishes
+the config messages again when it reads `online`: after a random 2 to 8 s, at most once a minute.
+
+The climate config declares `"temperature_unit":"C"`, so a system set to Fahrenheit converts the values. openHAB only
+discovers under the default prefix `homeassistant` (see [openhab.md](openhab.md)).
+
 | Entity | Component | Key |
 |---|---|---|
 | Climate (mode, fan, swing, set point, room temperature) | `climate` | none |
@@ -342,7 +477,7 @@ or extras change. An empty retained message removes an entity the active protoco
 | Writable number extras (AUX power limit value) | `number` (box) | `power_limit_value` |
 | Writable choice extras (louver positions, TCL swing ranges and fan step; the entity shows the names) | `select` | the extra's name |
 | Other extras | `sensor` | the extra's name |
-| Weekly self clean on/off, last result (units that can clean) | `switch`, `sensor` | `clean_schedule`, `clean_last` |
+| Weekly self clean on/off, last result with the restore outcome (units that can clean) | `switch`, `sensor` | `clean_schedule`, `clean_last` |
 
 ## mDNS
 

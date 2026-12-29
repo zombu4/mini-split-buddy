@@ -126,9 +126,12 @@ static void testAuxListenAndSilence() {
 static void testListenOrder() {
   reset();
   detectStart(false);
-  advance(40100);
-  expect(opened == "4800E 9600N 9600N 9600E 4800E ", "one module after the other, then waiting on the first");
-  expect(detectRunning() && sent.empty(), "nothing heard, nothing sent");
+  advance(39900);
+  expect(opened == "4800E 9600N 9600N 9600E " && sent.empty(), "one module after the other, nothing sent");
+  advance(18200);  // the probes
+  expect(opened == "4800E 9600N 9600N 9600E 9600N 9600N 9600E 4800E ", "then the probes, then waiting on the first");
+  expect(detectRunning(), "nothing heard");
+  sent.clear();
   advance(59800);
   expect(detectRunning() && sent.empty(), "still waiting");
   opened.clear();
@@ -143,7 +146,7 @@ static void testListenOrder() {
   // A ping between two sweeps is taken as well.
   reset();
   detectStart(false);
-  advance(45000);
+  advance(65000);
   feed(PING);
   advance(20);
   expect(!detectRunning() && detectResult() == PROTO_AUX, "heard while waiting");
@@ -194,7 +197,7 @@ static void testWeakFrames() {
   detectStart(false);
   advance(12000);
   feed(MIDEA_STATUS);
-  advance(100000);  // the next sweep's Midea window
+  advance(118000);  // the next sweep's Midea window
   expect(protoActive() && protoActive()->id() == PROTO_MIDEA, "in the second Midea window");
   feed(MIDEA_STATUS);
   advance(20);
@@ -310,17 +313,21 @@ static void testBridgeStopsProbes() {
 }
 
 // A client that comes after a finished sweep: the status says that the dongle only listens, and no probes are owed.
+// The next sweep comes at its usual time, not when the client leaves.
 static void testBridgeAfterSweep() {
   reset();
   detectStart(false);
-  advance(45000);
+  advance(59000);
   TcpPeer &peer = connectBridge(true);
   expect(statusIs(LISTEN_ONLY), "waiting under a client");
+  sent.clear();
+  opened.clear();
   peer.open = false;
   advance(100);
   expect(statusIs("nothing detected; listening, next sweep within 60 s"), "the earlier sweep was not held");
+  expect(opened.empty() && sent.empty(), "no sweep because the client left");
   advance(60000);
-  expect(sent.empty(), "no probe sweep nobody asked for");
+  expect(!opened.empty(), "the next sweep comes at its usual time");
 }
 
 // With a saved protocol the listen sweep still runs to its end; then that protocol runs, paused under the client.
@@ -457,8 +464,8 @@ static void testProbes() {
   expect(sent == want, "3 tries each: Midea, Haier, TCL, and nothing else");
   expect(detectRunning() && detectResult() == PROTO_NONE && saves == 0, "nothing found");
   sent.clear();
-  advance(100000);
-  expect(sent.empty(), "the repeated sweeps do not probe");
+  advance(118000);  // the wait and the whole next sweep
+  expect(sent == want, "the repeated sweep probes too while no protocol is saved");
 
   // A unit that answers the TCL probe.
   reset();
@@ -481,6 +488,65 @@ static void testProbes() {
   sent.clear();
   advance(2000);
   expect(!sent.empty(), "and talks to the unit");
+}
+
+// The sweeps the dongle starts by itself (detectStart(false)): with no protocol saved they probe, a saved protocol is
+// only listened for, and the bridge pause and a receive-only wiring hold as for the Detect button.
+static void testAutomaticProbes() {
+  std::vector<uint8_t> all;
+  for (const char *frame : {MIDEA_QUERY, HAIER_PROBE, TCL_QUERY}) {
+    for (int i = 0; i < 3; i++) {
+      auto v = hx(frame);
+      all.insert(all.end(), v.begin(), v.end());
+    }
+  }
+  reset();
+  detectStart(false);
+  advance(39900);
+  expect(sent.empty(), "automatic: nothing sent while listening");
+  advance(18200);
+  expect(sent == all && saves == 0, "automatic: the same read-only queries as Detect protocol");
+
+  // A Midea unit that speaks only when asked.
+  reset();
+  detectStart(false);
+  advance(40000);
+  feed(MIDEA_STATUS);
+  advance(2020);
+  feed(MIDEA_STATUS);
+  advance(20);
+  expect(!detectRunning() && detectResult() == PROTO_MIDEA && cfg.protocol == PROTO_MIDEA && cfg.proto_detected == 1 &&
+             saves == 1,
+         "automatic: found by probe and saved");
+
+  // The relisten of a saved protocol.
+  reset();
+  cfg.protocol = PROTO_MIDEA;
+  cfg.proto_detected = 1;
+  uint32_t before = detectProbeBytes();
+  detectStart(false);
+  advance(40100);
+  expect(!detectRunning() && detectProbeBytes() == before, "saved protocol: no probe");
+
+  // A TCP bridge client owns the line from the start; the queries follow once it is gone.
+  reset();
+  TcpPeer &peer = connectBridge(true);
+  before = detectProbeBytes();
+  detectStart(false);
+  advance(130000);  // two sweeps
+  expect(sent.empty() && detectProbeBytes() == before && statusIs(LISTEN_ONLY), "automatic: none under a client");
+  peer.open = false;
+  advance(58200);
+  expect(sent == all, "automatic: the held queries after the client left");
+
+  // A receive-only wiring.
+  reset();
+  canSend = false;
+  before = detectProbeBytes();
+  detectStart(false);
+  advance(200000);
+  expect(sent.empty() && detectProbeBytes() == before && detectRunning(), "automatic: receive only never sends");
+  canSend = true;
 }
 
 // A frame's bytes as a 4800 baud receiver sees them when they are sent at 9600 baud 8N1: every bit sent lasts half a
@@ -640,6 +706,42 @@ static void testBridgeLimits() {
   canSend = true;
 }
 
+// The host name follows the detected protocol (autoname.h): renamed and saved once; the MQTT base topic stays.
+static void testAutoName() {
+  reset();
+  strcpy(cfg.hostname, "minisplitbuddy-123456");
+  cfg.mqtt_prefix[0] = 0;
+  detectStart(false);
+  advance(30000);
+  expect(!strcmp(cfg.hostname, "minisplitbuddy-123456") && saves == 0, "nothing heard: nothing renamed or written");
+  reset();
+  detectStart(false);
+  feed(PING);
+  advance(20);
+  expect(!strcmp(cfg.hostname, "aux-123456") && !strcmp(cfg.mqtt_prefix, "minisplitbuddy-123456") && saves == 1,
+         "match: renamed and saved once");
+  // Heard again with the right name: no write.
+  detectStart(false);
+  feed(PING);
+  advance(20);
+  expect(saves == 1, "already named: no write");
+  // Another protocol: the name follows, the base topic keeps the first one.
+  detectStart(false);
+  advance(30000);
+  feed(TCL_STATUS);
+  advance(20);
+  expect(!strcmp(cfg.hostname, "tcl-123456") && !strcmp(cfg.mqtt_prefix, "minisplitbuddy-123456") && saves == 2,
+         "re-detected: renamed again");
+  reset();
+  strcpy(cfg.hostname, "bedroom");
+  cfg.mqtt_prefix[0] = 0;
+  detectStart(false);
+  feed(PING);
+  advance(20);
+  expect(!strcmp(cfg.hostname, "bedroom") && !cfg.mqtt_prefix[0] && saves == 1, "a user's name stays");
+  cfg.hostname[0] = 0;
+}
+
 int main() {
   cfg.aux_enabled = 1;
   cfg.ping_reply = 1;
@@ -651,9 +753,19 @@ int main() {
   protoRegister(haierProtocol());
   protoRegister(tclProtocol());
 
+  // api_core.h: apiClimateJson() puts the name between quotes without escaping it, into a buffer of 48 bytes.
+  for (ProtoId id : {PROTO_AUX, PROTO_MIDEA, PROTO_HAIER, PROTO_TCL}) {
+    const std::string name = protoById(id)->name();
+    expect(!name.empty() && name.size() <= 32 &&
+               name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") ==
+                   std::string::npos,
+           "a protocol name needs no JSON escaping and fits");
+  }
+
   testAuxListenAndSilence();
   testListenOrder();
   testProbes();
+  testAutomaticProbes();
   testWeakFrames();
   testNoise();
   testBridge();
@@ -662,6 +774,7 @@ int main() {
   testNoProbeUnderPause();
   testEchoIsNoMatch();
   testBridgeLimits();
+  testAutoName();
   printf("detect: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

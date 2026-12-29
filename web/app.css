@@ -95,7 +95,7 @@ h2{font-size:20px;margin-bottom:6px}
 .ticks i.l{height:10px;background:rgba(243,230,211,.6)}
 .ticks b{position:absolute;top:12px;transform:translateX(-50%);font-weight:400;font-size:12px;color:rgba(243,230,211,.65);font-variant-numeric:tabular-nums}
 
-.hero-panel{margin-top:14px;border-radius:20px;background:rgba(243,230,211,.05);border:.5px solid rgba(243,230,211,.14);padding:16px 18px;
+.hero-panel{margin-top:10px;border-radius:20px;background:rgba(243,230,211,.05);border:.5px solid rgba(243,230,211,.14);padding:16px 18px;
   display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px}
 .step{display:flex;gap:10px}
 .stepbtn{width:56px;height:48px;border-radius:999px;border:.5px solid rgba(243,230,211,.3);background:rgba(243,230,211,.10);color:#F3E6D3;font-size:24px;line-height:1;cursor:pointer}
@@ -107,9 +107,11 @@ h2{font-size:20px;margin-bottom:6px}
 
 .msg{margin:12px 6px 0;color:var(--coralFill);font-size:15px}
 .msg.ok{color:var(--pillGreen)}
-/* The control page's message line lies inside the set point panel and keeps two lines of room, so that a message
-   moves nothing. The hero is dark in both themes. */
-.heromsg{margin:10px 2px -8px;height:40px;overflow:auto;font-size:14px;line-height:20px;color:#EE8460}
+/* The control page's two message lines lie inside the set point panel. Each keeps two lines of room, a longer text
+   scrolls, so that a message moves nothing. The hero is dark in both themes. */
+.heromsg{margin:0 2px;height:40px;overflow:auto;font-size:14px;line-height:20px;color:#EE8460}
+#msg{margin-top:4px}
+#msgp{margin-bottom:-12px}
 .heromsg.ok{color:#5CC79F}
 .sending[hidden]{display:block!important;visibility:hidden}
 .spin{display:flex;align-items:center;gap:8px;font-size:13px;color:rgba(243,230,211,.65)}
@@ -122,6 +124,9 @@ h2{font-size:20px;margin-bottom:6px}
 .op{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 0;border-bottom:.5px solid var(--hairline)}
 .op:last-child{border-bottom:0}
 .lbl{font-weight:600}
+/* A mode, fan or swing message lies over the foot of its block, in room kept for two lines, so that nothing moves. */
+.op{position:relative;padding-bottom:36px}
+.ops .op .err{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;position:absolute;left:0;right:0;bottom:2px;margin:0;font-size:13px;line-height:15px;color:var(--coralFill);pointer-events:none}
 .seg{display:inline-flex;flex-wrap:wrap;gap:4px;padding:4px;border-radius:999px;background:var(--sunk)}
 .seg button{min-height:40px;padding:8px 16px;border:0;border-radius:999px;background:transparent;font-weight:600;font-size:15px;color:var(--ink);cursor:pointer;transition:background-color .2s}
 .seg button:hover{background:color-mix(in srgb,var(--surface) 60%,transparent)}
@@ -139,6 +144,15 @@ h2{font-size:20px;margin-bottom:6px}
 .rows .item:last-child,.rows .item.last{border-bottom:0}
 .item .help{grid-column:1/-1;margin:-2px 0 0;font-size:13px;color:var(--inkSoft)}
 .item .err{grid-column:1/-1;margin:0;font-size:13px;color:var(--coralFill)}
+/* A unit setting's message lies over the foot of its row, in room the row keeps for two lines, so that it moves no
+   other row and covers no control. It takes no taps. A longer message is cut off after the second line; app.js puts
+   all of it in "title". */
+#extras .item{position:relative;padding-bottom:30px}
+#extras .item .err{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;position:absolute;left:0;right:0;bottom:0;margin:0;line-height:15px;background:var(--surfBot);pointer-events:none;z-index:1}
+/* A switch row takes taps everywhere: the label's ::after covers the row, under the switch itself. */
+.rows .item.bool{position:relative;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+.item.bool label{cursor:pointer}
+.item.bool label::after{content:"";position:absolute;inset:0}
 .num{display:flex;align-items:center;gap:8px}
 input[type=number],input[type=text],input[type=password],select{min-height:44px;padding:0 12px;border-radius:12px;border:1px solid var(--inputLine);background:var(--inputBg);color:var(--ink)}
 input:focus,select:focus{outline:none;border-color:var(--lagoon);box-shadow:0 0 0 3px color-mix(in srgb,var(--lagoon) 18%,transparent)}
@@ -147,12 +161,22 @@ input:focus,select:focus{outline:none;border-color:var(--lagoon);box-shadow:0 0 
 .num .btn{min-height:44px;padding:8px 16px}
 
 .sw{position:relative;width:52px;height:32px;flex:none}
-.sw input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+/* The input is the tap area: 52x44 (at least 44x44, Apple HIG), 6 px above and below the drawn switch, out of the
+   flow. Width and height are explicit: iOS gives a checkbox 16x16 (WebKit css/html.css), with which inset:0 is
+   over-constrained and leaves a 16x16 box in the top left corner (CSS 2.1 10.3.7, 10.6.4). It also rounds the box by
+   5 px there, and rounded corners take no taps. */
+.sw input{position:absolute;left:0;top:-6px;width:52px;height:44px;min-height:44px;margin:0;padding:0;border:0;border-radius:0;
+  opacity:0;-webkit-appearance:none;appearance:none;cursor:pointer}
 .sw span{position:absolute;inset:0;pointer-events:none;border-radius:999px;background:var(--sunk);border:1px solid var(--inputLine);transition:background-color .2s var(--ease)}
 .sw span::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#FFFFFF;box-shadow:0 1px 3px rgba(10,43,51,.3);transition:transform .2s var(--ease)}
 .sw input:checked+span{background:var(--lagoon);border-color:var(--lagoon)}
 .sw input:checked+span::after{transform:translateX(20px)}
 .sw input:focus-visible+span{outline:2px solid var(--lagoon);outline-offset:2px}
+.sw input:disabled{cursor:default}
+.sw input:disabled+span{opacity:.5}
+/* Pending (app.js tap): the knob is dimmed. Not "disabled", which would drop the focus. */
+.sw input[aria-busy=true]{cursor:progress}
+.sw input[aria-busy=true]+span::after{opacity:.55}
 
 /* Labels take what they need up to 45 %, so that long values keep the width. */
 .kv{display:grid;grid-template-columns:fit-content(45%) minmax(0,1fr);gap:8px 18px;margin:8px 0 0}
@@ -174,7 +198,7 @@ a.btn{text-decoration:none}
 .filebtn{position:relative}
 .filebtn input{position:absolute;opacity:0;width:1px;height:1px}
 .filebtn:focus-within{outline:2px solid var(--lagoon);outline-offset:2px}
-#maint{margin-top:22px;scroll-margin-top:16px}
+#maint{margin-top:22px}
 
 @media (max-width:560px){
   .hero{padding:22px 18px 22px;border-radius:24px}
@@ -184,11 +208,7 @@ a.btn{text-decoration:none}
 
 /* settings */
 .narrow{max-width:760px}
-.jump{display:flex;flex-wrap:wrap;gap:10px 8px;margin:0 0 22px}
-.jump a{flex:none;padding:8px 14px;border-radius:999px;background:var(--surface);border:.5px solid var(--hairline);color:var(--ink);text-decoration:none;font-size:14px;font-weight:600}
-.jump a:hover{background:var(--sunk)}
 #form{display:grid;gap:22px}
-#form .card{scroll-margin-top:16px}
 .rows .field{grid-template-columns:minmax(0,1fr) minmax(0,auto)}
 .field .fl{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
 .field label{font-weight:500}
@@ -252,14 +272,14 @@ a.btn{text-decoration:none}
 .hero-panel{background:rgba(0,0,0,.16);box-shadow:inset 0 2px 6px rgba(0,0,0,.35),inset 0 -1px 0 rgba(255,255,255,.07)}
 .track{box-shadow:inset 0 1px 3px rgba(0,0,0,.45)}
 .mark.set{background:radial-gradient(circle at 50% 30%,#FFF8EC,#E6D6BE);box-shadow:0 3px 0 rgba(0,0,0,.25),0 6px 12px rgba(0,0,0,.35)}
-.btn,.btn.quiet,.jump a,.stepbtn,.hero .btn.ghost{transition:transform .08s,box-shadow .08s,background .2s}
+.btn,.btn.quiet,.stepbtn,.hero .btn.ghost{transition:transform .08s,box-shadow .08s,background .2s}
 .btn{background:linear-gradient(180deg,color-mix(in srgb,var(--lagoon) 80%,#fff),var(--lagoon));
   box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 3px 0 var(--lagoonLip),0 6px 12px -3px var(--drop)}
 .btn:hover{background:linear-gradient(180deg,var(--lagoon),var(--lagoonHi));box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 3px 0 var(--lagoonLip),0 10px 18px -4px var(--drop)}
-.btn.quiet,.jump a{background:linear-gradient(180deg,var(--keyTop),var(--keyBot));color:var(--ink);border:.5px solid var(--hairline);
+.btn.quiet{background:linear-gradient(180deg,var(--keyTop),var(--keyBot));color:var(--ink);border:.5px solid var(--hairline);
   box-shadow:inset 0 1px 0 var(--edge),0 3px 0 var(--lip),0 6px 12px -4px var(--drop)}
-.btn.quiet:hover,.jump a:hover{background:linear-gradient(180deg,var(--keyTop),var(--keyBot));box-shadow:inset 0 1px 0 var(--edge),0 3px 0 var(--lip),0 10px 18px -5px var(--drop)}
-.btn:active,.btn.quiet:active,.jump a:active{transform:translateY(3px);box-shadow:inset 0 1px 2px var(--dim),0 0 0 var(--lip),0 1px 2px var(--dim)}
+.btn.quiet:hover{background:linear-gradient(180deg,var(--keyTop),var(--keyBot));box-shadow:inset 0 1px 0 var(--edge),0 3px 0 var(--lip),0 10px 18px -5px var(--drop)}
+.btn:active,.btn.quiet:active{transform:translateY(3px);box-shadow:inset 0 1px 2px var(--dim),0 0 0 var(--lip),0 1px 2px var(--dim)}
 .btn:disabled{transform:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.2),0 3px 0 var(--lagoonLip)}
 .stepbtn,.hero .btn.ghost{background:linear-gradient(180deg,rgba(243,230,211,.2),rgba(243,230,211,.07));border:.5px solid rgba(243,230,211,.22);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.2),0 3px 0 rgba(0,0,0,.4),0 7px 14px -4px rgba(0,0,0,.45)}
@@ -278,6 +298,20 @@ input[type=number]:focus,input[type=text]:focus,input[type=password]:focus{box-s
 .seg button[aria-checked=true]:disabled{color:var(--strongInk);opacity:.6;box-shadow:inset 0 1px 0 rgba(255,255,255,.22)}
 .btn.quiet:disabled{box-shadow:inset 0 1px 0 var(--edge),0 3px 0 var(--lip)}
 .seg button[aria-checked=true]:active,.tabs a[aria-current=page]:active{box-shadow:inset 0 1px 2px var(--dim)}
+
+/* sliders: the whole row, a sunk track and the thumb of the switches; 44 px to touch, vertical swipes scroll */
+.rng .now{font-variant-numeric:tabular-nums;color:var(--inkSoft)}
+.ends,.keys{grid-column:1/-1;display:flex;align-items:center;gap:10px;font-size:13px;color:var(--inkSoft)}
+.keys{padding-bottom:4px}
+.keys .btn[aria-pressed=true]{background:var(--strongFill);color:var(--strongInk)}
+.rng input{-webkit-appearance:none;appearance:none;flex:1;min-width:0;height:44px;margin:0;padding:0;border:0;background:transparent;cursor:pointer;touch-action:pan-y}
+.rng input:focus{box-shadow:none}
+.rng input:focus-visible{outline:2px solid var(--lagoon);outline-offset:2px;border-radius:999px}
+.rng input:disabled{opacity:.5;cursor:default}
+.rng input::-webkit-slider-runnable-track{height:10px;border-radius:999px;background:var(--sunk);box-shadow:inset 0 2px 4px var(--dim),0 0 0 1px var(--inputLine)}
+.rng input::-moz-range-track{height:10px;border-radius:999px;background:var(--sunk);box-shadow:inset 0 2px 4px var(--dim),0 0 0 1px var(--inputLine)}
+.rng input::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:28px;margin-top:-9px;border:0;border-radius:50%;background:radial-gradient(circle at 40% 30%,#FFFFFF,#E7E0D4);box-shadow:0 2px 0 rgba(10,43,51,.18),0 3px 6px rgba(10,43,51,.35)}
+.rng input::-moz-range-thumb{width:28px;height:28px;border:0;border-radius:50%;background:radial-gradient(circle at 40% 30%,#FFFFFF,#E7E0D4);box-shadow:0 2px 0 rgba(10,43,51,.18),0 3px 6px rgba(10,43,51,.35)}
 
 input[readonly]{background:transparent;border-color:transparent;box-shadow:none!important}
 input[readonly]::placeholder{color:var(--ink)}
@@ -298,13 +332,11 @@ input[readonly]::placeholder{color:var(--ink)}
   /* No unit controls (safe mode, no protocol): the remaining cards take the whole width, their rows two abreast. */
   [data-page=control][data-alone="1"] .cols>*,[data-page=control][data-alone="1"] .wide{grid-column:1/-1;grid-row:auto}
   [data-page=control][data-alone="1"] .kv{grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr)}
-  [data-page=settings] .wrap{display:grid;grid-template-columns:230px minmax(0,1fr);column-gap:32px;align-items:start}
-  [data-page=settings] .wrap>*{grid-column:2}
-  [data-page=settings] .head{grid-column:1/-1}
-  .jump{grid-column:1!important;grid-row:2/span 6;position:sticky;top:16px;flex-direction:column;align-items:stretch}
-  .jump a{padding:11px 16px}
-  #form{display:block;columns:2;column-gap:22px}
-  #form .card{break-inside:avoid;margin-bottom:22px}
+  /* The space is below each card, inside its column: WebKit painted the shadow of the last card of the left column at
+     the top of the right one while the space was above. Without the layout containment WebKit starts the right column
+     6 px lower (both measured on macOS). */
+  #form{display:block;columns:2;column-gap:22px;margin-bottom:-22px}
+  #form .card{display:inline-block;vertical-align:top;width:100%;break-inside:avoid;margin:0 0 22px;contain:layout}
   [data-page=update] .wrap{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:22px;align-items:start}
   [data-page=update] .head{grid-column:1/-1}
   [data-page=update] .about{margin-top:0}
@@ -313,4 +345,3 @@ input[readonly]::placeholder{color:var(--ink)}
   #rawcard{position:sticky;top:16px}
   [data-page=log][data-raw="0"] .wrap{grid-template-columns:minmax(0,1fr)}
 }
-@media (min-width:1100px) and (max-width:1279px){#form{columns:1}}

@@ -1,10 +1,15 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // config.cpp - load, save and default the persistent settings (two flash copies, each with a CRC32).
 #include "config.h"
+#include "autoname.h"
 #include "build_defaults.h"
 #include "tzrule.h"
-#include <flash_hal.h>            // EEPROM_start, FS_PHYS_ADDR, FS_PHYS_SIZE (lines 71, 79-80)
-#include <spi_flash_geometry.h>   // SPI_FLASH_SEC_SIZE (line 14)
+#ifdef MSB_LAYOUT_4M
+#include "vault.h"
+#endif
+#include "hal/board.h"
+#include "hal/store.h"
+#include "hal/sys.h"
 #include <memory>
 
 Config cfg;
@@ -31,8 +36,8 @@ uint32_t configCrc(const Config &c) {
 }
 
 String defaultDeviceName() {
-  char buf[24];
-  snprintf(buf, sizeof(buf), "minisplitbuddy-%06X", ESP.getChipId());
+  char buf[DEVICE_NAME_MAX];
+  chipName(buf, "minisplitbuddy");
   return String(buf);
 }
 
@@ -64,9 +69,7 @@ void configDefaults(Config &c) {
   c.ota_pass[0] = 0;
 
   // Live test 2026-12-26: the AC answers only at 4800 8E1 (AUX protocol).
-  c.uart_mode = UART_HW0;
-  c.rx_pin = 3;
-  c.tx_pin = 1;
+  hal::board::uartDefaults(c);
   c.baud = 4800;
   c.data_bits = 8;
   c.parity = PAR_EVEN;
@@ -97,9 +100,7 @@ void configDefaults(Config &c) {
   c.mqtt_discovery = 1;
   copyStr(c.mqtt_disc_prefix, sizeof(c.mqtt_disc_prefix), "homeassistant");
 
-  c.led_pin = 2;   // ESP-12F module LED, active low: confirmed on the test unit 2026-12-26 (steady on with GPIO2 low)
-  c.led_inverted = 1;
-  c.button_pin = -1;
+  hal::board::pinDefaults(c);
 
   // Weekly self clean: Sunday 03:00 local time, on. Only a module with CAP_SELF_CLEAN is ever told to clean.
   c.clean_enabled = 1;
@@ -182,13 +183,7 @@ bool configMigrate(const uint8_t *raw, size_t len, Config &out) {
 #undef KEEP_BYTES
 
 // ---------------------------------------------------------------- the two copies in flash
-// Copy 0 (A) is the EEPROM sector, numbered as the core's EEPROM library does (EEPROM.cpp:42). Copy 1 (B) is the last
-// sector of the filesystem area. That area is written only by a filesystem upload (Updater.cpp:140-158, command
-// U_FS): this firmware has no filesystem and main.cpp refuses such an upload over the network. A firmware upload is
-// staged below FS_start (Updater.cpp:124-126).
-//
-// Flash is accessed with the calls EEPROM.cpp makes (lines 68 and 134-135: flashRead, flashEraseSector, flashWrite,
-// with no interrupt masking around them).
+// Where each copy is, and the calls that read, erase and write them, are the platform's (hal/store.h).
 
 // What one copy holds when read: the record, then its trailer (for a smaller record layout the trailer starts
 // earlier, at the record's size; examine reads it there).
@@ -196,24 +191,28 @@ struct Slot {
   Config record;
   ConfigTrailer trailer;
 };
-// flashRead takes only word-aligned lengths (Esp.cpp:928-931).
-static_assert(offsetof(Slot, trailer) == sizeof(Config) && sizeof(Slot) % 4 == 0 && sizeof(Slot) <= SPI_FLASH_SEC_SIZE,
+// The store takes only word-aligned lengths (hal/store.h).
+static_assert(offsetof(Slot, trailer) == sizeof(Config) && sizeof(Slot) % 4 == 0 &&
+                  sizeof(Slot) <= hal::store::SECTOR_SIZE,
               "copy layout");
 
 static bool writesHeld = false;
 
 void configHoldWrites(bool hold) { writesHeld = hold; }
 
-// False with a linker script that has no filesystem area: the sector below the EEPROM one is then not free.
-static bool haveCopyB() { return FS_PHYS_SIZE >= SPI_FLASH_SEC_SIZE; }
+#if defined(MSB_LAYOUT_4M) || defined(MSB_TRANSITION)
+static bool otherLayout = false;  // the reads go to the other flash layout's copies
+#endif
 
-static uint32_t copySector(int copy) {
-  if (copy == 0) return (EEPROM_start - 0x40200000) / SPI_FLASH_SEC_SIZE;
-  return (FS_PHYS_ADDR + FS_PHYS_SIZE) / SPI_FLASH_SEC_SIZE - 1;
+static uint32_t copyOffset(int copy) {
+#if defined(MSB_LAYOUT_4M) || defined(MSB_TRANSITION)
+  if (otherLayout) return hal::store::otherCopyOffset(copy);
+#endif
+  return hal::store::copyOffset(copy);
 }
 
 static bool readSlot(int copy, Slot &s) {
-  return ESP.flashRead(copySector(copy) * SPI_FLASH_SEC_SIZE, reinterpret_cast<uint32_t *>(&s), sizeof(s));
+  return hal::store::read(copyOffset(copy), reinterpret_cast<uint32_t *>(&s), sizeof(s));
 }
 
 // True if s starts with an intact record of a version this firmware reads; crc is then that record's crc field.
@@ -300,7 +299,7 @@ struct Newest {
 static bool findNewest(Slot &s, Newest &n) {
   Copy found[2] = {};
   bool allRead = true;
-  const int copies = haveCopyB() ? 2 : 1;
+  const int copies = hal::store::hasCopyB() ? 2 : 1;
   for (int i = 0; i < copies; i++) {
     if (readSlot(i, s))
       examine(s, found[i]);
@@ -318,7 +317,7 @@ static bool findNewest(Slot &s, Newest &n) {
 // Makes the record c (header and CRC filled in) the newest one in flash and returns the copy that holds it, or -1.
 // The copy with the newest record is never the one erased, so an intact record is in flash at every moment.
 static int storeRecord(const Config &c) {
-  if (writesHeld || !haveCopyB()) return -1;
+  if (writesHeld || !hal::store::hasCopyB()) return -1;
   std::unique_ptr<Slot> read(new Slot);  // on the heap, as below: too large for the stack of the ESP8266
   Newest n;
   if (!findNewest(*read, n)) return -1;
@@ -336,15 +335,21 @@ static int storeRecord(const Config &c) {
   image->trailer.crc = trailerCrc(image->trailer);
 
   const int target = n.copy == 0 ? 1 : 0;
-  const uint32_t sector = copySector(target);
-  if (!ESP.flashEraseSector(sector)) return -1;
-  if (!ESP.flashWrite(sector * SPI_FLASH_SEC_SIZE, reinterpret_cast<uint32_t *>(image.get()), sizeof(Slot))) return -1;
+  const uint32_t offset = copyOffset(target);
+  if (!hal::store::erase(offset)) return -1;
+  if (!hal::store::write(offset, reinterpret_cast<uint32_t *>(image.get()), sizeof(Slot))) return -1;
   // Saved only if it reads back as written.
   if (!readSlot(target, *read) || memcmp(read.get(), image.get(), sizeof(Slot))) return -1;
   return target;
 }
 
-bool configReadStored(Config &out) {
+#ifdef MSB_LAYOUT_4M
+#define READ_COPIES configReadPrimary
+#else
+#define READ_COPIES configReadStored
+#endif
+
+bool READ_COPIES(Config &out) {
   std::unique_ptr<Slot> s(new Slot);
   Newest n;
   findNewest(*s, n);  // a copy that cannot be read does not hide the other one
@@ -358,6 +363,26 @@ bool configReadStored(Config &out) {
   return configMigrate(reinterpret_cast<const uint8_t *>(s.get()), sizeof(s->record), out);
 }
 
+#ifdef MSB_TRANSITION
+bool configReadNew(Config &out) {
+  otherLayout = true;
+  const bool ok = configReadStored(out);
+  otherLayout = false;
+  return ok;
+}
+#endif
+
+#ifdef MSB_LAYOUT_4M
+bool configReadOld(Config &out) {
+  otherLayout = true;
+  const bool ok = configReadPrimary(out);
+  otherLayout = false;
+  return ok;
+}
+
+bool configReadStored(Config &out) { return vaultChoose(out); }
+#endif
+
 bool configLoad() {
   bool ok = configReadStored(cfg);
   if (!ok) configDefaults(cfg);
@@ -365,14 +390,25 @@ bool configLoad() {
 }
 
 static uint32_t writeCount = 0;  // see configWriteCount()
+#ifdef MSB_LAYOUT_4M
+static bool ownWrite = false;  // the save in progress is the firmware's own (configSaveOwn, the self clean's dates)
+#endif
 
 bool configWrite(Config &c) {
   c.magic = CONFIG_MAGIC;
   c.version = CONFIG_VERSION;
   c.size = sizeof(Config);
   c.crc = configCrc(c);
+#ifdef MSB_LAYOUT_4M
+  // With a vault that cannot be read and no copy, a copy written now would be taken at the next boot and go over the
+  // vault. Only a factory reset (which does not come through here) writes then.
+  if (vaultHeld()) return false;
+#endif
   if (storeRecord(c) < 0) return false;
   writeCount++;
+#ifdef MSB_LAYOUT_4M
+  vaultStored(c, false, ownWrite);
+#endif
   return true;
 }
 
@@ -380,13 +416,29 @@ uint32_t configWriteCount() { return writeCount; }
 
 bool configSave() { return configWrite(cfg); }
 
+#ifdef MSB_LAYOUT_4M
+bool configSaveOwn() {
+  ownWrite = true;
+  const bool ok = configSave();
+  ownWrite = false;
+  return ok;
+}
+#endif
+
 // Sets one field in live and in the stored record; the other stored settings stay as they are.
 template <class T> static bool storeField(Config &live, T Config::*field, T value) {
   live.*field = value;
   std::unique_ptr<Config> stored(new Config);  // on the heap: too large for the stack of the ESP8266
   if (!configReadStored(*stored)) return false;
   (*stored).*field = value;
+#ifdef MSB_LAYOUT_4M
+  ownWrite = true;
+  const bool ok = configWrite(*stored);
+  ownWrite = false;
+  return ok;
+#else
   return configWrite(*stored);
+#endif
 }
 
 bool configStoreCleanSentDay(Config &live, uint16_t day) { return storeField(live, &Config::clean_sent_day, day); }
@@ -399,6 +451,17 @@ bool configStoreCleanArmedSince(Config &live, uint32_t since) {
 bool configFactoryReset() {
   configDefaults(cfg);
   const int copy = storeRecord(cfg);
-  if (copy < 0) return false;
-  return ESP.flashEraseSector(copySector(1 - copy));
+  if (copy < 0 || !hal::store::erase(copyOffset(1 - copy))) return false;
+#ifdef MSB_LAYOUT_4M
+  // The vault first, so that the old copies, still in flash if power is lost here, are not taken as newer.
+  vaultStored(cfg, true);
+  const bool vaulted = vaultState() == VAULT_OK;  // else a slot may still hold the earlier passwords
+  // The 1 MB layout's copies hold passwords too. A sketch that reaches them has destroyed them already.
+  if (hal::sys::sketchSize() <= hal::store::otherCopyOffset(1))
+    for (int i = 0; i < 2; i++)
+      if (!hal::store::erase(hal::store::otherCopyOffset(i))) return false;
+  return vaulted;
+#else
+  return true;
+#endif
 }

@@ -3,6 +3,7 @@
 // that the rest of the firmware works with. No wire format appears here.
 #pragma once
 #include <Arduino.h>
+#include <cmath>
 
 // Protocol identifiers. The values are stored in Config::protocol, so they never change.
 enum ProtoId : uint8_t { PROTO_NONE = 0, PROTO_AUX = 1, PROTO_MIDEA = 2, PROTO_HAIER = 3, PROTO_TCL = 4 };
@@ -32,6 +33,44 @@ struct ClimateCommand {
   int8_t fan = -1;     // ClFan
   int8_t swing = -1;   // ClSwing
   int8_t power = -1;   // 1 = switch on in the mode the unit holds; only for a module with powerDirect()
+};
+
+// A set point rounded to the step a module takes: 0.5 degree (half) or 1 degree. NAN stays NAN. A home automation
+// system set to Fahrenheit sends the converted value (72 F is 22.22 C), see
+// .superpowers/sdd/2026-12-27-mini-split-buddy/openhab-critique.md B3.
+inline float setPointStep(float t, bool half) { return half ? std::round(t * 2.0f) / 2.0f : std::round(t); }
+
+// The setting names of the API's commands, as bits of AcProtocol::failedKeys() (midea-props-design.md, Addendum 17
+// critique B3 and S3). The order is that of the names in api_core.cpp. A power command of a module without a power
+// extra is the mode.
+enum ApiKey : uint8_t {
+  AK_TARGET, AK_MODE, AK_FAN, AK_SWING, AK_POWER, AK_TURBO, AK_MUTE, AK_SLEEP, AK_HEALTH, AK_CLEAN, AK_DISPLAY,
+  AK_MILDEW, AK_FAHRENHEIT, AK_POWER_LIMIT, AK_POWER_LIMIT_VALUE, AK_VERTICAL_LOUVER, AK_HORIZONTAL_LOUVER, AK_ECO,
+  AK_COMFORT, AK_BEEPER, AK_VERTICAL_SWING_RANGE, AK_HORIZONTAL_SWING_RANGE, AK_FAN_STEP, AK_QUIET, AK_HEAT_10C,
+  AK_LOCK_REMOTE, AK_BREEZE_AWAY, AK_IONIZER, AK_FREEZE_PROTECTION, AK_SWING_ANGLE_V, AK_SWING_ANGLE_H, AK_COUNT
+};
+static_assert(AK_COUNT <= 32, "failedKeys() is a 32 bit mask");
+constexpr uint32_t keyBit(ApiKey k) { return 1u << k; }
+// The keys a neutral command names.
+inline uint32_t commandKeys(const ClimateCommand &c) {
+  return (std::isnan(c.target) ? 0 : keyBit(AK_TARGET)) | (c.mode != -1 ? keyBit(AK_MODE) : 0) |
+         (c.fan != -1 ? keyBit(AK_FAN) : 0) | (c.swing != -1 ? keyBit(AK_SWING) : 0) |
+         (c.power != -1 ? keyBit(AK_POWER) : 0);
+}
+
+// The older of two command numbers (16 bit, wrapping, api_core.h CommandSeq); 0 stands for none.
+inline uint16_t olderSeq(uint16_t a, uint16_t b) {
+  if (!a) return b;
+  if (!b) return a;
+  return static_cast<int16_t>(b - a) < 0 ? b : a;
+}
+
+// What a unit was set to before a self clean that switches it off. The module that took it owns the meaning of data;
+// mode is the neutral mode, by which the restore is checked. Kept in RTC user memory, so it is plain bytes.
+struct RestoreSnap {
+  uint8_t proto;  // ProtoId
+  int8_t mode;    // ClMode, never CL_OFF
+  uint8_t data[18];
 };
 
 // Capability bits returned by AcProtocol::caps().
@@ -73,7 +112,9 @@ inline void extraSwitch(ExtraInfo &out, bool available = true) {
 }
 
 // What became of the self clean that startSelfClean() queued. SENT means the frame that asks for it was written to the
-// UART; the unit does not confirm the clean. Every value after SENT says why the frame never went out.
+// UART. AUX and Haier get no confirmation of the clean. Midea answers the frame: it stays PENDING until that answer,
+// and is SENT when the unit takes it or does not answer. REFUSED: the unit answered that it does not take it. Every
+// other value after SENT says why the frame never went out.
 enum CleanSend : uint8_t {
   CSEND_NONE = 0,  // nothing was queued since the module started
   CSEND_PENDING,   // queued, not on the wire yet
@@ -83,6 +124,7 @@ enum CleanSend : uint8_t {
   CSEND_SILENCED,  // listen only or TCP bridge
   CSEND_NO_REPLY,  // the unit did not answer the request that goes before the frame
   CSEND_REPLACED,  // a newer command took its place
+  CSEND_REFUSED,   // the frame went out and the unit refused it
 };
 
 // One protocol module. The registry opens the UART with line(), then calls begin(); loop() runs on every
@@ -98,6 +140,20 @@ class AcProtocol {
   virtual void loop() = 0;   // read, parse, send
 
   virtual bool linkUp() const = 0;                // the unit is answering
+  // True while an accepted command is queued or its exchange with the unit has not ended (answered, given up or
+  // dropped).
+  virtual bool busy() const = 0;
+  // The command just applied has the number seq (api_core.h CommandSeq): what it left queued finishes with it.
+  // numbered(0) comes before a command that will get a number is applied.
+  virtual void numbered(uint16_t seq) = 0;
+  // The oldest number whose command is queued or on the wire, 0 = none. The API's "cmd_seq" stays below it, so that it
+  // advances frame by frame under an unbroken stream of commands.
+  virtual uint16_t unfinished() const = 0;
+  // keyBit()s of the settings that were accepted and then not sent, refused or left unanswered. A bit is cleared when
+  // a newer command for that setting is accepted, and all of them by begin().
+  virtual uint32_t failedKeys() const = 0;
+  // Those of failedKeys() that a later command turned off or overwrote while they waited (state "replaced_keys").
+  virtual uint32_t replacedKeys() const { return 0; }
   virtual const ClimateState &state() const = 0;
   virtual uint32_t caps() const = 0;              // CAP_* bits
   // The set points apply() accepts in mode m, degrees C. CL_OFF asks for the limits that hold without a mode.
@@ -106,6 +162,9 @@ class AcProtocol {
   virtual bool extraReadOnly(const char *key) const { (void)key; return false; }
   // Describes a writable key of extrasJson(); false for a reading and for a key the module does not know.
   virtual bool extraInfo(const char *key, ExtraInfo &out) const { (void)key; (void)out; return false; }
+  // False while the module is still finding out what the unit has; MQTT discovery waits, so that no entity is removed
+  // only because it is not known yet.
+  virtual bool discoveryReady() const { return true; }
   // True if apply() takes ClimateCommand::power,so that "power on" needs no mode.
   virtual bool powerDirect() const { return false; }
   // The ClMode other than CL_OFF that the last status carries also while the unit is off; -1 if it carries none.
@@ -123,6 +182,26 @@ class AcProtocol {
   }
   // What became of the start queued last; the scheduler asks until it is no longer CSEND_PENDING.
   virtual CleanSend selfCleanOutcome() const { return CSEND_NONE; }
+  // Whether the unit reports a self clean running: 1 yes, 0 no, -1 not known (no link, no reading).
+  virtual int8_t selfCleanRunning() const { return -1; }
+
+  // Restoring after a weekly self clean of a unit that was on (cleansched.h). False: the scheduler leaves a running
+  // unit alone.
+  virtual bool restoreSupported() const { return false; }
+  // True if the unit takes a self clean only while off: the scheduler switches it off first.
+  virtual bool cleanNeedsOff() const { return false; }
+  // A self clean that ends sooner than minS was interrupted; one with no end by maxS is given up.
+  virtual void cleanDuration(uint32_t &minS, uint32_t &maxS) const { minS = 20 * 60; maxS = 60 * 60; }
+  // Minutes since the last command of the unit's own remote (0..59, wraps), -1 if the unit does not report it.
+  virtual int16_t remoteMinutes() const { return -1; }
+  // What the unit is set to now; false if it is off or its state is not known.
+  virtual bool restoreSnapshot(RestoreSnap &out) const { (void)out; return false; }
+  // Queue the commands that set the unit to s again; false with a reason in err.
+  virtual bool restoreApply(const RestoreSnap &s, String &err) {
+    (void)s;
+    err = F("not supported");
+    return false;
+  }
 
   // Detection support.
   virtual size_t probe(uint8_t *out, size_t max) const = 0;  // read-only query frame; returns its length

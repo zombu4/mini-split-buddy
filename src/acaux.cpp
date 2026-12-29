@@ -2,6 +2,7 @@
 // acaux.cpp - AUX protocol engine: framing, CRC, ping replies, status polling, decoding, commands.
 // Every rule here is taken from reference/AUX_SPEC.md (which cites GrKoR aux_ac.h / AUX_HVAC_Protocol).
 #include "acaux.h"
+#include <stddef.h>
 #include "acuart.h"
 #include "bridge.h"
 #include "config.h"
@@ -53,6 +54,11 @@ static bool seqIsCommand = false;
 static const uint8_t QUEUE_MAX = 16;
 static AcCommand queue[QUEUE_MAX];
 static uint8_t queueLen = 0;
+static uint32_t failed = 0;       // auxFailedKeys()
+static uint32_t replaced = 0;     // auxReplacedKeys()
+static uint32_t sentKeys = 0;     // the settings of the set frame that is not acknowledged yet
+static uint16_t queuedSeq = 0;    // the oldest number in the queue, 0 = none
+static uint16_t wireSeq = 0;      // the oldest number in the running command sequence
 // Body of the set frame of the running command sequence; it stands for the unit's state until that sequence ends.
 static uint8_t sentBody[15];
 static bool sentValid = false;
@@ -262,14 +268,63 @@ static void applyCommand(uint8_t *b, const AcCommand &c) {
 // A queued command put on the freshly read status. The power state can differ from the one the command was judged
 // against (the remote, or a set frame that failed), so the two conditions that depend on it are checked again: self
 // clean only with the unit off, health only with it on (AUX_SPEC.md 4.4). A part that no longer fits is left out.
-static void replayCommand(uint8_t *body, AcCommand c) {
+// Returns the settings of c that the frame does not carry.
+static uint32_t replayCommand(uint8_t *body, AcCommand c) {
   uint8_t after[15];
   memcpy(after, body, 15);
   applyCommand(after, c);
   const bool powerAfter = after[10] & 0x20;
-  if (c.clean == 1 && powerAfter) c.clean = -1;
-  if (c.health == 1 && !powerAfter) c.health = -1;
+  uint32_t left = 0;
+  if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_FAN) left |= keyBit(AK_TARGET);  // applyCommand() ignores it
+  if (c.clean == 1 && powerAfter) { c.clean = -1; left |= keyBit(AK_CLEAN); }
+  if (c.health == 1 && !powerAfter) { c.health = -1; left |= keyBit(AK_HEALTH); }
   applyCommand(body, c);
+  return left;
+}
+
+// ---------------------------------------------------------------- settings by name
+// The settings a command names. There is no power setting on this unit: power is the mode (proto/protocol.h).
+static uint32_t keysOf(const AcCommand &c) {
+  static const struct {
+    uint8_t at, key;  // the int8_t field of AcCommand, the ApiKey
+  } FLAGS[] = {
+#define FLAG(field, key) {offsetof(AcCommand, field), key}
+      FLAG(turbo, AK_TURBO),   FLAG(mute, AK_MUTE),       FLAG(sleep, AK_SLEEP),     FLAG(fahrenheit, AK_FAHRENHEIT),
+      FLAG(hswing, AK_SWING),  FLAG(health, AK_HEALTH),   FLAG(clean, AK_CLEAN),     FLAG(display, AK_DISPLAY),
+      FLAG(mildew, AK_MILDEW), FLAG(powlim_on, AK_POWER_LIMIT)};
+#undef FLAG
+  uint32_t k = 0;
+  for (const auto &f : FLAGS)
+    if (reinterpret_cast<const int8_t *>(&c)[f.at] >= 0) k |= 1u << f.key;
+  if (c.byFan) k = (k & ~(1u << c.byFan)) | keyBit(AK_FAN);
+  k |= c.swKeys;
+  if (c.power >= 0 || c.mode >= 0) k |= keyBit(AK_MODE);
+  if (!isnan(c.setpoint)) k |= keyBit(AK_TARGET);
+  if (c.fan >= 0) k |= keyBit(AK_FAN);
+  if (c.bySwing) k |= keyBit(AK_SWING);
+  else if (c.vlouver >= 0) k |= keyBit(AK_VERTICAL_LOUVER);
+  if (c.powlim_val >= 0) k |= keyBit(AK_POWER_LIMIT_VALUE);
+  return k;
+}
+static uint32_t queuedKeys() {
+  uint32_t k = 0;
+  for (uint8_t i = 0; i < queueLen; i++) k |= keysOf(queue[i]);
+  return k;
+}
+// The queue is not going to be sent.
+static void dropQueue() {
+  failed |= queuedKeys();
+  queueLen = 0;
+  queuedSeq = 0;
+}
+
+uint32_t auxFailedKeys() { return failed; }
+uint32_t auxReplacedKeys() { return replaced & failed; }
+void auxNumbered(uint16_t seq) {
+  if (queueLen && !queuedSeq) queuedSeq = seq;
+}
+uint16_t auxUnfinished() {
+  return olderSeq(queueLen ? queuedSeq : 0, seqCount && seqIsCommand ? wireSeq : 0);
 }
 
 // ---------------------------------------------------------------- queue
@@ -280,6 +335,7 @@ static void dropClean(CleanSend why) {
 }
 
 CleanSend auxCleanOutcome() { return cleanSend; }
+bool auxBusy() { return queueLen || (seqCount && seqIsCommand); }
 
 // The body as it will be once everything sent and queued has taken effect: the running sequence's set body, else the
 // last reported one, with the queued commands applied in order.
@@ -300,7 +356,9 @@ const AcState &auxPendingState() {
   return pending;
 }
 
-bool auxQueueCommand(const AcCommand &c, String &err) {
+bool auxQueueCommand(const AcCommand &in, String &err) {
+  AcCommand c = in;
+  c.setpoint = setPointStep(c.setpoint, true);
   if (c.mode >= 0 && c.mode != MODE_AUTO && c.mode != MODE_COOL && c.mode != MODE_DRY && c.mode != MODE_HEAT &&
       c.mode != MODE_FAN) { err = F("bad mode"); return false; }
   if (c.fan >= 0 && c.fan != FAN_HIGH && c.fan != FAN_MEDIUM && c.fan != FAN_LOW && c.fan != FAN_AUTO) {
@@ -331,6 +389,8 @@ bool auxQueueCommand(const AcCommand &c, String &err) {
   }
   if (queueLen >= QUEUE_MAX) { err = F("command queue full"); return false; }
   queue[queueLen++] = c;
+  failed &= ~keysOf(c);
+  replaced &= ~keysOf(c);
   if (c.clean == 1) cleanSend = CSEND_PENDING;
   return true;
 }
@@ -343,6 +403,7 @@ static void startSeq(const Step *steps, uint8_t n, bool isCmd) {
   waiting = false;
   sentPending = false;
   seqIsCommand = isCmd;
+  wireSeq = 0;
 }
 
 static void abortSeq(bool timeout) {
@@ -352,15 +413,28 @@ static void abortSeq(bool timeout) {
   }
   // AC did not answer the first request of a command sequence: drop the command instead of retrying forever.
   if (seqCount && seqIsCommand && seqPos == 0) {
-    queueLen = 0;
+    dropQueue();
     dropClean(CSEND_NO_REPLY);
   }
+  // A set frame that was not acknowledged: its settings failed, but for those a newer queued command holds.
+  failed |= sentKeys & ~queuedKeys();
+  sentKeys = 0;
   if (cleanInFrame) dropClean(CSEND_NO_LINK);  // the set frame that asked for it is discarded unsent
   sentValid = false;
   seqCount = seqPos = 0;
   waiting = sentPending = false;
   seqFrameLen = 0;
 }
+
+// The switches that a later command can turn off, and their bit in the set body.
+static const struct {
+  int8_t AcCommand::*field;
+  uint8_t key, at, bit;
+} ENDED[] = {{&AcCommand::turbo, AK_TURBO, 6, 0x40}, {&AcCommand::mute, AK_MUTE, 6, 0x80},
+             {&AcCommand::sleep, AK_SLEEP, 7, 0x04}, {&AcCommand::health, AK_HEALTH, 10, 0x02},
+             {&AcCommand::mildew, AK_MILDEW, 12, 0x08}};
+// The fan setting a set body gives the unit: the turbo and mute flags where one is set, else the speed.
+static uint16_t fanSetting(const uint8_t *b) { return b[6] & 0xC0 ? (b[6] & 0xC0) << 8 : b[5] & 0xE0; }
 
 static void prepareStep() {
   uint8_t body[15];
@@ -376,12 +450,62 @@ static void prepareStep() {
       if (!st.small_valid) { abortSeq(true); return; }
       memcpy(body, st.small_body, 15);
       bool wantsClean = false;
+      // The clean bit a queued command set was cleared by a later one; a user's command, not only the schedule's,
+      // asked for it; what the newest queued command asks of it (-1 none).
+      bool cleanEnded = false, userClean = false;
+      int8_t askClean = -1;
+      uint32_t left = 0;
+      sentKeys = 0;
+      uint32_t on = 0;    // the switches whose own key asked for "on" last
+      uint32_t gone = 0;  // the settings a later command or field turned off or overwrote
+      // What the newest command of the fan, the two swing directions and the louver asked for; 0 / -1 = none.
+      uint16_t askFan = 0;
+      int8_t askV = -1, askH = -1, askL = -1;
       for (uint8_t i = 0; i < queueLen; i++) {
-        if (queue[i].clean == 1) wantsClean = true;
-        replayCommand(body, queue[i]);
+        const AcCommand &c = queue[i];
+        const uint32_t k = keysOf(c);  // a flag that came as a fan speed is not under its own key
+        if (c.clean == 1) {
+          wantsClean = true;
+          if (!c.scheduled) userClean = true;
+        }
+        if (c.clean >= 0) askClean = c.clean;
+        const bool hadClean = body[10] & 0x04;
+        const uint32_t out = replayCommand(body, c);
+        if (hadClean && !(body[10] & 0x04) && c.clean != 0) cleanEnded = true;
+        const uint32_t in = k & ~out;
+        for (const auto &e : ENDED) {
+          const int8_t v = c.*e.field;
+          if (v == 0) on &= ~(1u << e.key);
+          else if (v > 0) on |= in & (1u << e.key);  // a fan speed's flag is not in k: an earlier switch "on" stays
+        }
+        // AK_TURBO and AK_MUTE are 5 and 6, so this is the flag's bit as fanSetting() has it.
+        if (k & keyBit(AK_FAN)) askFan = c.byFan ? 0x200 << c.byFan : c.fan & 0xE0;
+        if (c.hswing >= 0) askH = c.hswing;
+        if (c.vlouver >= 0 && c.bySwing) askV = c.vlouver == 0;
+        if (k & keyBit(AK_VERTICAL_LOUVER)) askL = c.vlouver;
+        left = (left & ~in) | out;  // a later command that carries the setting makes up for an earlier one
+        gone = (gone & ~in) | c.lost;
+        sentKeys |= in;
       }
+      for (const auto &e : ENDED)
+        if (!(body[e.at] & e.bit)) gone |= on & (1u << e.key);
+      static_assert(AK_TURBO == 5 && AK_MUTE == 6, "keys beside the frame bits");
+      if (askFan && askFan != fanSetting(body)) gone |= keyBit(AK_FAN);
+      if ((askV >= 0 && askV != !(body[2] & 0x07)) || (askH >= 0 && askH != !(body[3] & 0xE0))) gone |= keyBit(AK_SWING);
+      if (askL >= 0 && askL != (body[2] & 0x07)) gone |= keyBit(AK_VERTICAL_LOUVER);
       queueLen = 0;
+      wireSeq = queuedSeq;
+      queuedSeq = 0;
       cleanInFrame = wantsClean && (body[10] & 0x04);
+      // A clean the newest command took back (clean off) is what the frame carries.
+      if (wantsClean && !cleanInFrame && askClean != 0) {
+        left |= keyBit(AK_CLEAN);
+        if (cleanEnded && userClean) gone |= keyBit(AK_CLEAN);  // a later command took its place
+      }
+      left |= gone;
+      failed |= left;
+      replaced |= gone;
+      sentKeys &= ~left;
       // Running: the unit itself reports power on. Otherwise a queued command (a power on) took the clean's place.
       if (wantsClean && !cleanInFrame) dropClean(st.small_body[10] & 0x20 ? CSEND_RUNNING : CSEND_REPLACED);
       memcpy(sentBody, body, 15);
@@ -453,7 +577,10 @@ static void handleFrame() {
     if (code == C_BIG && waiting && seq[seqPos] == S_BIG) stepDone();
   } else if (code == C_SET && len == 0x04) {
     if (waiting && seq[seqPos] == S_SET) {
-      if (body[2] == setCrc[0] && body[3] == setCrc[1]) stepDone();
+      if (body[2] == setCrc[0] && body[3] == setCrc[1]) {
+        sentKeys = 0;  // acknowledged
+        stepDone();
+      }
       else abortSeq(true);
     }
   }
@@ -539,6 +666,8 @@ void auxBegin() {
   hasPing = false;
   abortSeq(false);
   queueLen = 0;  // a command queued while another protocol ran must not reach the unit later
+  queuedSeq = 0;
+  failed = replaced = 0;
   cleanSend = CSEND_NONE;
   cleanInFrame = false;
   rxActive = false;
@@ -550,10 +679,10 @@ void auxBegin() {
 void auxStop() {
   running = false;
   dropClean(CSEND_NO_LINK);
+  dropQueue();
   abortSeq(false);
   pingDue = false;
   rawFrameLen = 0;
-  queueLen = 0;
 }
 
 // The pings stopped for LINK_TIMEOUT_MS. hasPing is cleared, so that the old ping time cannot read as a live link
@@ -566,7 +695,7 @@ static void expireLink() {
     stats.cmd_failed++;
     auxLogRaw('E', nullptr, 0);
   }
-  queueLen = 0;
+  dropQueue();
   dropClean(CSEND_NO_LINK);
   abortSeq(false);
   pingDue = false;
@@ -601,7 +730,7 @@ bool auxSendRaw(const uint8_t *body, uint8_t len, uint8_t type) {
 // Sending stops (TCP bridge, listen only): nothing that waits may go out later, at another time of day. Queued
 // commands, a raw frame and the running sequence are dropped; a queued self clean reports CSEND_SILENCED.
 static void silence() {
-  queueLen = 0;
+  dropQueue();
   rawFrameLen = 0;
   dropClean(CSEND_SILENCED);
   abortSeq(false);

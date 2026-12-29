@@ -14,3 +14,7 @@ AcProtocol *protoActive();          // the running module, nullptr if none
 // PROTO_NONE or an unregistered id leaves no module running; so does a UART that cannot be opened
 // (reason in acUartError()).
 void protoActivate(ProtoId id);
+
+// The failedKeys() of the modules that protoActivate() has stopped since the last call, then forgotten: begin() clears
+// a module's own, and the API still has to name them.
+uint32_t protoDroppedKeys(uint32_t *replaced = nullptr);  // replaced: those of them that had been replaced

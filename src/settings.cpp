@@ -1,7 +1,9 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // settings.cpp - see settings.h.
 #include "settings.h"
+#include "autoname.h"
 #include "acuart.h"
+#include "hal/board.h"
 #include "proto/protocol.h"
 #include "tzrule.h"
 #include <Arduino.h>  // PROGMEM, PSTR, memcpy_P
@@ -11,12 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 
-// Pin rules (acuart.h): GPIO 6..11 are the SPI flash pins.
-bool pinAllowed(int pin) {
-  if (pin < 0 || pin > 16) return false;
-  if (pin >= 6 && pin <= 11) return false;
-  return true;
-}
+// Declared in acuart.h; which pins those are is the board's (hal/board.h).
+bool pinAllowed(int pin) { return hal::board::pinAllowed(pin); }
 
 // The accepted ranges of the number fields: checkRecord() refuses what is outside, and the description gives the same
 // numbers to the settings page.
@@ -116,7 +114,7 @@ static const FieldText TEXTS[] PROGMEM = {
     {"ap_ssid", "Hotspot name", "", "Empty: the device name. The hotspot opens when Wi-Fi cannot connect."},
     {"ap_pass", "Hotspot password", "", "8 to 63 characters. Empty: open hotspot."},
     {"ap_always", "Keep the hotspot on", "", ""},
-    {"protocol", "Protocol", "", "Auto-detect only listens. Use Detect protocol on the control page to ask the unit."},
+    {"protocol", "Protocol", "", "Auto-detect listens, then asks the unit with read-only status queries."},
     {"haier_variant", "Haier command set", "", ""},
     {"uart_mode", "Wiring", "", ""},
     {"rx_pin", "Receive pin", "", "Software serial only."},
@@ -135,7 +133,7 @@ static const FieldText TEXTS[] PROGMEM = {
     {"mqtt_user", "User", "", ""},
     {"mqtt_pass", "Password", "", "Sent only together with a user."},
     {"mqtt_prefix", "Base topic", "", "Empty: the device name."},
-    {"mqtt_discovery", "Announce to Home Assistant", "", ""},
+    {"mqtt_discovery", "Announce to Home Assistant / openHAB", "", ""},
     {"mqtt_disc_prefix", "Discovery prefix", "", "Empty: homeassistant."},
     {"bridge_enabled", "Raw TCP bridge", "", ""},
     {"bridge_port", "Port", "", ""},
@@ -182,39 +180,16 @@ std::string settingsFieldTitle(const SettingsField &f) {
   return std::string(groupOf(f.group).title) + ": " + textOf(f).label;
 }
 
-// The pins a pin field offers: -1 (none) and every GPIO pinAllowed() takes.
-static const int8_t PIN_CHOICES[] = {-1, 0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16};
-
-static std::string pinName(int pin) {
-  switch (pin) {
-    case -1: return fromFlash(PSTR("none"));
-    case 0: return fromFlash(PSTR("GPIO0 (boot strap: must be high at boot)"));
-    case 1: return fromFlash(PSTR("GPIO1 (UART0 TX)"));
-    case 2: return fromFlash(PSTR("GPIO2 (boot strap: must be high at boot)"));
-    case 3: return fromFlash(PSTR("GPIO3 (UART0 RX)"));
-    case 15: return fromFlash(PSTR("GPIO15 (boot strap: must be low at boot)"));
-    case 16: return fromFlash(PSTR("GPIO16 (no interrupts: not for soft RX)"));
-    default: return "GPIO" + std::to_string(pin);
-  }
-}
-
 bool settingsOption(const SettingsField &f, size_t i, int &value, std::string &label) {
   value = static_cast<int>(i);
   switch (f.type) {
     case F_I8PIN:
-      if (i >= sizeof(PIN_CHOICES)) return false;
-      value = PIN_CHOICES[i];
-      label = pinName(value);
+      if (i >= sizeof(hal::board::PIN_CHOICES)) return false;
+      value = hal::board::PIN_CHOICES[i];
+      label = hal::board::pinName<fromFlash>(value);
       return true;
     case F_UARTMODE:
-      switch (i) {
-        // Short enough for a select box on a phone: the hardware UART0 and its two other pin sets.
-        case UART_HW0: label = fromFlash(PSTR("UART0: TX GPIO1, RX GPIO3")); return true;
-        case UART_HW0_SWAP: label = fromFlash(PSTR("Swapped: TX GPIO15, RX GPIO13")); return true;
-        case UART_HW0_TX2: label = fromFlash(PSTR("UART0: TX GPIO2, RX GPIO3")); return true;
-        case UART_SOFT: label = fromFlash(PSTR("Software serial on the pins below")); return true;
-        default: return false;
-      }
+      return hal::board::uartName<fromFlash>(i, label);
     case F_HLOFF:
       if (i > 1) return false;
       value = i ? 0x20 : 0xE0;
@@ -461,7 +436,7 @@ static std::string checkRecord(const Config &before, const Config &n) {
   const size_t apl = strlen(n.ap_pass);
   if (apl != 0 && (apl < 8 || apl > 63)) return "AP password must be empty or 8-63 characters";
   if (n.web_user[0] && !n.web_pass[0]) return "web password required when a web user is set";
-  if (n.uart_mode > UART_SOFT) return "bad UART wiring";
+  if (!hal::board::uartModeValid(n.uart_mode)) return "bad UART wiring";
   if (n.poll_ms < static_cast<uint32_t>(POLL_MIN) || n.poll_ms > static_cast<uint32_t>(POLL_MAX))
     return "poll period must be 1000-600000 ms";
   if (n.static_ip) {
@@ -487,36 +462,25 @@ static std::string checkRecord(const Config &before, const Config &n) {
     return "MQTT password needs an MQTT user (clear the password, or enter a user)";
   // pins used by the selected UART wiring
   int urx = -1, utx = -1;
-  switch (n.uart_mode) {
-    case UART_HW0: utx = 1; urx = 3; break;
-    case UART_HW0_SWAP: utx = 15; urx = 13; break;
-    case UART_HW0_TX2: utx = 2; urx = 3; break;
-    case UART_SOFT:
-      utx = n.tx_pin; urx = n.rx_pin;
-      if (!pinAllowed(urx) || urx == 16) return "software serial RX pin not allowed (GPIO16 has no interrupt)";
-      if (utx != -1 && !pinAllowed(utx)) return "software serial TX pin not allowed";
-      if (urx == utx) return "RX and TX pins must differ";
-      break;
-  }
+  if (const char *why = hal::board::uartPins(n, urx, utx)) return why;
   if (n.led_pin != -1 && (n.led_pin == urx || n.led_pin == utx))
-    return "status LED GPIO" + std::to_string(n.led_pin) +
+    return "status LED " HAL_PIN_WORD + std::to_string(n.led_pin) +
            " is used by this UART wiring: set Status LED to none or to another pin";
   if (n.button_pin != -1 && (n.button_pin == urx || n.button_pin == utx))
-    return "button GPIO" + std::to_string(n.button_pin) +
+    return "button " HAL_PIN_WORD + std::to_string(n.button_pin) +
            " is used by this UART wiring: set Button to none or to another pin";
-  // The swapped UART starts on GPIO1 / GPIO3 and then moves: the core sets both to inputs (cores/esp8266/uart.cpp
-  // uart_swap, :773-788), also when the port is opened again after the LED or button claimed them.
-  if (n.uart_mode == UART_HW0_SWAP &&
+  // A wiring that moves the port also takes over the pins it starts on (hal/board.h).
+  if (hal::board::wiringMovesPins(n.uart_mode) &&
       (n.uart_mode != before.uart_mode || n.led_pin != before.led_pin || n.button_pin != before.button_pin)) {
-    if (n.led_pin == 1 || n.led_pin == 3)
-      return "status LED GPIO" + std::to_string(n.led_pin) +
-             " is taken over by the swapped UART: set Status LED to none or to another pin";
-    if (n.button_pin == 1 || n.button_pin == 3)
-      return "button GPIO" + std::to_string(n.button_pin) +
-             " is taken over by the swapped UART: set Button to none or to another pin";
+    if (hal::board::movedOffPin(n.led_pin))
+      return "status LED " HAL_PIN_WORD + std::to_string(n.led_pin) +
+             HAL_PIN_TAKEN_OVER ": set Status LED to none or to another pin";
+    if (hal::board::movedOffPin(n.button_pin))
+      return "button " HAL_PIN_WORD + std::to_string(n.button_pin) +
+             HAL_PIN_TAKEN_OVER ": set Button to none or to another pin";
   }
   if (n.led_pin != -1 && n.led_pin == n.button_pin) return "LED and button pins must differ";
-  if (n.button_pin == 15) return "GPIO15 cannot be the button pin (held low at boot, would read as pressed)";
+  if (const char *why = hal::board::buttonPinRefusal(n.button_pin)) return why;
   return std::string();
 }
 
@@ -640,21 +604,26 @@ SettingsResult settingsApply(const Config &before, Config &n, const std::vector<
     if (f.reboot) r.reboot = true;
     r.apply |= f.apply;
   }
+  // A protocol chosen by hand names the dongle as a detected one does, unless this save names it itself. After the
+  // loop above: this rename is applied live (main.cpp) and asks for no restart.
+  if ((n.protocol != before.protocol || n.proto_detected != before.proto_detected) &&
+      !strcmp(n.hostname, before.hostname))
+    autoNameApply(n);
   return r;
 }
 
 // ---------------------------------------------------------------- board pins
 int8_t settingsBoardPin(uint8_t uartMode, int8_t pin) {
-  return uartMode == UART_HW0_SWAP && (pin == 1 || pin == 3) ? -1 : pin;
+  return hal::board::usablePin(uartMode, pin);
 }
 
 std::vector<std::string> settingsIgnoredPinList(const Config &c) {
   std::vector<std::string> list;
   const int8_t pins[2] = {c.led_pin, c.button_pin};
-  static const char *const NAMES[2] = {"status LED GPIO", "button GPIO"};
+  static const char *const NAMES[2] = {"status LED " HAL_PIN_WORD, "button " HAL_PIN_WORD};
   for (int i = 0; i < 2; i++) {
     if (settingsBoardPin(c.uart_mode, pins[i]) == pins[i]) continue;
-    list.push_back(NAMES[i] + std::to_string(pins[i]) + " ignored: the swapped UART takes over GPIO1 and GPIO3");
+    list.push_back(NAMES[i] + std::to_string(pins[i]) + hal::board::unusablePinText());
   }
   return list;
 }

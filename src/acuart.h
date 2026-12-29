@@ -15,7 +15,7 @@ bool acUartCanSend();      // the port is open and has a TX pin (software serial
 int acUartAvailable();
 int acUartRead();
 size_t acUartWrite(const uint8_t *buf, size_t len);
-void acUartFlush();        // wait until the transmit buffer is empty
+void acUartFlush();        // wait until the transmit buffer is empty; received bytes stay
 const char *acUartError(); // why the last acUartOpen() failed, "" if it did not
 String acUartDescribe();   // e.g. "HW UART0 TX1 RX3 4800 8E1"
 

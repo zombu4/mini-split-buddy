@@ -39,6 +39,6 @@ void applySettings(uint8_t changed);
 void prepareForFlashWrite();   // stop UART, AUX, bridge, MQTT before an OTA write
 bool flashWriteActive();       // true from the start of an OTA or HTTP upload until the reboot
 
-// implemented in web.cpp
+// implemented in upload.cpp
 void discardUpdate();          // give up a running or stored update, so that eboot installs nothing
 uint32_t updateRoom();         // bytes a staged update may take

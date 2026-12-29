@@ -26,6 +26,13 @@ class Fake : public AcProtocol {
   void end() override { trace += std::string("end-") + tag_ + " "; }
   void loop() override {}
   bool linkUp() const override { return false; }
+  bool busy() const override { return false; }
+  uint32_t failedKeys() const override { return failed; }
+  uint32_t failed = 0;
+  uint32_t replacedKeys() const override { return replaced; }
+  uint32_t replaced = 0;
+  void numbered(uint16_t) override {}
+  uint16_t unfinished() const override { return 0; }
   const ClimateState &state() const override { return st_; }
   uint32_t caps() const override { return 0; }
   void targetRange(ClMode, float &lo, float &hi) const override { lo = 16.0f; hi = 30.0f; }
@@ -92,6 +99,34 @@ int main() {
   protoActivate(PROTO_AUX);
   protoActivate(PROTO_MIDEA);
   expect(!m.paused, "and the end of it");
+
+  // What a stopped module had failed is kept until it is asked for, once.
+  protoDroppedKeys();
+  m.failed = 5;
+  protoActivate(PROTO_AUX);
+  a.failed = 2;
+  protoActivate(PROTO_NONE);
+  expect(protoDroppedKeys() == 7, "the failed keys of the stopped modules");
+  expect(protoDroppedKeys() == 0, "given once");
+
+  // Round 22 R22-6: with them, which of them had been replaced; a later module's plain failure of a key wins.
+  uint32_t replaced = 99;
+  m.failed = 5;
+  m.replaced = 5;
+  a.failed = 2;
+  a.replaced = 0;
+  protoActivate(PROTO_MIDEA);
+  protoActivate(PROTO_AUX);
+  protoActivate(PROTO_NONE);
+  expect(protoDroppedKeys(&replaced) == 7 && replaced == 5, "replaced keys of the stopped modules");
+  expect(protoDroppedKeys(&replaced) == 0 && replaced == 0, "replaced keys given once");
+  protoActivate(PROTO_MIDEA);
+  a.failed = 1;
+  protoActivate(PROTO_AUX);
+  protoActivate(PROTO_NONE);
+  expect(protoDroppedKeys(&replaced) == 5 && replaced == 4, "the later plain failure of a key");
+  a.failed = 0;
+  m.failed = m.replaced = 0;
 
   if (failures) { printf("%d failure(s)\n", failures); return 1; }
   printf("registry tests passed\n");

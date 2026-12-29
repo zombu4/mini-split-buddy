@@ -36,7 +36,9 @@ const size_t STATUS_MIN_DATA = 12;
 // data shorter than 14 bytes (:70-71).
 const size_t CAPS_MIN_DATA = 14;
 const size_t CAPS_RECORD_HEADER = 3;
-const uint16_t CAPS_ID_ACTIVE_CLEAN = 0x0039;  // Capabilities.cpp:17, on when the value is 1 (:96-97)
+// Self clean (Capabilities.cpp:17, on when the value is 1, :96-97) and the ids of MIDEA_PROP_* for breeze away, anion
+// and the swing angles (msmart-ng command.py:609, 613 and its SWING_*_ANGLE readers; midea-local message.py:1794-1812).
+// All five were reported with value 1 in the MRCOOL capture 2026-12-27.
 const uint16_t CAPS_ID_TEMPERATURES = 0x0225;  // Capabilities.cpp:32
 const size_t CAPS_TEMPERATURES_SIZE = 6;       // values needed (:251)
 
@@ -45,7 +47,12 @@ const size_t CAPS_TEMPERATURES_SIZE = 6;       // values needed (:251)
 //   Celsius with a decimal digit : whole degrees plus that many tenths
 //   otherwise a digit of 5 or more: whole degrees plus one half
 //   otherwise                     : the half-degree count as it is
+// A byte of 0xFF, indoor or outdoor, is "no reading", whatever the tenths say: midea-local midealocal/devices/ac/
+// message.py:1546 (parse_temperature gives None for 255; the C0 status reads both bytes through it, :2006-2013) and
+// mac-zhou midea-msmart msmart/device/AC/appliance.py:187 and :190. The MRCOOL sent it as outdoor byte while off after
+// a self clean, which without this rule reads 102.5 C.
 float temperature(uint8_t raw, uint8_t tenths, bool fahrenheit) {
+  if (raw == 0xFF) return NAN;
   int halves = static_cast<int>(raw) - 50;
   int magnitude = halves < 0 ? -halves : halves;
   int wholeTenths = (magnitude / 2) * 10;
@@ -161,8 +168,16 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
     size_t size = d[at + 2];
     if (size > end - at - CAPS_RECORD_HEADER) break;
     const uint8_t *v = d + at + CAPS_RECORD_HEADER;
-    if (id == CAPS_ID_ACTIVE_CLEAN && size >= 1) {
+    if (id == MIDEA_PROP_SELF_CLEAN && size >= 1) {
       caps.activeClean = v[0] == 1;
+    } else if (id == MIDEA_PROP_BREEZE_AWAY && size >= 1) {
+      caps.breezeAway = v[0] == 1;
+    } else if (id == MIDEA_PROP_ANION && size >= 1) {
+      caps.anion = v[0] == 1;
+    } else if (id == MIDEA_PROP_SWING_ANGLE_V && size >= 1) {
+      caps.swingAngleV = v[0] == 1;
+    } else if (id == MIDEA_PROP_SWING_ANGLE_H && size >= 1) {
+      caps.swingAngleH = v[0] == 1;
     } else if (id == CAPS_ID_TEMPERATURES && size >= CAPS_TEMPERATURES_SIZE) {
       // Half degrees: min and max for cool, then auto, then heat (Capabilities.cpp:250-257).
       caps.cool = MideaRange{v[0] * 0.5f, v[1] * 0.5f};
@@ -173,6 +188,50 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
     at += CAPS_RECORD_HEADER + size;
   }
   more = end - at == 2 && d[at] != 0;
+  return true;
+}
+
+// Requests have no result byte: id, length, value (msmart-ng command.py:455-500).
+size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n) {
+  uint8_t d[24] = {MIDEA_ID_PROP_SET};
+  if (2 + 4 * n + 2 > sizeof(d)) return 0;
+  d[1] = static_cast<uint8_t>(n);
+  size_t at = 2;
+  for (size_t i = 0; i < n; i++) {
+    d[at++] = static_cast<uint8_t>(p[i].id & 0xFF);
+    d[at++] = static_cast<uint8_t>(p[i].id >> 8);
+    d[at++] = 1;
+    d[at++] = p[i].value;
+  }
+  d[at++] = msgId;
+  d[at] = mideaCrc8(d, at);
+  return mideaBuildFrame(out, MIDEA_T_CONTROL, proto, d, at + 1);
+}
+
+size_t mideaBuildPropertyQuery(uint8_t *out, uint8_t msgId, uint8_t proto, uint16_t id) {
+  uint8_t d[6] = {MIDEA_ID_PROP_QUERY, 0x01, static_cast<uint8_t>(id & 0xFF), static_cast<uint8_t>(id >> 8), msgId};
+  d[5] = mideaCrc8(d, 5);
+  return mideaBuildFrame(out, MIDEA_T_QUERY, proto, d, sizeof(d));
+}
+
+bool mideaParsePropertyReply(const uint8_t *f, size_t n, MideaPropEntry *out, size_t max, size_t &count,
+                             uint8_t &kind) {
+  count = 0;
+  if (!mideaFrameValid(f, n)) return false;
+  const uint8_t *d = f + MIDEA_OFS_DATA;
+  size_t dn = f[MIDEA_OFS_LENGTH] - MIDEA_OFS_DATA;
+  if (dn < 4 || (d[0] != MIDEA_ID_PROP_SET && d[0] != MIDEA_ID_PROP_QUERY)) return false;
+  if (mideaCrc8(d, dn - 1) != d[dn - 1]) return false;
+  kind = d[0];
+  size_t at = 2;
+  const size_t end = dn - 2;  // message id and CRC-8 close the data
+  for (uint8_t left = d[1]; left && count < max && end - at >= 4; left--) {
+    const size_t size = d[at + 3];
+    if (size > end - at - 4) break;
+    out[count++] = MideaPropEntry{static_cast<uint16_t>(d[at] | (d[at + 1] << 8)), d[at + 2],
+                                  static_cast<uint8_t>(size), static_cast<uint8_t>(size ? d[at + 4] : 0)};
+    at += 4 + size;
+  }
   return true;
 }
 

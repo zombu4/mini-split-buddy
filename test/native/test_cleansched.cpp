@@ -34,16 +34,51 @@ class Fake : public AcProtocol {
   void end() override {}
   void loop() override {}
   bool linkUp() const override { return link; }
+  bool busy() const override { return false; }
+  uint32_t failedKeys() const override { return 0; }
+  void numbered(uint16_t) override {}
+  uint16_t unfinished() const override { return 0; }
   const ClimateState &state() const override { return st; }
   uint32_t caps() const override { return capsValue; }
   void targetRange(ClMode, float &lo, float &hi) const override { lo = 16; hi = 30; }
-  bool apply(const ClimateCommand &, String &) override { return true; }
+  // A unit that can be set back after a clean.
+  bool restores = false, needsOff = false;
+  int8_t cleaningNow = -1;
+  int16_t remote = -1;
+  int applies = 0, restoresSent = 0;
+  bool offWorks = true, restoreWorks = true, runsAfterStart = true;
+  bool restoreSupported() const override { return restores; }
+  bool cleanNeedsOff() const override { return needsOff; }
+  void cleanDuration(uint32_t &minS, uint32_t &maxS) const override { minS = 20 * 60; maxS = 50 * 60; }
+  int8_t selfCleanRunning() const override { return cleaningNow; }
+  int16_t remoteMinutes() const override { return remote; }
+  bool restoreSnapshot(RestoreSnap &out) const override {
+    if (st.mode == CL_OFF) return false;
+    out = RestoreSnap{};
+    out.proto = PROTO_AUX;
+    out.mode = static_cast<int8_t>(st.mode);
+    return true;
+  }
+  bool restoreApply(const RestoreSnap &s, String &) override {
+    restoresSent++;
+    if (restoreWorks) st.mode = static_cast<ClMode>(s.mode);
+    return true;
+  }
+  bool apply(const ClimateCommand &c, String &) override {
+    applies++;
+    if (c.mode == CL_OFF && offWorks) st.mode = CL_OFF;
+    return true;
+  }
   void extrasJson(String &out) const override { out = "{}"; }
   bool applyExtra(const String &, const String &, String &) override { return true; }
   bool startSelfClean(String &err) override {
     if (!accept) { err = "no"; return false; }
     starts++;
     outcome = becomes;
+    if (restores && becomes == CSEND_SENT && runsAfterStart) {  // the unit switches off and cleans
+      st.mode = CL_OFF;
+      cleaningNow = 1;
+    }
     return true;
   }
   size_t probe(uint8_t *, size_t) const override { return 0; }
@@ -80,8 +115,8 @@ static void slotWithUnitOff() {
   expect(!s.tick(c, SUNDAY_3, &p, false) && p.starts == 1, "slot, unit off: start, not yet recorded");
   expect(s.tick(c, SUNDAY_3 + 1, &p, false), "recorded once sent");
   expect(s.record().result == CLEAN_SENT && s.record().ok_day == 20821 && cleanRecordValid(s.record()), "record");
-  expect(has(s.statusText(c, SUNDAY_3 + 1, &p), "last: 2027-01-03 - start sent (not confirmed by the unit)"),
-         "status says sent, not confirmed");
+  expect(has(s.statusText(c, SUNDAY_3 + 1, &p), "last: 2027-01-03 - start sent"),
+         "status says sent");
   expect(!s.tick(c, SUNDAY_3 + 2, &p, false) && p.starts == 1, "not twice in the slot");
   for (int d = 1; d <= 6; d++) night(s, c, SUNDAY_3 + d * DAY, p);
   expect(p.starts == 1, "no further start that week");
@@ -97,10 +132,13 @@ static void pendingAndDropped() {
   p.outcome = CSEND_NO_REPLY;
   expect(s.tick(c, SUNDAY_3 + 60, &p, false) && s.record().result == CLEAN_NO_REPLY && s.record().ok_day == 0,
          "dropped: a skip with the reason");
+  p.becomes = CSEND_REFUSED;
+  expect(night(s, c, SUNDAY_3 + DAY, p) && p.starts == 2 && s.record().result == CLEAN_REFUSED && s.record().ok_day == 0,
+         "refused by the unit: a skip");
   p.becomes = CSEND_SENT;
-  expect(night(s, c, SUNDAY_3 + DAY, p) && p.starts == 2 && s.record().result == CLEAN_SENT, "retried: sent");
+  expect(night(s, c, SUNDAY_3 + 2 * DAY, p) && p.starts == 3 && s.record().result == CLEAN_SENT, "retried: sent");
   night(s, c, SUNDAY_3 + 2 * DAY, p);
-  expect(p.starts == 2, "no retry after a sent start");
+  expect(p.starts == 3, "no retry after a sent start");
 
   p.becomes = CSEND_PENDING;
   CleanScheduler gone;
@@ -192,10 +230,10 @@ static void powerLossAfterSending() {
   Fake p;
   CleanScheduler s;
   expect(!s.tick(c, SUNDAY_3 + 60, &p, false) && p.starts == 0, "same date: no second start");
-  expect(has(s.statusText(c, SUNDAY_3 + 60, &p), "last: 2027-01-03 - start sent (not confirmed by the unit)"),
+  expect(has(s.statusText(c, SUNDAY_3 + 60, &p), "last: 2027-01-03 - start sent"),
          "status reports the stored date");
   expect(has(s.json(c, SUNDAY_3 + 60, &p),
-             "\"last\":\"2027-01-03\",\"last_result\":\"start sent (not confirmed by the unit)\""),
+             "\"last\":\"2027-01-03\",\"last_result\":\"start sent\""),
          "JSON reports the stored date");
   for (int d = 1; d <= 6; d++) s.tick(c, SUNDAY_3 + d * DAY, &p, false);
   expect(p.starts == 0 && s.record().result == CLEAN_NONE, "the week counts as done");
@@ -327,7 +365,7 @@ static void settingsOfTheSlot() {
   expect(night(t, c, tuesday + 400, p) && p.starts == 2, "a window that runs past midnight");
   expect(t.record().ok_day == 20823, "counted for the night it began in");
   expect(has(t.json(c, tuesday + 401, &p),
-             "\"last\":\"2027-01-05\",\"last_result\":\"start sent (not confirmed by the unit)\""),
+             "\"last\":\"2027-01-05\",\"last_result\":\"start sent\""),
          "JSON last");
 }
 
@@ -454,6 +492,459 @@ static void slotPushedPastMidnight() {
   expect(night(s, c, jump, p) && p.starts == 1 && s.record().ok_day == 20891, "counted for Sunday");
 }
 
+// ---- A unit that is on at the slot.
+// One run of the scheduler with the slot reached: seconds go by on both clocks, the unit reports each second.
+struct Rig {
+  Config c = config();
+  Fake p;
+  CleanScheduler s;
+  time_t t = SUNDAY_3;
+  bool reports = true;  // false: no new status
+  explicit Rig(bool needsOff = false) {
+    c.clean_armed_since = SUNDAY_3 - DAY;
+    p.restores = true;
+    p.needsOff = needsOff;
+    p.st.mode = CL_COOL;
+    p.st.ms = fake_ms;
+  }
+  bool second() {
+    fake_ms += 1000;
+    if (reports) p.st.ms = fake_ms;
+    return s.tick(c, t++, &p, false);
+  }
+  void go(int seconds) {
+    for (int i = 0; i < seconds; i++) second();
+  }
+  void begin() { s.tick(c, t++, &p, false); }
+  // The unit ends its clean.
+  void end() { p.cleaningNow = 0; }
+  uint8_t restore() const { return s.record().restore; }
+  uint8_t result() const { return s.record().result; }
+};
+
+static void onAtSlotIsRestored() {
+  Rig r;
+  r.begin();
+  expect(r.p.starts == 1 && r.p.applies == 0 && r.s.running(), "a running unit is started directly");
+  r.go(3);
+  expect(r.result() == CLEAN_SENT && r.restore() == RESTORE_PENDING && r.p.restoresSent == 0, "sent, pending");
+  expect(has(r.s.statusText(r.c, r.t, &r.p), "last: 2027-01-03 - start sent, pending"), "status says pending");
+  r.go(31 * 60);
+  expect(r.p.restoresSent == 0, "nothing while it cleans");
+  r.end();
+  r.go(5);
+  expect(r.p.restoresSent == 1 && r.p.st.mode == CL_COOL && r.restore() == RESTORE_DONE && !r.s.running(),
+         "set back once");
+  expect(has(r.s.json(r.c, r.t, &r.p), "\"last_result\":\"start sent\",\"restore\":\"restored\""), "JSON outcome");
+  r.go(120);
+  expect(r.p.restoresSent == 1 && r.p.starts == 1, "once only");
+}
+
+static void offAtSlotStaysOff() {
+  Rig r(true);
+  r.p.st.mode = CL_OFF;
+  r.begin();
+  r.go(3);
+  expect(r.p.starts == 1 && r.p.applies == 0 && !r.s.running() && r.restore() == RESTORE_NONE, "off: no run");
+  r.end();
+  r.go(60);
+  expect(r.p.restoresSent == 0 && r.p.st.mode == CL_OFF, "nothing is switched on");
+}
+
+static void offFirstAndSettle() {
+  Rig r(true);
+  r.begin();
+  expect(r.p.applies == 1 && r.p.st.mode == CL_OFF && r.p.starts == 0, "power off first");
+  r.go(20);  // one second to see it, 19 of the settle time
+  expect(r.p.starts == 0, "no start before the lid is closed");
+  r.go(2);
+  expect(r.p.starts == 1, "start after 20 s off");
+  r.go(31 * 60);
+  r.end();
+  r.go(5);
+  expect(r.p.restoresSent == 1 && r.p.st.mode == CL_COOL && r.restore() == RESTORE_DONE, "set back");
+}
+
+static void alreadyCleaningIsSkipped() {
+  Rig r;
+  r.p.st.mode = CL_OFF;
+  r.p.cleaningNow = 1;
+  r.begin();
+  expect(r.p.starts == 0 && r.result() == CLEAN_RUNNING && !r.s.running(), "already cleaning: skip");
+}
+
+static void startsThatDoNotHappen() {
+  Rig never;
+  never.p.runsAfterStart = false;
+  never.begin();
+  never.go(130);
+  expect(never.restore() == RESTORE_NONE && never.p.restoresSent == 0 && !never.s.running() &&
+             never.result() == CLEAN_SENT,
+         "never seen running, still on: left alone");
+
+  Rig wentOff;
+  wentOff.p.runsAfterStart = false;
+  wentOff.begin();
+  wentOff.p.st.mode = CL_OFF;
+  wentOff.p.cleaningNow = 0;
+  wentOff.go(130);
+  expect(wentOff.p.restoresSent == 1 && wentOff.restore() == RESTORE_DONE, "never seen running, off: set back");
+
+  Rig unknown;
+  unknown.p.runsAfterStart = false;
+  unknown.begin();
+  unknown.p.st.mode = CL_OFF;  // off, and whether it cleans is not known
+  unknown.go(130);
+  expect(unknown.p.restoresSent == 0 && unknown.restore() == RESTORE_TIMED_OUT && !unknown.s.running(),
+         "never seen running, clean state unknown: nothing is switched on");
+
+  Rig ownOff(true);
+  ownOff.p.runsAfterStart = false;
+  ownOff.begin();
+  ownOff.go(160);
+  expect(ownOff.p.restoresSent == 1 && ownOff.restore() == RESTORE_DONE,
+         "never seen running after our own power off: set back");
+
+  Rig refused;
+  refused.p.becomes = CSEND_REFUSED;
+  refused.begin();
+  refused.go(3);
+  expect(refused.result() == CLEAN_REFUSED && refused.restore() == RESTORE_NONE && refused.p.restoresSent == 0 &&
+             !refused.s.running(),
+         "refused with the unit on: snapshot dropped");
+
+  const struct { CleanSend o; CleanResult r; } LOST[] = {{CSEND_REFUSED, CLEAN_REFUSED}, {CSEND_NO_REPLY, CLEAN_NO_REPLY},
+                                                        {CSEND_REPLACED, CLEAN_REPLACED},
+                                                        {CSEND_SILENCED, CLEAN_BUSY}, {CSEND_NO_LINK, CLEAN_NO_LINK}};
+  for (const auto &lost : LOST) {
+    Rig r(true);
+    r.p.becomes = lost.o;
+    r.begin();
+    r.go(30);
+    expect(r.result() == lost.r && r.p.restoresSent == 1 && r.p.st.mode == CL_COOL && r.restore() == RESTORE_DONE,
+           "lost start after our power off: set back at once");
+  }
+  Rig notTaken(true);
+  notTaken.p.accept = false;
+  notTaken.begin();
+  notTaken.go(30);
+  expect(notTaken.result() == CLEAN_REFUSED && notTaken.p.restoresSent == 1 && notTaken.restore() == RESTORE_DONE,
+         "module refuses the start after our power off: set back");
+
+  Rig stillOn(true);
+  stillOn.p.offWorks = false;
+  stillOn.begin();
+  stillOn.go(70);
+  expect(stillOn.p.starts == 0 && stillOn.p.restoresSent == 0 && stillOn.result() == CLEAN_NO_REPLY &&
+             stillOn.restore() == RESTORE_NONE && !stillOn.s.running(),
+         "off never confirmed, still on: nothing to do");
+}
+
+static void userCommandCancels() {
+  // Seconds into an AUX-like run: waiting for off, settling, start queued, waiting to run, cleaning, restoring.
+  for (int step = 0; step < 6; step++) {
+    Rig r(true);
+    r.p.offWorks = step != 0;
+    if (step == 2) r.p.becomes = CSEND_PENDING;
+    if (step == 3) r.p.runsAfterStart = false;
+    if (step == 5) r.p.restoreWorks = false;
+    r.begin();
+    if (step == 1) r.go(5);
+    if (step == 2 || step == 3) r.go(25);
+    if (step >= 4) r.go(60);
+    if (step == 5) {
+      r.go(25 * 60);
+      r.end();
+      r.go(3);
+      expect(r.p.restoresSent == 1, "restoring");
+    }
+    const int sentBefore = r.p.restoresSent, startsBefore = r.p.starts;
+    r.s.userCommand();
+    r.go(2);
+    if (step == 2) {
+      expect(r.s.running(), "a queued start still decides its night");
+      r.p.outcome = CSEND_SENT;
+      r.go(2);
+      expect(r.result() == CLEAN_SENT, "recorded as sent");
+    }
+    r.end();
+    r.go(120);
+    expect(!r.s.running() && r.restore() == RESTORE_CANCELLED && r.p.restoresSent == sentBefore &&
+               r.p.starts == startsBefore,
+           "cancelled: nothing more is sent");
+  }
+  Rig idle;
+  idle.p.st.mode = CL_OFF;
+  idle.s.userCommand();
+  idle.begin();
+  idle.go(3);
+  expect(idle.restore() == RESTORE_NONE, "a command without a run changes nothing");
+}
+
+static void remoteAndEnds() {
+  Rig on;
+  on.begin();
+  on.go(120);
+  on.p.st.mode = CL_HEAT;  // the remote
+  on.go(3);
+  expect(on.restore() == RESTORE_CANCELLED && on.p.restoresSent == 0 && !on.s.running(), "switched on mid clean");
+
+  Rig ir(true);
+  ir.p.remote = 12;
+  ir.begin();
+  ir.go(120);
+  ir.p.remote = 0;  // the counter went back: the remote was used
+  ir.go(3);
+  expect(ir.restore() == RESTORE_CANCELLED && ir.p.restoresSent == 0, "remote used");
+
+  Rig wrap(true);
+  wrap.p.remote = 59;
+  wrap.begin();
+  wrap.go(61);
+  wrap.p.remote = 0;  // a minute later: the counter wraps
+  wrap.go(31 * 60);
+  wrap.end();
+  wrap.go(5);
+  expect(wrap.restore() == RESTORE_DONE, "a wrap is not a remote command");
+
+  Rig early;
+  early.begin();
+  early.go(19 * 60);
+  early.end();
+  early.go(3);
+  expect(early.restore() == RESTORE_INTERRUPTED && early.p.restoresSent == 0, "ended too soon");
+
+  Rig never;
+  never.begin();
+  never.go(50 * 60 + 5);
+  expect(never.restore() == RESTORE_TIMED_OUT && never.p.restoresSent == 0 && !never.s.running(), "no end: given up");
+  never.end();
+  never.go(60);
+  expect(never.p.restoresSent == 0, "a late end restores nothing");
+
+  Rig soon;
+  soon.begin();
+  soon.go(28 * 60);
+  soon.end();
+  soon.go(3);
+  expect(soon.restore() == RESTORE_DONE, "the fake's own shortest clean is 20 minutes");
+
+  Rig down;
+  down.begin();
+  down.go(25 * 60);
+  down.p.link = false;
+  down.end();
+  down.go(5 * 60);
+  expect(down.s.running() && down.p.restoresSent == 0, "link down across the end: wait");
+  down.p.link = true;
+  down.go(5);
+  expect(down.restore() == RESTORE_DONE, "restored once the link is back");
+
+  Rig module;
+  module.begin();
+  module.go(60);
+  module.s.tick(module.c, module.t++, nullptr, false);
+  module.go(3);
+  expect(module.restore() == RESTORE_FAILED && module.p.restoresSent == 0 && !module.s.running(), "module changed");
+}
+
+static void restoreRetries() {
+  Rig r;
+  r.p.restoreWorks = false;
+  r.begin();
+  r.go(31 * 60);
+  r.end();
+  r.go(3);
+  expect(r.p.restoresSent == 1, "first try");
+  r.go(27);
+  expect(r.p.restoresSent == 1, "not again within 30 s");
+  r.go(5);
+  expect(r.p.restoresSent == 2, "second try");
+  r.go(100);
+  expect(r.p.restoresSent == 3 && r.restore() == RESTORE_FAILED && !r.s.running(), "three tries, then failed");
+
+  Rig second;
+  second.p.restoreWorks = false;
+  second.begin();
+  second.go(31 * 60);
+  second.end();
+  second.go(10);
+  second.p.restoreWorks = true;
+  second.go(40);
+  expect(second.p.restoresSent == 2 && second.restore() == RESTORE_DONE, "second try works");
+
+  Rig other;
+  other.p.restoreWorks = false;
+  other.begin();
+  other.go(31 * 60);
+  other.end();
+  other.go(3);
+  other.p.st.mode = CL_HEAT;  // set by somebody else
+  other.go(40);
+  expect(other.restore() == RESTORE_CANCELLED && other.p.restoresSent == 1, "another mode: no retry");
+
+  Rig silent;
+  silent.begin();
+  silent.go(31 * 60);
+  silent.p.link = false;
+  silent.end();
+  silent.go(10);
+  expect(silent.s.running(), "waits for the link");
+  silent.go(20 * 60);
+  expect(!silent.s.running() && silent.restore() == RESTORE_TIMED_OUT && silent.p.restoresSent == 0,
+         "past the longest clean: nothing is switched on");
+}
+
+static void scheduleAndClock() {
+  Rig r;
+  r.begin();
+  r.go(60);
+  r.c.clean_enabled = 0;
+  r.c.clean_armed_since = 0;
+  r.go(31 * 60);
+  r.end();
+  r.go(5);
+  expect(r.restore() == RESTORE_DONE, "a schedule switched off mid clean still restores");
+
+  Rig moved;
+  moved.begin();
+  moved.go(60);
+  moved.c.clean_weekday = 1;
+  moved.c.clean_armed_since = 0;
+  moved.t += DAY;  // Monday's slot while the run lasts
+  moved.go(60);
+  expect(moved.p.starts == 1 && moved.s.running(), "no new start while a run is under way");
+
+  Rig jump;
+  jump.begin();
+  jump.go(60);
+  jump.t += 3600;  // the clock is set
+  jump.go(31 * 60);
+  jump.end();
+  jump.go(5);
+  expect(jump.restore() == RESTORE_DONE, "a clock step does not count as time");
+}
+
+// What main.cpp keeps in RTC memory, read back by a new scheduler.
+static void restarts() {
+  Rig r;
+  r.begin();
+  r.go(25 * 60);
+  expect(r.s.takeRunChanged() && !r.s.takeRunChanged(), "the run is to be stored, once per change");
+  const CleanRun run = r.s.run();
+  const CleanRecord rec = r.s.record();
+  expect(cleanRunValid(run), "stored run is sealed");
+
+  CleanScheduler again;
+  again.restore(rec);
+  again.resume(run);
+  r.s = again;
+  r.t += 30;
+  r.go(8 * 60);
+  r.end();
+  r.go(5);
+  expect(r.restore() == RESTORE_DONE && r.p.restoresSent == 1 && r.p.starts == 1, "carried on over a restart");
+
+  Rig late;
+  CleanScheduler stale;
+  stale.restore(rec);
+  stale.resume(run);
+  late.s = stale;
+  late.p.st.mode = CL_OFF;
+  late.t = static_cast<time_t>(run.utc) + CLEAN_RESUME_GAP_S + 60;
+  late.go(3);
+  expect(!late.s.running() && late.restore() == RESTORE_RESTART && late.p.restoresSent == 0, "too long ago");
+
+  CleanRun damaged = run;
+  damaged.clean_ms++;
+  CleanScheduler lost;
+  lost.restore(rec);
+  lost.resume(damaged);
+  Rig after;
+  expect(!lost.running() && lost.record().restore == RESTORE_RESTART, "pending without a run: restart");
+  after.s = lost;
+  after.p.st.mode = CL_OFF;
+  expect(after.second(), "and that is to be stored");
+  expect(has(after.s.statusText(after.c, after.t, &after.p), "not restored: restart"), "status says restart");
+
+  CleanScheduler nobody;
+  nobody.restore(rec);
+  nobody.resume(run);
+  Config c = config();
+  time_t t = static_cast<time_t>(run.utc);
+  for (int i = 0; i < 700; i++) {
+    fake_ms += 1000;
+    nobody.tick(c, t++, nullptr, false);
+  }
+  expect(!nobody.running() && nobody.record().restore == RESTORE_RESTART, "no module after the restart");
+
+  // A clock a little behind the stored time is not a long gap.
+  Rig behind;
+  CleanScheduler slow;
+  slow.restore(rec);
+  slow.resume(run);
+  behind.s = slow;
+  behind.p.st.mode = CL_OFF;
+  behind.p.cleaningNow = 1;
+  behind.t = static_cast<time_t>(run.utc) - 30;
+  behind.go(3);
+  expect(behind.s.running(), "clock behind by 30 s: carried on");
+
+  // Stopped between power off and the start: set back.
+  Rig off(true);
+  off.begin();
+  off.go(5);
+  off.s.takeRunChanged();
+  CleanScheduler settle;
+  settle.restore(off.s.record());
+  settle.resume(off.s.run());
+  off.s = settle;
+  off.go(5);
+  expect(off.p.starts == 0 && off.p.restoresSent == 1 && off.restore() == RESTORE_DONE &&
+             off.result() == CLEAN_NO_LINK,
+         "restart before the start: set back");
+}
+
+// Which commands of a user end a run (cleansched.h, userCommand).
+static void whichCommandsCancel() {
+  for (int settle = 0; settle < 2; settle++) {
+    Rig r(true);
+    r.p.offWorks = settle != 0;
+    r.begin();
+    r.go(5);
+    r.s.userCommand(true, false);
+    r.s.userCommand(false, true);
+    r.go(2);
+    expect(r.s.running(), "a refused power command or another command before the start: the run goes on");
+    r.s.userCommand(true, true);
+    r.go(2);
+    expect(!r.s.running() && r.restore() == RESTORE_CANCELLED, "a taken power command cancels");
+  }
+  Rig refused;
+  refused.begin();
+  refused.go(60);
+  refused.s.userCommand(false, true);
+  refused.go(2);
+  expect(refused.s.running(), "another command during the clean: the run goes on");
+  refused.s.userCommand(true, false);
+  refused.go(2);
+  expect(refused.restore() == RESTORE_CANCELLED, "a refused power command during the clean cancels");
+
+  for (int accepted = 0; accepted < 2; accepted++) {
+    Rig r;
+    r.p.restoreWorks = false;
+    r.begin();
+    r.go(31 * 60);
+    r.end();
+    r.go(3);
+    r.s.userCommand(false, accepted != 0);
+    r.go(100);
+    expect(r.p.restoresSent == (accepted ? 1 : 3) &&
+               r.restore() == (accepted ? RESTORE_CANCELLED : RESTORE_FAILED),
+           "another command while the settings are written back cancels if taken");
+  }
+}
+
 int main() {
   zone("UTC0");
   storeFailureNotice();
@@ -477,6 +968,18 @@ int main() {
   retryAfterTheChange();
   twoHourGap();
   slotPushedPastMidnight();
+  zone("UTC0");
+  onAtSlotIsRestored();
+  offAtSlotStaysOff();
+  offFirstAndSettle();
+  alreadyCleaningIsSkipped();
+  startsThatDoNotHappen();
+  userCommandCancels();
+  whichCommandsCancel();
+  remoteAndEnds();
+  restoreRetries();
+  scheduleAndClock();
+  restarts();
   printf("cleansched: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

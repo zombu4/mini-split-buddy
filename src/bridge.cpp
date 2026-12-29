@@ -8,10 +8,10 @@
 #include "config.h"
 #include "protodetect.h"
 #include "proto/registry.h"
-#include <ESP8266WiFi.h>
+#include "hal/net.h"
 
-static WiFiServer *server = nullptr;
-static WiFiClient client;
+static hal::net::TcpServer *server = nullptr;
+static hal::net::TcpClient client;
 static uint32_t toAc = 0, fromAc = 0, dropped = 0;
 // Bytes of the unit on their way to the client. The size of the hardware UART's receive buffer, 256 bytes (cores/
 // esp8266/HardwareSerial.cpp:41), so that one pass of a module's receive loop fits. It is emptied once per
@@ -23,9 +23,9 @@ static bool enginePaused = false;
 void bridgeBegin() {
   bridgeStop();
   if (!cfg.bridge_enabled) return;
-  server = new WiFiServer(cfg.bridge_port);
+  server = new hal::net::TcpServer(cfg.bridge_port);
   server->begin();
-  server->setNoDelay(true);
+  hal::net::setNoDelay(*server, true);
 }
 
 void bridgeStop() {
@@ -53,7 +53,7 @@ static const uint32_t WRITE_WAIT_MS = 50;
 // 529-539, ERR_MEM); the write then waits, at most WRITE_WAIT_MS without progress, and what was not taken stays here.
 static void flushToClient() {
   if (!outLen) return;
-  const int room = client.availableForWrite();  // WiFiClient.cpp:203-206
+  const int room = hal::net::availableForWrite(client);  // WiFiClient.cpp:203-206
   if (room <= 0) return;
   const size_t n = static_cast<size_t>(room) < outLen ? static_cast<size_t>(room) : outLen;
   const size_t sent = client.write(outBuf, n);
@@ -73,14 +73,14 @@ void bridgeForward(uint8_t b) {
 
 void bridgeLoop() {
   if (!server) return;
-  if (server->hasClient()) {
-    WiFiClient incoming = server->accept();
+  if (hal::net::hasClient(*server)) {
+    hal::net::TcpClient incoming = hal::net::accept(*server);
     if (client && client.connected()) {
       incoming.print(F("ERR busy\r\n"));  // one client at a time
       incoming.stop();
     } else {
       client = incoming;
-      client.setNoDelay(true);
+      hal::net::setNoDelay(client, true);
       client.setTimeout(WRITE_WAIT_MS);  // Stream::setTimeout, see flushToClient()
       dropped += outLen;  // left over from the client before
       outLen = 0;
@@ -114,7 +114,7 @@ void bridgeLoop() {
 
 bool bridgeEnginePaused() { return enginePaused; }
 bool bridgeClientConnected() { return client && client.connected(); }
-String bridgeClientIp() { return bridgeClientConnected() ? client.remoteIP().toString() : String(); }
+String bridgeClientIp() { return bridgeClientConnected() ? hal::net::peerText(client) : String(); }
 uint32_t bridgeBytesToAc() { return toAc; }
 uint32_t bridgeBytesFromAc() { return fromAc; }
 uint32_t bridgeBytesDropped() { return dropped; }
