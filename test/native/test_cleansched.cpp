@@ -35,7 +35,7 @@ class Fake : public AcProtocol {
   void loop() override {}
   bool linkUp() const override { return link; }
   bool busy() const override { return false; }
-  uint32_t failedKeys() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
   void numbered(uint16_t) override {}
   uint16_t unfinished() const override { return 0; }
   const ClimateState &state() const override { return st; }
@@ -46,6 +46,8 @@ class Fake : public AcProtocol {
   int8_t cleaningNow = -1;
   int16_t remote = -1;
   int applies = 0, restoresSent = 0;
+  uint8_t more[3] = {};  // data[8..10] of the snapshot this unit gives
+  uint8_t got[3] = {};   // and of the one it was given back
   bool offWorks = true, restoreWorks = true, runsAfterStart = true;
   bool restoreSupported() const override { return restores; }
   bool cleanNeedsOff() const override { return needsOff; }
@@ -57,10 +59,12 @@ class Fake : public AcProtocol {
     out = RestoreSnap{};
     out.proto = PROTO_AUX;
     out.mode = static_cast<int8_t>(st.mode);
+    memcpy(out.data + 8, more, sizeof(more));
     return true;
   }
   bool restoreApply(const RestoreSnap &s, String &) override {
     restoresSent++;
+    memcpy(got, s.data + 8, sizeof(got));
     if (restoreWorks) st.mode = static_cast<ClMode>(s.mode);
     return true;
   }
@@ -540,6 +544,20 @@ static void onAtSlotIsRestored() {
   expect(r.p.restoresSent == 1 && r.p.starts == 1, "once only");
 }
 
+// The snapshot bytes of the further Midea controls (midea-props-design.md 25.3) are kept with the record as they are.
+static void snapshotBytesAreKept() {
+  Rig r(true);
+  r.p.more[0] = 0;
+  r.p.more[1] = 50;
+  r.p.more[2] = 0x6F;
+  r.begin();
+  r.go(31 * 60);
+  r.end();
+  r.go(5);
+  expect(r.p.restoresSent == 1 && r.p.got[0] == 0 && r.p.got[1] == 50 && r.p.got[2] == 0x6F,
+         "data[8..10] come back unchanged");
+}
+
 static void offAtSlotStaysOff() {
   Rig r(true);
   r.p.st.mode = CL_OFF;
@@ -970,6 +988,7 @@ int main() {
   slotPushedPastMidnight();
   zone("UTC0");
   onAtSlotIsRestored();
+  snapshotBytesAreKept();
   offAtSlotStaysOff();
   offFirstAndSettle();
   alreadyCleaningIsSkipped();

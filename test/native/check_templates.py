@@ -17,6 +17,9 @@ PATH = re.compile(r"value_json((?:\.\w+)+)")
 # What a value of the state document may be, beside a key of the template's own dictionary.
 VALUES = [0, 50, 200, "0", "7", "x", True, False, "cool", None]
 MISSING = object()
+# The unit codes are a list of numbers or null, and the key is absent without codes; what the template then reads.
+CODES_PATH = ".climate.unit_codes"
+CODES = [(None, "None"), ([], "none"), ([0], "0"), ([42, 49], "42, 49"), (MISSING, "None")]
 # The values the firmware writes into fields that are always text (cleansched.cpp cleanResultName, cleanRestoreName).
 TEXT_FIELDS = {
     ".self_clean_schedule.last_result": ["none", "start sent", "skipped: unit running"],
@@ -55,6 +58,10 @@ def cases(payload):
                 # A state document of a build without the restore field.
                 yield key, text, {"value_json": {"self_clean_schedule": {"last_result": "none"}}}
                 continue
+            if paths and all(p == CODES_PATH for p in paths):
+                for value, _ in CODES:
+                    yield key, text, {"value_json": state(paths, value)}
+                continue
             for value in VALUES + [MISSING]:
                 yield key, text, {"value_json": state(paths, value)}
         elif "[value]" in text:  # a select's command: the entity's own options
@@ -91,6 +98,12 @@ def main():
                 failures += 1
                 continue
             rendered.append({"topic": topic, "template": template, "vars": variables, "python": out})
+            if CODES_PATH + " " in template:
+                codes = variables["value_json"].get("climate", {}).get("unit_codes", MISSING)
+                want = next(w for v, w in CODES if v is codes or v == codes)
+                if out != want:
+                    print("FAIL: %s: %r gave %r, not %r" % (topic, variables, out, want))
+                    failures += 1
             if "/number/" in topic and key == "val_tpl":
                 v = variables["value_json"]["climate"]["extras"]
                 value = next(iter(v.values()), 0)

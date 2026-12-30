@@ -101,6 +101,9 @@ class TclProtocol : public AcProtocol {
     clearPending();
     failed_ = replaced_ = 0;
     sentKeys_ = 0;
+#ifdef MSB_TELEMETRY
+    codesKnown_ = false;
+#endif
     st_ = TclSettings{};
     display_ = true;            // TCLAC packages/core.yaml:158-164: display on by default
     neutral_ = ClimateState{};
@@ -170,9 +173,16 @@ class TclProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+#ifdef MSB_TELEMETRY
+  bool unitCodes(UnitCodes &out) const override {
+    out.known = codesKnown_;
+    memcpy(out.bits, codes_, sizeof(codes_));
+    return true;
+  }
+#endif
   bool busy() const override { return hasPending() || setOnWire_; }
-  uint32_t failedKeys() const override { return failed_; }
-  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  KeyMask failedKeys() const override { return failed_; }
+  KeyMask replacedKeys() const override { return replaced_ & failed_; }
   void numbered(uint16_t seq) override {
     if (hasPending() && !queuedSeq_) queuedSeq_ = seq;
   }
@@ -409,6 +419,9 @@ class TclProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+#ifdef MSB_TELEMETRY
+    codesKnown_ = false;  // read again with the next status
+#endif
     dropKeys();
     clearPending();
     if (setOnWire_) waiting_ = false;
@@ -583,7 +596,12 @@ class TclProtocol : public AcProtocol {
     lastFrameMs_ = now;
     TclSettings s;
     float room, outdoor;
+#ifdef MSB_TELEMETRY
+    if (!tclParseStatus(rx_, rxLen_, s, room, outdoor, codes_)) return;
+    codesKnown_ = true;
+#else
     if (!tclParseStatus(rx_, rxLen_, s, room, outdoor)) return;
+#endif
     st_ = s;
     if (s.power) display_ = s.display;
     statusKnown_ = true;
@@ -616,6 +634,10 @@ class TclProtocol : public AcProtocol {
   bool statusKnown_ = false;  // a status since begin()
   TclSettings st_ = {};
   bool display_ = true;     // the display bit of the last status of a running unit
+#ifdef MSB_TELEMETRY
+  uint8_t codes_[sizeof(UnitCodes::bits)] = {};  // the code flags of the last status
+  bool codesKnown_ = false;                      // a status since the link was last dropped or begin()
+#endif
   Pending pending_ = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   uint32_t failed_ = 0;      // failedKeys()
   uint32_t replaced_ = 0;    // replacedKeys()

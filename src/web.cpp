@@ -526,12 +526,29 @@ static void settingsRecord(Config &c) {
   if (gBootMode != BOOT_SAFE_DEFAULTS || !configReadStored(c)) c = cfg;
 }
 
+#ifdef MSB_ONLINE_UPDATE
+// The stored record when its web login is the one in force: the compiled defaults of six crash resets are running (the
+// ESP8266's have no login) and the stored settings have one. Empty otherwise: the login of cfg is in force.
+static std::unique_ptr<Config> storedLogin() {
+  std::unique_ptr<Config> s;
+  if (gBootMode != BOOT_SAFE_DEFAULTS) return s;
+  s.reset(new Config);
+  if (!configReadStored(*s) || !s->web_user[0]) s.reset();
+  return s;
+}
+#endif
+
 // The stored settings stay behind their own web login when the compiled defaults (no login) are running.
 static bool settingsAuthOk() {
   if (!originOk()) return false;
   if (gBootMode == BOOT_SAFE_DEFAULTS) {
+#ifdef MSB_ONLINE_UPDATE
+    const std::unique_ptr<Config> s = storedLogin();
+    if (s) {
+#else
     std::unique_ptr<Config> s(new Config);
     if (configReadStored(*s) && s->web_user[0]) {
+#endif
       if (server.authenticate(s->web_user, s->web_pass)) return true;
       // The third argument is the body of the 401 answer (ESP8266WebServer-impl.h:215-230); the browser shows it
       // when the login prompt is cancelled.
@@ -650,6 +667,19 @@ static void handleApiConfigGet() {
 
 // ---------------------------------------------------------------- firmware update
 // The checks and the flash writes are in upload.cpp; here the request is checked.
+
+#ifdef MSB_ONLINE_UPDATE
+// The update and signing requests also need a Host that names the dongle (apiHostAllowed): to the browser, a page of
+// another site whose own name is re-pointed at the dongle is not another origin, and where no login is set it would
+// need none.
+static String hostRefusal() {
+  return F("open this page by the dongle's IP address or its name.local");
+}
+static bool hostAllowed() {
+  return apiHostAllowed(server.header("Host").c_str(), cfg.hostname);
+}
+#endif
+
 static void handleUpdateUpload() {
   hal::http::Upload &u = server.upload();
 #ifdef MSB_ONLINE_UPDATE
@@ -664,11 +694,17 @@ static void handleUpdateUpload() {
       uploadDeny(F("cross-origin request refused"));
       return;
     }
-    if (const char *why = hal::ota_policy::uploadRefusal(cfg)) {
-      uploadDeny(why);
+#ifdef MSB_ONLINE_UPDATE
+    if (!hostAllowed()) {
+      uploadDeny(hostRefusal());
       return;
     }
-    if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
+    const std::unique_ptr<Config> stored = storedLogin();
+    const Config &login = stored ? *stored : cfg;
+#else
+    const Config &login = cfg;
+#endif
+    if (login.web_user[0] && !server.authenticate(login.web_user, login.web_pass)) {
       uploadDeny(F("not authorized"));
       return;
     }
@@ -712,7 +748,17 @@ static void handleUpdateDone() {
     sendResult(403, false, "error", F("cross-origin request refused"));
     return;
   }
-  if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
+#ifdef MSB_ONLINE_UPDATE
+  if (!hostAllowed()) {
+    sendResult(403, false, "error", hostRefusal());
+    return;
+  }
+  const std::unique_ptr<Config> stored = storedLogin();
+  const Config &login = stored ? *stored : cfg;
+#else
+  const Config &login = cfg;
+#endif
+  if (login.web_user[0] && !server.authenticate(login.web_user, login.web_pass)) {
     server.requestAuthentication();
     return;
   }
@@ -749,39 +795,37 @@ static void handleUpdateDone() {
 
 #ifdef MSB_ONLINE_UPDATE
 // ---------------------------------------------------------------- online update
-// A web login is set: in safe mode with defaults the stored one, which settingsAuthOk() has then asked for.
-static bool loginSet() {
-  if (gBootMode != BOOT_SAFE_DEFAULTS) return cfg.web_user[0];
-  std::unique_ptr<Config> stored(new Config);
-  return configReadStored(*stored) && stored->web_user[0];
-}
-
 static void answerOnline(int status, const char *why) {
   if (status == 200) sendResult(200, true, "", String());
   else sendResult(status, false, "error", why);
 }
 
+// The requests of the online update and of the signature switch: a Host that names the dongle, then the login, if one is
+// set. False after answering.
+static bool onlineRequestOk() {
+  if (!hostAllowed()) {
+    sendResult(403, false, "error", hostRefusal());
+    return false;
+  }
+  return settingsAuthOk();
+}
+
 static void handleOnlineCheck() {
-  if (!settingsAuthOk()) return;
+  if (!onlineRequestOk()) return;
   const char *why = nullptr;
   const int status = onlineCheck(why);
   answerOnline(status, why);
 }
 
 static void handleOnlineInstall() {
-  if (!settingsAuthOk()) return;
-  // Without a web login any client of the network could replace the firmware.
-  if (!loginSet()) {
-    answerOnline(409, "set a web login first");
-    return;
-  }
+  if (!onlineRequestOk()) return;
   const char *why = nullptr;
   const int status = onlineInstall(server.arg(F("version")).c_str(), why);
   answerOnline(status, why);
 }
 
 static void handleOnlineOptions() {
-  if (!settingsAuthOk()) return;
+  if (!onlineRequestOk()) return;
   int daily = -1, offerPre = -1;
   if (server.hasArg(F("daily"))) daily = parseBool(server.arg(F("daily")));
   if (server.hasArg(F("prerelease"))) offerPre = parseBool(server.arg(F("prerelease")));
@@ -794,13 +838,9 @@ static void handleOnlineOptions() {
   answerOnline(status, why);
 }
 
-// "Require signed firmware" (signing.h). Switching it off is for a logged-in user only, so it needs a set web login.
+// "Require signed firmware" (signing.h). Switching it off takes a power-on between the request and its confirmation.
 static void handleOnlineSigningStep(int (*step)(const char *&)) {
-  if (!settingsAuthOk() || onlineRefuses()) return;
-  if (!loginSet()) {
-    answerOnline(409, "set a web login first");
-    return;
-  }
+  if (!onlineRequestOk() || onlineRefuses()) return;
   const char *why = nullptr;
   const int status = step(why);
   answerOnline(status, why);
@@ -808,7 +848,7 @@ static void handleOnlineSigningStep(int (*step)(const char *&)) {
 static void handleOnlineSigningOff() { handleOnlineSigningStep(signingRequestOff); }
 static void handleOnlineSigningConfirm() { handleOnlineSigningStep(signingConfirmOff); }
 static void handleOnlineSigningOn() {
-  if (!settingsAuthOk() || onlineRefuses()) return;
+  if (!onlineRequestOk() || onlineRefuses()) return;
   const char *why = nullptr;
   const int status = signingRequireOn(why);
   answerOnline(status, why);

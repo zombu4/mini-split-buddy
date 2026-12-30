@@ -6,7 +6,7 @@
 
 static AcProtocol *table[PROTO_TCL + 1];  // indexed by ProtoId; entry PROTO_NONE stays empty
 static AcProtocol *active = nullptr;
-static uint32_t dropped = 0, droppedReplaced = 0;  // protoDroppedKeys()
+static KeyMask dropped = 0, droppedReplaced = 0;  // protoDroppedKeys()
 
 void protoRegister(AcProtocol &p) {
   ProtoId id = p.id();
@@ -18,8 +18,8 @@ AcProtocol *protoById(ProtoId id) { return id <= PROTO_TCL ? table[id] : nullptr
 
 AcProtocol *protoActive() { return active; }
 
-uint32_t protoDroppedKeys(uint32_t *replaced) {
-  const uint32_t keys = dropped;
+KeyMask protoDroppedKeys(KeyMask *replaced) {
+  const KeyMask keys = dropped;
   if (replaced) *replaced = droppedReplaced;
   dropped = droppedReplaced = 0;
   return keys;
@@ -29,7 +29,7 @@ void protoActivate(ProtoId id) {
   // The old module stops first: the line settings are about to change under it.
   if (active) {
     active->end();
-    const uint32_t failed = active->failedKeys();
+    const KeyMask failed = active->failedKeys();
     dropped |= failed;
     droppedReplaced = (droppedReplaced & ~failed) | active->replacedKeys();
     active = nullptr;

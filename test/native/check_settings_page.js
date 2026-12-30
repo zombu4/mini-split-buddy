@@ -463,8 +463,32 @@ async function restoreChecks() {
   expect(said(page.fixed.msg).indexOf("Not restored: MQTT broker host required") === 0, "the refusal is shown");
 }
 
+// "Unit holds its own temperature in AUTO" is in the description of the builds with telemetry only (test_settings.cpp).
+async function autoOwnChecks() {
+  const field = JSON.parse(description).fields.find((f) => f.name === "aux_auto_own");
+  const backup = () => config({ protocol: "1", aux_auto_own: 0 });
+  if (!field) {
+    const page = await open(config({ protocol: "1" }), { saved: true, reboot: false });
+    await page.restore(Object.assign(config({ protocol: "1" }), { aux_auto_own: 0 }));
+    expect(said(page.fixed.actmsg).indexOf("does not know: aux_auto_own") >= 0 && page.posts.length === 0,
+      "without the setting a backup that names it is refused");
+    return;
+  }
+  expect(field.type === "bool" && field.group === "aux", "a switch of the AUX section");
+  let page = await open(config({ protocol: "1", aux_auto_own: 1 }), { saved: true, reboot: false });
+  expect(page.el("aux_auto_own").checked && !page.byId("g-aux").hidden, "the switch shows on");
+  page.set("aux_auto_own", false);
+  expect(same(await page.save(), { aux_auto_own: "0" }), "switching it off is posted");
+  page = await open(config({ protocol: "1", aux_auto_own: 1 }), { saved: true, reboot: false });
+  await page.restore(backup());
+  expect(said(page.fixed.confirm).indexOf(field.label + ": On \u2192 Off") >= 0, "restore: On to Off");
+  await page.click("confirmyes");
+  expect(page.posts.length === 1 && JSON.parse(page.posts[0]).aux_auto_own === "0", "restore: off is sent");
+}
+
 async function main() {
   await saveChecks();
+  await autoOwnChecks();
   await resultChecks();
   await lostChecks();
   await addressChecks();

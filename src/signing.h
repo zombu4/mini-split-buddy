@@ -1,7 +1,9 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // signing.h - the setting "Require signed firmware" of the signed builds (design 23.12). It is on unless the record of
 // onlineprefs.h says otherwise. While it is off, web upload and ArduinoOTA take unsigned files and older
-// versions; the format and slot checks still apply. An online download is signed, and newer, whatever it says. A web login alone cannot switch it off:
+// versions; the format and slot checks still apply. An online download is signed, and newer, whatever it says. The
+// network alone cannot switch it off without a power-on; without a web login, any power-on within 10 minutes of a
+// request counts:
 //   1. signingRequestOff()                                        stores a request with the time of day,
 //   2. a start by power-on within 10 minutes of the request       (the plug pulled and put back),
 //   3. signingConfirmOff() within 10 minutes after that start.

@@ -27,7 +27,7 @@ enum { HTTP_GET, HTTP_POST };
 enum { BASIC_AUTH };
 #define FACTORY_FORM_HTML ""
 struct Server {
-  std::string origin, host = "dongle", user, pass, body;
+  std::string origin, host = "192.0.2.5", user, pass, body;
   int status = 0;
   int method() { return HTTP_POST; }
   String header(const char *name) { return String((std::string(name) == "Origin" ? origin : host).c_str()); }
@@ -75,7 +75,7 @@ static void pass(uint32_t ms) {
   }
 }
 
-// A dongle with a web login, signed firmware required, its clock set.
+// A dongle with a web login, signed firmware required, its clock set, addressed by its IP address.
 static void fresh() {
   blank();
   flashing = active = false;
@@ -87,6 +87,7 @@ static void fresh() {
   server.user = "me";
   server.pass = "secret";
   server.origin = "";
+  server.host = "192.0.2.5";
   fakeWall = NOON;
   reset(REASON_SOFT_RESTART);
 }
@@ -200,8 +201,33 @@ int main() {
   // Who may ask.
   fresh();
   cfg.web_user[0] = cfg.web_pass[0] = 0;
-  expect(off() == 409 && says("set a web login first") && !waiting(), "no web login: no request");
-  expect(confirm() == 409 && says("set a web login first"), "nor a confirmation");
+  server.user = server.pass = "";
+  expect(off() == 200 && waiting(), "no web login: the request is taken");
+  powerCycle();
+  expect(confirm() == 200 && !signingRequired(), "and the confirmation after the plug");
+  expect(on() == 200 && signingRequired(), "and switching on");
+  // A Host that does not name the dongle, with an Origin that matches it: refused with and without a login.
+  for (const char *user : {"", "me"}) {
+    fresh();
+    strcpy(cfg.web_user, user);
+    strcpy(cfg.web_pass, *user ? "secret" : "");
+    server.host = "attacker.example";
+    server.origin = "http://attacker.example";
+    expect(off() == 403 && says("name.local") && !waiting(), "a request with a foreign Host");
+    server.host = "192.0.2.5";
+    server.origin = "";
+    off();
+    powerCycle();
+    server.host = "attacker.example";
+    server.origin = "http://attacker.example";
+    expect(confirm() == 403 && signingRequired(), "a confirmation with a foreign Host");
+    server.host = "192.0.2.5";
+    server.origin = "";
+    expect(confirm() == 200 && !signingRequired(), "the dongle's address");
+    server.host = "attacker.example";
+    expect(on() == 403 && !signingRequired(), "switching on with a foreign Host");
+    server.host = "192.0.2.5";
+  }
   fresh();
   server.pass = "wrong";
   expect(off() == 401 && !waiting(), "not logged in");
@@ -214,7 +240,7 @@ int main() {
   server.origin = "http://elsewhere";
   expect(confirm() == 403 && signingRequired(), "a confirmation from another site's page");
   expect(off() == 403, "a request from another site's page");
-  server.origin = "http://dongle";
+  server.origin = "http://192.0.2.5";
   expect(confirm() == 200 && !signingRequired(), "from the dongle's own page");
   server.origin = "http://elsewhere";
   expect(on() == 403 && !signingRequired(), "switching on from another site's page");

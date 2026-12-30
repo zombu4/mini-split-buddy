@@ -6,7 +6,8 @@
 //   POST /update                         (multipart, field "firmware"; see imagecheck.h) answers JSON
 //   POST /reboot  /safemode  /factory    answer JSON
 //   POST /update/check  /update/online?version=  /update/options?daily=&prerelease=   signed builds (online.h)
-// A POST with an Origin header that does not match Host is answered with 403.
+// A POST with an Origin header that does not match Host is answered with 403; on the signed builds so is one of
+// /update... whose Host does not name the dongle (apiHostAllowed, api_core.h).
 //   GET  /api/state        JSON state            POST /api/cmd   key=value pairs (see apiKeyCommand in apiv1.h)
 //   GET  /api/config       JSON settings, passwords omitted;  POST /api/config  the changed fields
 //   GET  /api/v1/settings  description of the settings (settings.h)

@@ -68,7 +68,7 @@ CleanScheduler &cleanScheduler() { static CleanScheduler s; return s; }
 std::string CleanScheduler::json(const Config &, time_t, const AcProtocol *) const { return "{}"; }
 
 // The longest "climate": every setting failed, replaced and numbered, and the longest extras a module builds (their
-// buffers hold 384 characters).
+// longest buffer, Midea's, holds 512 characters).
 static const std::string &longestClimate() {
   static std::string j;
   if (j.empty()) {
@@ -82,9 +82,12 @@ static const std::string &longestClimate() {
     st.errorKnown = true;
     uint16_t seq[AK_COUNT];
     for (uint16_t &n : seq) n = 65535;
-    const std::string extras = "{\"last_error\":\"" + std::string(383 - 17, 'x') + "\"}";
-    const uint32_t all = 0xFFFFFFFFu >> (32 - AK_COUNT);
-    j = apiClimateJson("Haier", true, &st, extras, 65535, all, seq, all);
+    const std::string extras = "{\"last_error\":\"" + std::string(511 - 17, 'x') + "\"}";
+    const KeyMask all = ~static_cast<KeyMask>(0) >> (8 * sizeof(KeyMask) - AK_COUNT);
+    UnitCodes codes;  // every code a protocol could hold
+    codes.known = true;
+    memset(codes.bits, 0xFF, sizeof(codes.bits));
+    j = apiClimateJson("Haier", true, &st, extras, 65535, all, seq, all, &codes);
   }
   return j;
 }
@@ -107,7 +110,7 @@ struct Named : AcProtocol {
   bool busy() const override { return false; }
   void numbered(uint16_t) override {}
   uint16_t unfinished() const override { return 0; }
-  uint32_t failedKeys() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
   const ClimateState &state() const override { return neutral; }
   uint32_t caps() const override { return 0; }
   void targetRange(ClMode, float &, float &) const override {}
@@ -320,6 +323,7 @@ int main(int argc, char **argv) {
   expect(doc.s.find(climate) != std::string::npos, "state: the longest climate document is whole");
   expect(doc.s.size() > 2 && doc.s.compare(doc.s.size() - 2, 2, "}}") == 0, "state: ends with the statistics");
   expect(longestClimate().find("\"replaced_keys\":[\"target\",") != std::string::npos, "state: replaced_keys is in it");
+  expect(longestClimate().find(",86,87],") != std::string::npos, "state: every unit code is in it");
   if (argc > 1) {
     FILE *f = fopen(argv[1], "w");
     expect(f && fputs(doc.c_str(), f) >= 0 && !fclose(f), "state: written for the parser");

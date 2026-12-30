@@ -40,8 +40,8 @@ FailedKeys failedSettings;  // "error_seq", and what stopped modules had failed
 // Takes note of what has failed by now; before every command is applied and on every pass of apiLoop().
 void observeFailures() {
   const AcProtocol *p = protoActive();
-  uint32_t droppedReplaced;
-  const uint32_t dropped = protoDroppedKeys(&droppedReplaced);
+  KeyMask droppedReplaced;
+  const KeyMask dropped = protoDroppedKeys(&droppedReplaced);
   failedSettings.observe(dropped, p ? p->failedKeys() : 0, commandSeq.done, droppedReplaced);
 }
 
@@ -253,7 +253,7 @@ void handleCommand() {
   }
   noteUserCommand(fields, status == 200 || applied.length());
   finish(status, err);
-  const uint32_t keys = apiKeysOf(fields);
+  const KeyMask keys = apiKeysOf(fields);
   if (status == 200) {
     const uint16_t n = commandSeq.take();
     p->numbered(n);
@@ -307,13 +307,21 @@ String climateJson() {
   const AcProtocol *p = apiProtocol();
   // Also while a detection runs: what it dropped stays named.
   const AcProtocol *a = protoActive();
-  const uint32_t live = a ? a->failedKeys() : 0;
-  const uint32_t failed = failedSettings.carried | live;
+  const KeyMask live = a ? a->failedKeys() : 0;
+  const KeyMask failed = failedSettings.carried | live;
   String x;
   if (p) p->extrasJson(x);
+#ifdef MSB_TELEMETRY
+  UnitCodes codes{};
+  const bool hasCodes = p && p->unitCodes(codes);
+#endif
   return String(apiClimateJson(p ? p->name() : nullptr, p && p->linkUp(), p ? &p->state() : nullptr, x.c_str(),
                                commandSeq.done, failed, failedSettings.seq,
-                               failedSettings.replaced(live, a ? a->replacedKeys() : 0)).c_str());
+                               failedSettings.replaced(live, a ? a->replacedKeys() : 0)
+#ifdef MSB_TELEMETRY
+                               , hasCodes ? &codes : nullptr
+#endif
+                               ).c_str());
 }
 
 namespace {

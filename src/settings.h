@@ -12,7 +12,11 @@
 // F_PROTO is the manual protocol choice (cfg.protocol with cfg.proto_detected), F_HAIER the Haier command set,
 // F_WEEKDAY a day of the week (0 = Sunday), F_TZ a POSIX time zone rule (tzrule.h).
 enum FieldType : uint8_t { F_STR, F_PASS, F_BOOL, F_U8, F_I8PIN, F_U16, F_U32, F_IP, F_UARTMODE, F_HLOFF,
-                           F_PROTO, F_HAIER, F_WEEKDAY, F_TZ };
+                           F_PROTO, F_HAIER, F_WEEKDAY, F_TZ,
+#ifdef MSB_TELEMETRY
+                           F_AUTOOWN,  // a switch over Config::aux_auto_mark (auxAutoOwn())
+#endif
+};
 
 // The sections of the settings page, in the order they are shown.
 enum SettingsGroup : uint8_t { G_WIFI, G_NET, G_AP, G_UNIT, G_AUX, G_MQTT, G_BRIDGE, G_CLEAN, G_TIME, G_SEC, G_PINS,

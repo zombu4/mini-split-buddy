@@ -755,6 +755,92 @@ static void testPairs() {
   tclProtocol().end();
 }
 
+#ifdef MSB_TELEMETRY
+// A status frame of payload length len, all zero but the given bytes (frame index, value).
+static std::vector<uint8_t> codeFrame(uint8_t len, const std::vector<std::pair<int, int>> &set) {
+  std::vector<uint8_t> f(len + 6, 0);
+  f[0] = 0xBB;
+  f[1] = 0x01;
+  f[3] = 0x04;
+  f[4] = len;
+  for (const auto &b : set) f[b.first] = (uint8_t)b.second;
+  f.back() = tclXor(f.data(), f.size() - 1);
+  return f;
+}
+
+// The code numbers of a frame, ascending, as "1,42"; "?" if it is no status frame.
+static std::string codesOf(const std::vector<uint8_t> &f) {
+  TclSettings s;
+  float room, outdoor;
+  uint8_t bits[11];
+  memset(bits, 0xA5, sizeof(bits));
+  if (!tclParseStatus(f.data(), f.size(), s, room, outdoor, bits)) return "?";
+  std::string out;
+  for (int n = 0; n < 88; n++)
+    if (bits[n / 8] >> (n % 8) & 1) out += (out.empty() ? "" : ",") + std::to_string(n);
+  return out;
+}
+
+static void testUnitCodes() {
+  // The table of errreg-research.md: the code of bits 0..7 of each byte, 0 = none.
+  static const struct { int at, code[8]; } TABLE[] = {
+      {16, {56, 57, 0, 1, 54, 55, 52, 53}},   {41, {1, 2, 3, 4, 5, 6, 7, 8}},
+      {42, {9, 10, 11, 12, 13, 14, 15, 16}},  {43, {17, 18, 19, 20, 21, 22, 23, 24}},
+      {44, {0, 0, 0, 0, 25, 0, 26, 78}},      {56, {27, 28, 29, 30, 31, 32, 33, 0}},
+      {57, {34, 35, 36, 37, 38, 39, 40, 0}},  {58, {41, 42, 43, 44, 45, 46, 47, 0}},
+      {59, {48, 49, 50, 51, 64, 0, 0, 0}},    {65, {0, 0, 0, 0, 0, 0, 80, 0}},
+      {66, {0, 0, 0, 0, 0, 0, 79, 0}}};
+  for (const auto &t : TABLE)
+    for (int bit = 0; bit < 8; bit++) {
+      const std::string want = t.code[bit] ? std::to_string(t.code[bit]) : "";
+      expect(codesOf(codeFrame(0x3E, {{t.at, 1 << bit}})) == want, "codes: every bit of the table");
+    }
+  expect(codesOf(codeFrame(0x3E, {})) == "", "codes: none");
+  for (int at = 56; at <= 59; at++)
+    expect(codesOf(codeFrame(0x3E, {{at, 0x81}})) == "", "codes: bit 7 suppresses the byte");
+  expect(codesOf(codeFrame(0x3E, {{16, 0x80}, {44, 0x80}})) == "53,78", "codes: bit 7 of the other bytes is a code");
+  // A byte at or past the checksum is not read: whatever lies behind a short frame in the receive buffer is left alone.
+  for (uint8_t len : {0x37, 0x3B}) {
+    std::vector<uint8_t> f = codeFrame(len, {{59, 0x01}});
+    const size_t n = f.size();
+    f.resize(TCL_FRAME_MAX, 0x7F);
+    TclSettings s;
+    float room, outdoor;
+    uint8_t bits[11];
+    expect(tclParseStatus(f.data(), n, s, room, outdoor, bits) && bits[6] == 0x01 && !bits[9] && !bits[10],
+           "codes: the short lengths end before bytes 65 and 66");
+  }
+  expect(codesOf(codeFrame(0x3E, {{65, 0x40}, {66, 0x40}})) == "79,80", "codes: LEN 0x3E has bytes 65 and 66");
+  expect(codesOf(codeFrame(0x3E, {{16, 0x08}, {41, 0x01}})) == "1", "codes: code 1 once");
+  expect(codesOf(codeFrame(0x37, {{59, 0x02}, {58, 0x02}})) == "42,49", "codes: several, ascending");
+
+  AcProtocol &p = tclProtocol();
+  UnitCodes u{};
+  p.end();
+  fromAc.clear();
+  p.setListenOnly(false);
+  p.begin();
+  expect(p.unitCodes(u) && !u.known, "codes: not known before a status");
+  restart(HEAT24);
+  expect(p.unitCodes(u) && u.known && p.state().error == 0 && !p.state().errorKnown,
+         "codes: known with a status, no error code");
+  for (uint8_t b : codeFrame(0x37, {{58, 0x02}})) fromAc.push_back(b);
+  run();
+  expect(p.unitCodes(u) && u.known && u.bits[5] == 0x04, "codes: of the latest status");
+  after(60000);
+  expect(!p.linkUp() && p.unitCodes(u) && !u.known, "codes: unknown with the link lost");
+  restart(HEAT24);
+  p.end();
+  expect(p.unitCodes(u) && !u.known, "codes: unknown after end()");
+  restart(HEAT24);
+  p.begin();
+  expect(p.unitCodes(u) && !u.known, "codes: unknown after begin()");
+  restart(HEAT24);
+  tplDumpModule(p);
+  p.end();
+}
+#endif
+
 int main() {
   testDropped();
   testFrames();
@@ -765,6 +851,9 @@ int main() {
   testCommandKeys();
   testStream();
   testPairs();
+#ifdef MSB_TELEMETRY
+  testUnitCodes();
+#endif
   printf("tcl: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

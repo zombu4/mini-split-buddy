@@ -230,6 +230,10 @@ const KnownText KNOWN_EXTRAS[] PROGMEM = {
     {"vertical_swing_range", "Vertical swing range"},          {"horizontal_swing_range", "Horizontal swing range"},
     {"breeze_away", "Keep air off people"},                            {"ionizer", "Ionizer"},
     {"swing_angle_v", "Vertical swing angle"},                 {"swing_angle_h", "Horizontal swing angle"},
+#ifdef MSB_TELEMETRY
+    {"fresh_air", "Fresh air"},   {"jet_cool", "Jet cool"},    {"outdoor_silent", "Quiet outdoor unit"},
+    {"ieco", "iECO"},             {"gear", "Gear"},
+#endif
 };
 
 // Entities published under abbreviated keys by earlier builds of this firmware. Their retained config messages stay
@@ -330,6 +334,21 @@ struct Builder {
                        "{{ value_json.self_clean_schedule.last_result }}{% if r != 'none' %}, {{ r }}{% endif %}")) +
             "}");
   }
+
+#ifdef MSB_TELEMETRY
+  // The unit's code numbers as text, "none" where it has none: no error, alarm or problem entity. The template keeps a
+  // value that is not known unknown.
+  void unitCodes() const {
+    if (!wanted()) return;
+    const std::string object = d.id + "_unit_codes";
+    if (!d.unitCodes) { out(topic("sensor", object), ""); return; }
+    out(topic("sensor", object),
+        "{\"name\":\"Unit code\"" + common(object) + ",\"stat_t\":" + state() + ",\"val_tpl\":" +
+            jsonText(S("{% if value_json.climate.unit_codes %}{{ value_json.climate.unit_codes | join(', ') }}"
+                       "{% elif value_json.climate.unit_codes | string == '[]' %}none{% else %}{{ none }}{% endif %}")) +
+            "}");
+  }
+#endif
 
   // Turns the weekly self clean on and off; removed for a module that cannot start one.
   void cleanSwitch() const {
@@ -482,6 +501,55 @@ bool apiOriginAllowed(const char *origin, const char *host) {
   return !*p && !*host;
 }
 
+// ":" and at least one digit, up to the end.
+static bool isPort(const char *p) {
+  if (*p++ != ':' || !*p) return false;
+  while (isdigit(static_cast<unsigned char>(*p))) p++;
+  return !*p;
+}
+
+static bool sameLetters(const char *a, const char *b, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) return false;
+  return true;
+}
+
+// The n characters at p are four numbers of 0 to 255 with dots between them.
+static bool isIpv4(const char *p, size_t n) {
+  const char *end = p + n;
+  for (int part = 0; part < 4; part++) {
+    if (part && (p == end || *p++ != '.')) return false;
+    int value = 0, digits = 0;
+    for (; p != end && digits < 3 && isdigit(static_cast<unsigned char>(*p)); p++, digits++) value = value * 10 + *p - '0';
+    if (!digits || value > 255) return false;
+  }
+  return p == end;
+}
+
+// A page loaded from an address has that address as its origin, which apiOriginAllowed() compares: only a DNS name can
+// be re-pointed at the dongle. A name has no brackets, so what stands in them is only checked for the characters of an
+// IPv6 address.
+// The host name counts only without a dot: an older build could store a dotted one, which can be a public DNS name.
+bool apiHostAllowed(const char *host, const char *name) {
+  if (*host == '[') {
+    int colons = 0;
+    const char *p = host + 1;
+    for (; *p && *p != ']'; p++) {
+      if (*p == ':') colons++;
+      else if (*p != '.' && !isxdigit(static_cast<unsigned char>(*p))) return false;
+    }
+    return *p == ']' && colons >= 2 && (!p[1] || isPort(p + 1));
+  }
+  const char *colon = strchr(host, ':');
+  if (colon && !isPort(colon)) return false;
+  size_t n = colon ? static_cast<size_t>(colon - host) : strlen(host);
+  if (n && host[n - 1] == '.') n--;
+  if (isIpv4(host, n)) return true;
+  const size_t m = strlen(name);
+  if (!m || strchr(name, '.') || n < m || !sameLetters(host, name, m)) return false;
+  return n == m || (n == m + 6 && sameLetters(host + m, ".local", 6));
+}
+
 std::string apiEscape(const std::string &s) {
   std::string o;
   for (char c : s) {
@@ -567,7 +635,11 @@ static const char KEY_NAMES[] PROGMEM =
     "target\0mode\0fan\0swing\0power\0turbo\0mute\0sleep\0health\0clean\0display\0mildew\0fahrenheit\0power_limit\0"
     "power_limit_value\0vertical_louver\0horizontal_louver\0eco\0comfort\0beeper\0vertical_swing_range\0"
     "horizontal_swing_range\0fan_step\0quiet\0heat_10c\0lock_remote\0breeze_away\0ionizer\0freeze_protection\0"
-    "swing_angle_v\0swing_angle_h";
+    "swing_angle_v\0swing_angle_h"
+#ifdef MSB_TELEMETRY
+    "\0fresh_air\0jet_cool\0outdoor_silent\0ieco\0gear"
+#endif
+    ;
 
 // The name at `at` of a list of NUL ended names in flash into out; returns the place of the next one.
 static const char *keyName(const char *at, char (&out)[24]) {  // the longest name has 22 characters
@@ -576,7 +648,7 @@ static const char *keyName(const char *at, char (&out)[24]) {  // the longest na
 }
 
 // "cmd_seq" and, if any, "error_keys", "replaced_keys" and "error_seq", each with its leading comma.
-static std::string commandFields(uint16_t cmdSeq, uint32_t failed, const uint16_t *errorSeq, uint32_t replaced) {
+static std::string commandFields(uint16_t cmdSeq, KeyMask failed, const uint16_t *errorSeq, KeyMask replaced) {
   std::string j = ",\"cmd_seq\":" + std::to_string(cmdSeq);
   std::string numbers, gone;
   char one[40];
@@ -586,11 +658,11 @@ static std::string commandFields(uint16_t cmdSeq, uint32_t failed, const uint16_
   for (uint8_t i = 0; i < AK_COUNT; i++) {
     char name[24];
     at = keyName(at, name);
-    if (failed & (1u << i)) {
+    if (failed & (static_cast<KeyMask>(1) << i)) {
       snprintf_P(one, sizeof(one), PSTR("%c\"%s\""), before, name);
       j += one;
       before = ',';
-      if (replaced & (1u << i)) {
+      if (replaced & (static_cast<KeyMask>(1) << i)) {
         snprintf_P(one, sizeof(one), PSTR(",\"%s\""), name);
         gone += one;
       }
@@ -616,21 +688,21 @@ void CommandSeq::poll(const AcProtocol *p) {
   if (static_cast<int16_t>(to - done) > 0) done = to;
 }
 
-uint32_t apiKeysOf(const std::vector<JsonField> &fields) {
-  uint32_t keys = 0;
+KeyMask apiKeysOf(const std::vector<JsonField> &fields) {
+  KeyMask keys = 0;
   for (const JsonField &f : fields) {
     const char *k = apiCurrentKey(f.key.c_str());
     if (!strcmp_P(k, PSTR("temperature")) || !strcmp_P(k, PSTR("setpoint"))) keys |= keyBit(AK_TARGET);
     if (!strcmp_P(k, PSTR("horizontal_swing"))) keys |= keyBit(AK_SWING);  // the 1.0.2 name of the AUX engine's
     const char *at = KEY_NAMES;
     for (uint8_t i = 0; i < AK_COUNT; i++, at += strlen_P(at) + 1)
-      if (!strcmp_P(k, at)) keys |= 1u << i;
+      if (!strcmp_P(k, at)) keys |= static_cast<KeyMask>(1) << i;
   }
-  const uint32_t one = keyBit(AK_MODE) | keyBit(AK_POWER);
+  const KeyMask one = keyBit(AK_MODE) | keyBit(AK_POWER);
   return keys & one ? keys | one : keys;
 }
 
-void FailedKeys::observe(uint32_t dropped, uint32_t live, uint16_t done, uint32_t droppedReplaced) {
+void FailedKeys::observe(KeyMask dropped, KeyMask live, uint16_t done, KeyMask droppedReplaced) {
   carried |= dropped;
   carriedReplaced = (carriedReplaced & ~dropped) | droppedReplaced;
   live |= carried;
@@ -641,22 +713,45 @@ void FailedKeys::observe(uint32_t dropped, uint32_t live, uint16_t done, uint32_
   }
 }
 
-void FailedKeys::named(uint32_t keys, uint16_t n, bool accepted) {
+void FailedKeys::named(KeyMask keys, uint16_t n, bool accepted) {
   if (accepted) {
     carried &= ~keys;
     carriedReplaced &= ~keys;
   }
   for (uint8_t i = 0; i < AK_COUNT; i++) {
-    if (keys & (1u << i)) post[i] = n;
+    if (keys & (static_cast<KeyMask>(1) << i)) post[i] = n;
     // A number 256 or more behind is one no client waits for (docs/api.md, "cmd_seq").
     if (n && static_cast<uint16_t>(n - seq[i]) >= 256) seq[i] = 0;
     if (n && static_cast<uint16_t>(n - post[i]) >= 256) post[i] = 0;
   }
 }
 
+#ifdef MSB_TELEMETRY
+static void appendUnitCodes(std::string &j, const UnitCodes &u) {
+  j += S(",\"unit_codes\":");
+  if (!u.known) {
+    j += S("null");
+    return;
+  }
+  char sep = '[';
+  for (unsigned n = 0; n < 8 * sizeof(u.bits); n++) {
+    if (!(u.bits[n / 8] >> (n % 8) & 1)) continue;
+    j += sep;
+    j += std::to_string(n);
+    sep = ',';
+  }
+  if (sep == '[') j += sep;
+  j += ']';
+}
+#endif
+
 std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras,
-                           uint16_t cmdSeq, uint32_t failedKeys, const uint16_t *errorSeq,
-                           uint32_t replacedKeys) {
+                           uint16_t cmdSeq, KeyMask failedKeys, const uint16_t *errorSeq,
+                           KeyMask replacedKeys
+#ifdef MSB_TELEMETRY
+                           , const UnitCodes *codes
+#endif
+                           ) {
   static const char MEMBERS[] PROGMEM = "protocol\0link\0valid\0mode\0target\0fan\0swing\0room\0outdoor\0error";
   const unsigned NAMES = 1u << 0 | 1u << 3 | 1u << 5 | 1u << 6;  // the members that are quoted
   const bool on = protocol && st, v = on && st->valid;
@@ -687,6 +782,9 @@ std::string apiClimateJson(const char *protocol, bool link, const ClimateState *
     snprintf_P(one, sizeof(one), PSTR("%c\"%s\":%s%s%s"), i ? ',' : '{', name, q, values[i] ? values[i] : "null", q);
     j += one;
   }
+#ifdef MSB_TELEMETRY
+  if (on && codes) appendUnitCodes(j, *codes);
+#endif
   j += commandFields(cmdSeq, failedKeys, errorSeq, replacedKeys);
   j += S(",\"extras\":");
   j += !on || extras.empty() ? "{}" : extras.c_str();
@@ -717,7 +815,15 @@ std::string apiCapabilitiesJson(const AcProtocol *p, const std::vector<JsonField
     j += (first ? "" : ",") + jsonText(apiModeName(m)) + ":[" + number(lo) + "," + number(hi) + "]";
     first = false;
   }
-  j += "}}";
+  j += "}";
+#ifdef MSB_TELEMETRY
+  // The modes in which no set temperature is sent (targetFixed()); no key where there is none.
+  std::string fixed;
+  for (ClMode m : modesOf(caps))
+    if (m != CL_OFF && p->targetFixed(m)) fixed += (fixed.empty() ? "[" : ",") + jsonText(apiModeName(m));
+  if (!fixed.empty()) j += ",\"fixed_modes\":" + fixed + "]";
+#endif
+  j += "}";
   j += std::string(",\"outdoor_temperature\":") + boolText(caps & CAP_OUTDOOR);
   j += std::string(",\"self_clean\":") + boolText(caps & CAP_SELF_CLEAN);
   j += ",\"extras\":[";
@@ -878,6 +984,25 @@ size_t apiStreamSlot(const bool *used, const uint32_t *opened, size_t n) {
   return oldest;
 }
 
+#ifdef MSB_TELEMETRY
+std::string apiDiscoverySignature(const DiscoveryInfo &d) {
+  std::string sig = std::string(d.protocol) + ' ' + std::to_string(d.caps) + ' ' + number(d.targetMin) + ' ' +
+                    number(d.targetMax);
+  // Both Haier command sets have the name "Haier": without this a change between them would not publish again.
+  if (d.unitCodes) sig += S(" codes");
+  for (const JsonField &f : d.extras) {
+    // last_error comes and goes; its entity does not depend on it.
+    if (f.key == "last_error") continue;
+    sig += ' ';
+    sig += f.key;
+    // A setting that becomes available (AUX power limit, once the unit says it is an inverter) is announced then.
+    for (const auto &i : d.info)
+      if (i.first == f.key && !i.second.available) sig += '-';
+  }
+  return sig;
+}
+#endif
+
 size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_t first, size_t count) {
   if (d.extras.empty()) return 0;  // no status yet (see api_core.h)
   const Builder b{d, emit, ctx, first, count, 0};
@@ -887,6 +1012,9 @@ size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_
   b.sensor("ambient", "Ambient temperature", "climate.room", degC, true, true);
   b.sensor("t_outdoor", "Outdoor temperature", "climate.outdoor", degC, true, d.caps & CAP_OUTDOOR);
   b.sensor("error_byte", "Error byte", "climate.error", nullptr, false, true);
+#ifdef MSB_TELEMETRY
+  b.unitCodes();
+#endif
   // Entities of firmware 1.0.2 that only the AUX engine has values for.
   b.sensor("t_inbound", "Indoor coil temperature", "t_inbound", degC, true, d.auxSensors);
   b.sensor("t_outbound", "Outdoor coil temperature", "t_outbound", degC, true, d.auxSensors);

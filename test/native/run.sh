@@ -27,8 +27,9 @@
 # of src/web.cpp for both platforms (test_web_update.cpp).
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
-# The flag of env esp8266_4m (platformio.ini), for the tests of what only that build has. The regular build's side is
-# compiled by the transition, upload and ambz2 tests below, and its web documents are compared by state_compare.sh.
+# The flag of envs esp8266_4m and rtl8720cf (platformio.ini), for the tests of what those builds have. The regular
+# build's side is compiled by the transition and upload tests below, and its web documents are compared by
+# state_compare.sh.
 T=-DMSB_TELEMETRY
 S="$D/../../src"
 # BearSSL as the builds vendor it (third_party/bearssl), for the tests of what is signed and for the TLS client.
@@ -68,11 +69,16 @@ c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/..
 OUT=${TMPDIR:-/tmp}/msb_settings_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_settings.cpp" "$D/../../src/settings.cpp" "$D/../../src/config.cpp" "$D/../../src/api_core.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT"
 "$OUT" "$OUT.json" "$OUT.config.json"
-rm -rf "$OUT.web"
+# As the 4 MB and RTL8720CF builds have the settings, with documents of its own for the page checks below.
+c++ -std=c++17 $T -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_settings.cpp" "$D/../../src/settings.cpp" "$D/../../src/config.cpp" "$D/../../src/api_core.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT.t"
+"$OUT.t" "$OUT.t.json" "$OUT.t.config.json"
+rm -rf "$OUT.web" "$OUT.t.web"
 python3 -B "$D/check_web.py" "$OUT.json" "$OUT.config.json" "$OUT.web"
 # The page checks run on the files as they are packed; then the packed files are compared with web/.
 node "$D/check_settings_page.js" "$OUT.json" "$OUT.web"
 node "$D/check_app_page.js" "$OUT.web"
+python3 -B "$D/check_web.py" "$OUT.t.json" "$OUT.t.config.json" "$OUT.t.web"
+node "$D/check_settings_page.js" "$OUT.t.json" "$OUT.t.web"
 node --expose-internals "$D/check_packed.js" "$D/../../web" "$OUT.web"
 if [ -n "${MSB_PLAYWRIGHT:-}" ]; then
   node "$D/check_render.js" "$D/../../web" "$OUT.web" "$OUT.json" "$OUT.config.json"
@@ -199,18 +205,18 @@ rm -f "$OUT.flash" "$OUT.flash4" "$OUT.flash1m" "$OUT.flash4m" "$OUT.reset" "$OU
 # The AmebaZ2 side: src/config.cpp on its settings store, the store's address limits, the boot-state rules, and the
 # build guard against other flash calls (on the sources as they are, and on a copy with such a call added).
 OUTZ=${TMPDIR:-/tmp}/msb_ambz2_test
-c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$S/hal/ambz2" "$D/test_ambz2.cpp" "$S/settings.cpp" "$S/api_core.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" -o "$OUTZ"
+c++ -std=c++17 $T -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$S/hal/ambz2" "$D/test_ambz2.cpp" "$S/settings.cpp" "$S/api_core.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" -o "$OUTZ"
 "$OUTZ"
 OUTC=${TMPDIR:-/tmp}/msb_ambz2_chip_test
 Z="$S/hal/ambz2"
-c++ -std=c++17 -Wall -Wno-unused-function -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$Z" "$D/test_ambz2_chip.cpp" "$Z/safemode.cpp" "$Z/diag.cpp" "$Z/wifi.cpp" -o "$OUTC"
+c++ -std=c++17 $T -Wall -Wno-unused-function -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$Z" "$D/test_ambz2_chip.cpp" "$Z/safemode.cpp" "$Z/diag.cpp" "$Z/wifi.cpp" -o "$OUTC"
 "$OUTC"
 # The network updates. The public key is the one of the board's image keys (boards/_base/realtek-ambz2-image.json), as
 # the platform passes it to the build.
 PUB=0x68,0x51,0x3e,0xf8,0x3e,0x39,0x6b,0x12,0xba,0x05,0x9a,0x90,0x0f,0x36,0xb6,0xd3,0x1d,0x11,0xfe,0x1c,0x5d,0x25,0xeb,0x8a,0xa7,0xc5,0x50,0x30,0x7f,0x9c,0x24,0x05
 OUTO=${TMPDIR:-/tmp}/msb_ambz2_ota_test
 cc -Wall -c "$Z/boot_flash.c" -o "$OUTO.flash.o"
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -DIMAGE_PUBLIC_KEY=$PUB $SIGNED $BINC"' -I"$D" -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$Z" "$D/test_ambz2_ota.cpp" "$OUTO.flash.o" "$Z/safemode.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTO"'
+eval "c++ -std=c++17 $T -Wall -Wno-unused-function -DNO_SITE_SECRETS -DIMAGE_PUBLIC_KEY=$PUB $SIGNED $BINC"' -I"$D" -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$Z" "$D/test_ambz2_ota.cpp" "$OUTO.flash.o" "$Z/safemode.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTO"'
 R="$D/../../.pio/build/rtl8720cf_testkeys"
 if [ -f "$R/firmware.uf2" ]; then
   python3 -B "$D/sign_built.py" "$R/firmware.uf2" "$OUTO.signed.uf2"
@@ -218,19 +224,20 @@ if [ -f "$R/firmware.uf2" ]; then
 else
   "$OUTO"
 fi
-awk '/^static bool originAllowed\(/||/^static String jsonEsc\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
+awk '/^static bool originAllowed\(/||/^static String jsonEsc\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
 OUTG=${TMPDIR:-/tmp}/msb_web_update_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$INC" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_web_update.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTG"
 "$OUTG"
-c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -DMSB_AMBZ2 -DIMAGE_PUBLIC_KEY=$PUB -I"$INC" -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$S/hal/ambz2" "$D/test_web_update.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTG"
+# As the RTL8720CF is built: always with the online update (platformio.ini, [rtl]).
+c++ -std=c++17 $T -Wall -Wno-unused-function -DNO_SITE_SECRETS -DMSB_AMBZ2 -DMSB_ONLINE_UPDATE -DIMAGE_PUBLIC_KEY=$PUB -I"$INC" -I"$D/stub_ambz2" -I"$D/stub" -I"$S" -I"$S/hal/ambz2" "$D/test_web_update.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTG"
 "$OUTG"
 awk '/^static int parseBool\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_bool.inc"
-awk '/^static bool loginSet\(|^static void answerOnline\(|^static void handleOnline(Check|Install|Options)\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_online.inc"
-awk '/^static bool originAllowed\(/||/^static String jsonEsc\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
+awk '/^static bool onlineRequestOk\(|^static void answerOnline\(|^static void handleOnline(Check|Install|Options)\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_online.inc"
+awk '/^static bool originAllowed\(/||/^static String jsonEsc\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
 eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$INC" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_web_online.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTG"'
 "$OUTG"
 # "Require signed firmware": the three steps and every refusal, on the handlers and login checks of src/web.cpp.
-awk '/^static bool originAllowed\(/||/^static bool originOk\(/||/^static bool authOk\(/||/^static bool settingsAuthOk\(/||/^static String jsonEsc\(/||/^static void sendResult\(/||/^static bool onlineRefuses\(/||/^static bool loginSet\(/||/^static void answerOnline\(/||/^static void handleOnlineSigning/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_signing.inc"
+awk '/^static bool originAllowed\(/||/^static bool originOk\(/||/^static bool authOk\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static bool settingsAuthOk\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static bool onlineRequestOk\(/||/^static String jsonEsc\(/||/^static void sendResult\(/||/^static bool onlineRefuses\(/||/^static void answerOnline\(/||/^static void handleOnlineSigning/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_signing.inc"
 OUTK=${TMPDIR:-/tmp}/msb_signing_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -DMSB_ONLINE_UPDATE -DFAKE_FLASH_SIZE=0x400000 -I"$INC" -I"$D" -I"$D/stub_signing" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signing.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/boot.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTK"
 "$OUTK"

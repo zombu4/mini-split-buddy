@@ -237,7 +237,6 @@ void appendInfo(std::string &j) {
        (run.trial() ? std::to_string(now >= restartAt ? 0 : (restartAt - now) / 1000) : std::string("null"));
   j += std::string(",\"self_test_failed\":") + (selfTestFailed ? "true" : "false");
   j += std::string(",\"rolled_back\":") + (run.rolled ? "true" : "false");
-  j += std::string(",\"login_set\":") + (cfg.web_user[0] ? "true" : "false");
   j += "}";
 }
 }

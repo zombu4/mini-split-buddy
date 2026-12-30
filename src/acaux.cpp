@@ -276,6 +276,14 @@ static uint32_t replayCommand(uint8_t *body, AcCommand c) {
   const bool powerAfter = after[10] & 0x20;
   uint32_t left = 0;
   if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_FAN) left |= keyBit(AK_TARGET);  // applyCommand() ignores it
+#ifdef MSB_TELEMETRY
+  // With "Unit holds its own temperature in AUTO" on (proto_aux.cpp, targetFixed()) none goes into the frame in auto.
+  // The setting counts as it is now, when the frame is built.
+  if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_AUTO && auxAutoOwn(cfg)) {
+    c.setpoint = NAN;
+    left |= keyBit(AK_TARGET);
+  }
+#endif
   if (c.clean == 1 && powerAfter) { c.clean = -1; left |= keyBit(AK_CLEAN); }
   if (c.health == 1 && !powerAfter) { c.health = -1; left |= keyBit(AK_HEALTH); }
   applyCommand(body, c);
@@ -344,6 +352,17 @@ static void pendingBody(uint8_t *b) {
   for (uint8_t i = 0; i < queueLen; i++) applyCommand(b, queue[i]);
 }
 
+#ifdef MSB_TELEMETRY
+// Whether the mode bits of pendingBody() are the unit's or a command's, and not those of the zeroed body before the
+// first status, which read as auto (MODE_AUTO is 0).
+static bool modeKnown(const AcCommand &c) {
+  if (st.small_valid || sentValid || c.mode >= 0) return true;
+  for (uint8_t i = 0; i < queueLen; i++)
+    if (queue[i].mode >= 0) return true;
+  return false;
+}
+#endif
+
 const AcState &auxPendingState() {
   static AcState pending;
   pending = st;
@@ -375,6 +394,16 @@ bool auxQueueCommand(const AcCommand &in, String &err) {
   bool powerAfter = after[10] & 0x20;
   // applyCommand() leaves the set temperature alone in fan mode, so it is refused and not reported as queued.
   if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_FAN) { err = F("no set temperature in fan mode"); return false; }
+#ifdef MSB_TELEMETRY
+  // With "Unit holds its own temperature in AUTO" on (proto_aux.cpp, targetFixed()) none is taken for an AUX unit in
+  // auto. While the mode is not known the command is queued, and replayCommand() judges it on the status that is read.
+  // An off unit keeps its mode bits; nothing was measured about one, so its text speaks of the stored mode only.
+  if (!isnan(c.setpoint) && modeKnown(c) && (after[7] & 0xE0) == MODE_AUTO && auxAutoOwn(cfg)) {
+    if (powerAfter) err = F("no set temperature is sent in auto mode");
+    else err = F("no set temperature while the stored mode is auto: name another mode");
+    return false;
+  }
+#endif
   if (c.clean == 1 && powerAfter) { err = F("self clean only while the unit is off"); return false; }
   if (c.health == 1 && !powerAfter) { err = F("health only while the unit is on"); return false; }
   if ((c.powlim_on >= 0 || c.powlim_val >= 0) && !(st.big_valid && st.inverter)) {
@@ -493,6 +522,12 @@ static void prepareStep() {
       if (askFan && askFan != fanSetting(body)) gone |= keyBit(AK_FAN);
       if ((askV >= 0 && askV != !(body[2] & 0x07)) || (askH >= 0 && askH != !(body[3] & 0xE0))) gone |= keyBit(AK_SWING);
       if (askL >= 0 && askL != (body[2] & 0x07)) gone |= keyBit(AK_VERTICAL_LOUVER);
+#ifdef MSB_TELEMETRY
+      // A set temperature taken in another mode, with a later command that leaves the unit in fan mode, or in auto
+      // while the unit holds its own there: the frame may carry it, and the unit does not use it.
+      const uint8_t lastMode = body[7] & 0xE0;
+      if ((lastMode == MODE_AUTO && auxAutoOwn(cfg)) || lastMode == MODE_FAN) gone |= sentKeys & keyBit(AK_TARGET);
+#endif
       queueLen = 0;
       wireSeq = queuedSeq;
       queuedSeq = 0;

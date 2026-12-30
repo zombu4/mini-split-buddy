@@ -195,7 +195,8 @@ static void testFailedKeys() {
   restartWith(CAPTURED_ON);
   expect(p.apply(warm, err) && p.apply(fanMode, err), "failed: set point, then fan mode");
   toSet();
-  expect(p.failedKeys() == 0, "failed: the set point goes out before the mode changes");
+  expect(p.failedKeys() == keyBit(AK_TARGET) && p.replacedKeys() == keyBit(AK_TARGET),
+         "failed: a set point replaced by fan mode");
   restartWith(CAPTURED_ON);
   AcCommand mode, target;
   mode.mode = MODE_FAN;
@@ -414,6 +415,184 @@ static void testFanModeSetpoint() {
   expect(!auxQueueCommand(temp, err), "temperature after a queued fan mode refused");
   AcCommand coolAndTemp; coolAndTemp.mode = MODE_COOL; coolAndTemp.setpoint = 22.0f;
   expect(auxQueueCommand(coolAndTemp, err), "leaving fan mode with a temperature accepted");
+}
+
+// midea-props-design.md 25.1: in auto no set temperature is sent to an AUX unit.
+static const char *AUTO_ON = "BB 00 07 00 00 00 0F 00 01 11 7F 12 8C 20 00 02 00 00 20 00 10 00 05";
+static const char *AUTO_OFF = "BB 00 07 00 00 00 0F 00 01 11 7F 12 8C 20 00 02 00 00 00 00 10 00 05";
+static const char *AUTO_TEXT = "no set temperature is sent in auto mode";
+static const char *STORED_TEXT = "no set temperature while the stored mode is auto: name another mode";
+// Ping, answer the small request with status, and return the set frame of what is queued.
+static std::vector<uint8_t> setFrom(const char *status) {
+  feed(PING); runModule();
+  sent.clear();
+  feedCrc(status); runModule();
+  std::vector<uint8_t> f = sent;
+  sent.clear();
+  return f;
+}
+static void testAutoSetpoint() {
+  AcProtocol &p = auxProtocol();
+  String err;
+  const uint32_t target = keyBit(AK_TARGET);
+  expect(p.targetFixed(CL_AUTO) && !p.targetFixed(CL_COOL) && !p.targetFixed(CL_HEAT) && !p.targetFixed(CL_DRY) &&
+             !p.targetFixed(CL_FAN) && !p.targetFixed(CL_OFF),
+         "auto: the only mode in which no set temperature is sent");
+  ClimateCommand warm, autoMode, autoWarm, coolWarm, coolMode, fanMode, off;
+  warm.target = 22.0f;
+  autoMode.mode = CL_AUTO;
+  autoWarm.mode = CL_AUTO;
+  autoWarm.target = 22.0f;
+  coolWarm.mode = CL_COOL;
+  coolWarm.target = 22.0f;
+  coolMode.mode = CL_COOL;
+  fanMode.mode = CL_FAN;
+  off.mode = CL_OFF;
+
+  restartWith(AUTO_ON);
+  expect(!p.apply(warm, err) && !strcmp(err.c_str(), AUTO_TEXT) && !p.busy(), "auto: a set temperature is refused");
+  expect(p.failedKeys() == 0, "auto: a refused command names nothing");
+  expect(!p.apply(autoWarm, err) && !strcmp(err.c_str(), AUTO_TEXT), "auto: auto and a temperature refused");
+  expect(p.apply(coolWarm, err), "auto: cool and a temperature taken");
+  std::vector<uint8_t> f = setFrom(AUTO_ON);
+  expect(f.size() == 25 && (f[15] & 0xE0) == MODE_COOL && (f[10] >> 3) + 8 == 22, "auto: cool at 22 goes out");
+
+  restartWith(AUTO_OFF);
+  expect(!p.apply(warm, err) && !strcmp(err.c_str(), STORED_TEXT), "auto, off: the stored mode's text");
+  expect(!p.apply(autoWarm, err) && !strcmp(err.c_str(), AUTO_TEXT), "auto, off: switching on in auto");
+  expect(p.apply(coolWarm, err), "auto, off: another mode with a temperature");
+
+  restartWith(CAPTURED_ON);
+  expect(!p.apply(autoWarm, err) && !strcmp(err.c_str(), AUTO_TEXT) && !p.busy(), "cool: auto with a temperature refused");
+  expect(p.apply(warm, err), "cool: a temperature alone is taken");
+  restartWith(CAPTURED_ON);
+  expect(p.apply(autoMode, err) && !p.apply(warm, err), "queued auto: a temperature after it is refused");
+
+  for (ClMode m : {CL_COOL, CL_HEAT, CL_DRY}) {
+    ClimateCommand c;
+    c.mode = m;
+    c.target = 22.0f;
+    restartWith(CAPTURED_ON);
+    expect(p.apply(c, err), "cool, heat, dry: taken");
+    f = setFrom(CAPTURED_ON);
+    expect(f.size() == 25 && (f[10] >> 3) + 8 == 22 && p.failedKeys() == 0, "cool, heat, dry: sent");
+  }
+
+  // Before the first status the mode is not known: the command is queued and judged on the status that is read.
+  auxProtocol().end();
+  auxProtocol().begin();
+  sent.clear();
+  expect(p.apply(warm, err), "no status yet: a temperature is queued");
+  f = setFrom(AUTO_ON);
+  expect(f.size() == 25 && (f[10] >> 3) + 8 == 23, "no status yet, then auto: the frame keeps the unit's value");
+  expect(p.failedKeys() == target && p.replacedKeys() == 0, "no status yet, then auto: target is named");
+  auxProtocol().end();
+  auxProtocol().begin();
+  sent.clear();
+  expect(!p.apply(autoWarm, err) && !strcmp(err.c_str(), AUTO_TEXT), "no status yet: a named auto mode is judged");
+
+  // The remote turns the unit to auto between the command and the frame.
+  restartWith(CAPTURED_ON);
+  expect(p.apply(warm, err), "turned auto: taken in cool");
+  f = setFrom(AUTO_ON);
+  expect(f.size() == 25 && (f[10] >> 3) + 8 == 23 && p.failedKeys() == target, "turned auto: target is named");
+
+  // A later command of the same frame turns the mode.
+  for (const ClimateCommand *later : {&autoMode, &fanMode}) {
+    restartWith(CAPTURED_ON);
+    expect(p.apply(coolWarm, err) && p.apply(*later, err), "mode after a temperature: taken");
+    ackSet(setFrom(CAPTURED_ON), true);
+    expect(p.failedKeys() == target && p.replacedKeys() == target, "mode after a temperature: target is replaced");
+  }
+  restartWith(CAPTURED_ON);
+  expect(p.apply(coolWarm, err) && p.apply(autoMode, err) && p.apply(coolMode, err), "auto and back to cool");
+  f = setFrom(CAPTURED_ON);
+  expect(f.size() == 25 && (f[10] >> 3) + 8 == 22 && p.failedKeys() == 0, "auto and back to cool: nothing lost");
+
+  // The restore after a self clean of a unit that ran in auto.
+  restartWith(AUTO_ON);
+  feed(PING); runModule();
+  RestoreSnap snap = {};
+  expect(p.restoreSnapshot(snap) && snap.mode == CL_AUTO, "restore: snapshot in auto");
+  restartWith(AUTO_OFF);
+  expect(p.restoreApply(snap, err), "restore: an auto snapshot is accepted");
+  f = setFrom(AUTO_OFF);
+  expect(f.size() == 25 && (f[15] & 0xE0) == MODE_AUTO && (f[18] & 0x20) && p.failedKeys() == 0,
+         "restore: auto, on, and no set temperature");
+  p.end();
+}
+
+// midea-props-design.md 25.7: "Unit holds its own temperature in AUTO" switched off, a set temperature goes to the unit
+// in auto as in any mode. On (every case above) is the default.
+static void autoSends(bool send) {
+  if (send) memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+  else memset(cfg.aux_auto_mark, 0, 3);
+}
+static void testAutoSetpointSent() {
+  AcProtocol &p = auxProtocol();
+  String err;
+  ClimateCommand warm, autoMode, autoWarm, coolWarm, fanMode;
+  warm.target = 22.0f;
+  autoMode.mode = CL_AUTO;
+  autoWarm.mode = CL_AUTO;
+  autoWarm.target = 22.0f;
+  coolWarm.mode = CL_COOL;
+  coolWarm.target = 22.0f;
+  fanMode.mode = CL_FAN;
+
+  autoSends(true);
+  expect(!p.targetFixed(CL_AUTO), "setting off: no fixed mode");
+  expect(apiCapabilitiesJson(&p, {}).find("fixed_modes") == std::string::npos, "setting off: not in the capabilities");
+
+  for (const char *status : {AUTO_ON, AUTO_OFF}) {
+    restartWith(status);
+    expect(p.apply(warm, err), "setting off: a temperature in auto is taken");
+    std::vector<uint8_t> f = setFrom(status);
+    expect(f.size() == 25 && (f[15] & 0xE0) == MODE_AUTO && (f[10] >> 3) + 8 == 22 && !(f[12] & 0x80) &&
+               p.failedKeys() == 0,
+           "setting off: it is in the frame");
+  }
+
+  restartWith(CAPTURED_ON);
+  expect(p.apply(autoWarm, err), "setting off: auto and a temperature taken");
+  std::vector<uint8_t> f = setFrom(CAPTURED_ON);
+  expect(f.size() == 25 && (f[15] & 0xE0) == MODE_AUTO && (f[10] >> 3) + 8 == 22, "setting off: both go out");
+
+  restartWith(CAPTURED_ON);
+  expect(p.apply(coolWarm, err) && p.apply(autoMode, err), "setting off: auto after a temperature");
+  ackSet(setFrom(CAPTURED_ON), true);
+  expect(p.failedKeys() == 0 && p.replacedKeys() == 0, "setting off: the temperature is not replaced");
+
+  restartWith(CAPTURED_ON);
+  expect(p.apply(coolWarm, err) && p.apply(fanMode, err), "setting off: fan after a temperature");
+  ackSet(setFrom(CAPTURED_ON), true);
+  expect(p.failedKeys() == keyBit(AK_TARGET) && p.replacedKeys() == keyBit(AK_TARGET),
+         "setting off: fan mode still replaces it");
+  restartWith(CAPTURED_ON);
+  expect(p.apply(fanMode, err) && !p.apply(warm, err) && !strcmp(err.c_str(), "no set temperature in fan mode"),
+         "setting off: fan mode still refuses one");
+
+  // The restore of a unit that ran in auto carries the temperature of the snapshot, not the one the unit reads then.
+  restartWith(AUTO_ON);
+  feed(PING); runModule();
+  RestoreSnap snap = {};
+  expect(p.restoreSnapshot(snap) && snap.mode == CL_AUTO, "setting off: snapshot in auto");
+  static const char *AUTO_OFF_16 = "BB 00 07 00 00 00 0F 00 01 11 47 12 8C 20 00 02 00 00 00 00 10 00 05";
+  restartWith(AUTO_OFF_16);
+  expect(p.restoreApply(snap, err), "setting off: restore accepted");
+  f = setFrom(AUTO_OFF_16);
+  expect(f.size() == 25 && (f[15] & 0xE0) == MODE_AUTO && (f[10] >> 3) + 8 == 23 && (f[12] & 0x80) &&
+             p.failedKeys() == 0,
+         "setting off: the restore carries 23.5");
+
+  // Queued while off, switched on before the frame is built: judged then.
+  restartWith(AUTO_ON);
+  expect(p.apply(warm, err), "setting off: queued");
+  autoSends(false);
+  f = setFrom(AUTO_ON);
+  expect(f.size() == 25 && (f[10] >> 3) + 8 == 23 && p.failedKeys() == keyBit(AK_TARGET),
+         "switched on before the frame: left out and named");
+  p.end();
 }
 
 // Commands queued before one set frame take effect in order.
@@ -827,7 +1006,8 @@ static void testExclusions() {
       {"A2 sleep, mode dry", CAPTURED_ON, {{"sleep", "on"}, {"mode", "dry"}}, sleep, 7, 0x04, 0},
       {"A2 fan turbo, mode dry", CAPTURED_ON, {{"fan", "turbo"}, {"mode", "dry"}}, fan, 6, 0x40, 0},
       {"A3 sleep, mode fan", CAPTURED_ON, {{"sleep", "on"}, {"mode", "fan"}}, sleep, 7, 0x04, 0},
-      {"A4 set point, then fan mode: both sent", CAPTURED_ON, {{"target", ""}, {"mode", "fan"}}, 0, 2, 0xF8, 12 << 3},
+      {"A4 set point, then fan mode: the set point is replaced", CAPTURED_ON, {{"target", ""}, {"mode", "fan"}},
+       keyBit(AK_TARGET), 2, 0xF8, 12 << 3},
       {"A5 turbo, fan low", CAPTURED_ON, {{"turbo", "on"}, {"fan", "low"}}, turbo, 6, 0xC0, 0},
       {"A5 mute, fan low", CAPTURED_ON, {{"mute", "on"}, {"fan", "low"}}, mute, 5, 0xE0, FAN_LOW},
       {"A6 mute, turbo", CAPTURED_ON, {{"mute", "on"}, {"turbo", "on"}}, mute, 6, 0xC0, 0x40},
@@ -990,7 +1170,11 @@ static bool holds(const uint8_t *b, const PairItem &c) {
     const bool vs = !(b[2] & 0x07), hs = !(b[3] & 0xE0);
     return vs == (v == "vertical" || v == "both") && hs == (v == "horizontal" || v == "both");
   }
-  if (k == "target") return (b[2] >> 3) + 8 == atoi(v.c_str());
+  if (k == "target") {
+    // In auto and fan mode the unit does not use the set temperature, whatever the frame's bits say.
+    const uint8_t m = b[7] & 0xE0;
+    return m != MODE_AUTO && m != MODE_FAN && (b[2] >> 3) + 8 == atoi(v.c_str());
+  }
   if (k == "vertical_louver") return (b[2] & 0x07) == atoi(v.c_str());
   if (k == "power_limit_value") return (b[13] & 0x7F) == atoi(v.c_str());
   bool on = false;
@@ -1023,8 +1207,11 @@ static void testPairs() {
       {COOL, "sleep=on mode=fan", "sleep", "sleep"},
       {COOL, "mode=fan sleep=on", "", ""},
       // A4: fan mode has no set temperature.
-      {COOL, "target=20 mode=fan", "", ""},
+      {COOL, "target=20 mode=fan", "target", "target"},
       {COOL, "mode=fan target=20", nullptr, nullptr},
+      // No set temperature is sent in auto.
+      {COOL, "target=20 mode=auto", "target", "target"},
+      {COOL, "mode=auto target=20", nullptr, nullptr},
       {FAN, "target=20 mode=cool", nullptr, "target=20"},
       {FAN, "mode=cool target=20", "", ""},
       // A5: a fan speed turns turbo and mute off (C2: a switch over a waiting fan speed).
@@ -1238,6 +1425,8 @@ int main() {
   testNewestWins();
   testPowerAndUnit();
   testFanModeSetpoint();
+  testAutoSetpoint();
+  testAutoSetpointSent();
   testSelfClean();
   testSendRules();
   testRestore();

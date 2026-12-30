@@ -375,7 +375,11 @@ static const char *const FORM_FIELDS[] = {
     "wifi_ssid", "wifi_pass", "hostname", "static_ip", "ip", "gateway", "netmask", "dns", "ap_ssid", "ap_pass",
     "ap_always", "ntp_server", "time_zone", "web_user", "web_pass", "ota_pass", "uart_mode", "rx_pin", "tx_pin",
     "invert", "protocol", "haier_variant", "aux_enabled", "ping_reply", "poll_ms", "reply_timeout_ms",
-    "packet_timeout_ms", "display_inverted", "hlouver_off_value", "bridge_enabled", "bridge_port",
+    "packet_timeout_ms", "display_inverted", "hlouver_off_value",
+#ifdef MSB_TELEMETRY
+    "aux_auto_own",  // newer than that form
+#endif
+    "bridge_enabled", "bridge_port",
     "bridge_pause_engine", "mqtt_enabled", "mqtt_host", "mqtt_port", "mqtt_user", "mqtt_pass", "mqtt_prefix",
     "mqtt_discovery", "mqtt_disc_prefix", "clean_enabled", "clean_weekday", "clean_hour", "clean_minute", "led_pin",
     "led_inverted", "button_pin"};
@@ -566,6 +570,50 @@ static void auto_name() {
   expect(!autoNameApply(undetected), "no protocol, no rename");
 }
 
+// "Unit holds its own temperature in AUTO", which the builds with telemetry have.
+static void aux_auto_setting() {
+  const Config c = base();
+  Config n;
+#ifdef MSB_TELEMETRY
+  const SettingsField *field = nullptr;
+  size_t at = 0;
+  for (size_t i = 0; i < SETTINGS_NFIELDS; i++)
+    if (!strcmp(SETTINGS_FIELDS[i].name, "aux_auto_own")) { field = &SETTINGS_FIELDS[i]; at = i; }
+  expect(field != nullptr, "auto: the field");
+  if (!field) return;
+  expect(has(settingsDescribeField(at), "\"group\":\"aux\"") && has(settingsDescribeField(at), "\"type\":\"bool\"") &&
+             has(settingsDescribeField(at), "\"label\":\"Unit holds its own temperature in AUTO\""),
+         "auto: described as a switch of the AUX section");
+  expect(auxAutoOwn(c) && has(settingsConfigDocument(c), "\"aux_auto_own\":1"), "auto: on by default");
+  for (const char *off : {"0", "off", "false", "no"}) {
+    const SettingsResult r = apply(c, n, {{"aux_auto_own", off}});
+    expect(r.error.empty() && !r.reboot && r.apply == 0 && !auxAutoOwn(n) &&
+               !memcmp(n.aux_auto_mark, AUX_AUTO_SEND, 3),
+           off);
+  }
+  Config want = c;
+  memcpy(want.aux_auto_mark, AUX_AUTO_SEND, 3);
+  expect(!memcmp(&n, &want, sizeof(n)) && has(settingsConfigDocument(n), "\"aux_auto_own\":0"),
+         "auto: off changes nothing else and is shown");
+  const Config off = n;
+  for (const char *on : {"1", "on", "true", "yes"}) {
+    const SettingsResult r = apply(off, n, {{"aux_auto_own", on}});
+    expect(r.error.empty() && !r.reboot && r.apply == 0 && !memcmp(&n, &c, sizeof(n)), on);
+  }
+  expect(!apply(c, n, {{"aux_auto_own", "2"}}).error.empty() && !apply(c, n, {{"aux_auto_own", ""}}).error.empty(),
+         "auto: another word is refused");
+  // A request that lacks the key leaves the stored value, the form's too: an older form cannot know the field.
+  for (const Config &before : {c, off})
+    for (bool form : {false, true}) {
+      const SettingsResult r = apply(before, n, {{"poll_ms", "4000"}}, form);
+      expect(r.error.empty() && auxAutoOwn(n) == auxAutoOwn(before), "auto: unsent stays");
+    }
+#else
+  expect(apply(c, n, {{"aux_auto_own", "0"}}).error == "unknown setting: aux_auto_own", "auto: no such setting here");
+  expect(!has(settingsConfigDocument(c), "aux_auto_own"), "auto: not in the document");
+#endif
+}
+
 int main(int argc, char **argv) {
   auto_name();
   if (argc > 1) write_description(argv[1]);
@@ -599,6 +647,7 @@ int main(int argc, char **argv) {
   mqtt_names_follow();
   mqtt_wildcards_refused();
   self_clean_fields();
+  aux_auto_setting();
   raw_request();
   printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

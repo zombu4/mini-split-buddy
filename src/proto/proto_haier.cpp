@@ -1,10 +1,11 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // proto_haier.cpp - link driver of the Haier UART protocol. The dongle speaks first: it asks for the device version
 // (hOn: then the device id), polls the status every 5 s, sends set and power frames and confirms the unit's alarm
-// reports. The behaviour follows two sources, cited as file:line:
+// reports (hOn). A smartAir2 alarm report is read for its unit codes and not confirmed. The behaviour follows two sources, cited as file:line:
 //   HP    paveldn/HaierProtocol (MIT license), below src/:  protocol/haier_protocol.cpp (timeouts, retries),
 //         transport/protocol_transport.cpp (partial frame timeout)
 //   ESPH  ESPHome's haier component:  haier_base.cpp, smartair2_climate.cpp, hon_climate.cpp (sequences, timings)
+//   HAIS  enapt/haismart-local: PROTOCOL.md and packages/haismart-hrdp/src/haismart_hrdp/uss.py (alarm report bits)
 // Not taken over from ESPH: WiFi signal reports, the alarm status poll, and the switch-off after a self clean
 // (hon_climate.cpp:1213-1220): the dongle never switches a unit off on its own.
 // Self clean is hOn only and uses the group-parameters frame (hon_climate.cpp:1586-1602), not the single parameter
@@ -122,6 +123,9 @@ class HaierProtocol : public AcProtocol {
     clearPending();
     failed_ = replaced_ = 0;
     sentKeys_ = 0;
+#ifdef MSB_TELEMETRY
+    codesKnown_ = false;
+#endif
     cleanDue_ = false;
     cleanSend_ = CSEND_NONE;
     neutral_ = ClimateState{};
@@ -175,9 +179,18 @@ class HaierProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+#ifdef MSB_TELEMETRY
+  // smartAir2 only: hOn reports its error code in the status.
+  bool unitCodes(UnitCodes &out) const override {
+    if (hon_) return false;
+    out.known = codesKnown_;
+    memcpy(out.bits, codes_, sizeof(codes_));
+    return true;
+  }
+#endif
   bool busy() const override { return hasPending(pending_) || cleanDue_ || (active_ && req_ == REQ_SET); }
-  uint32_t failedKeys() const override { return failed_; }
-  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  KeyMask failedKeys() const override { return failed_; }
+  KeyMask replacedKeys() const override { return replaced_ & failed_; }
   void numbered(uint16_t seq) override {
     if (hasPending(pending_) && !queuedSeq_) queuedSeq_ = seq;
   }
@@ -605,6 +618,7 @@ class HaierProtocol : public AcProtocol {
     fresh_ = false;
 #ifdef MSB_TELEMETRY
     neutral_.errorKnown = false;  // read again with the next status
+    codesKnown_ = false;          // and the unit codes with the next report
 #endif
     dropKeys();
     clearPending();
@@ -853,6 +867,13 @@ class HaierProtocol : public AcProtocol {
     uint8_t type = f[HAIER_OFS_TYPE];
     const uint8_t *data = f + HAIER_OFS_DATA;
     size_t n = f[HAIER_OFS_LEN] - HAIER_MIN_LEN;
+#ifdef MSB_TELEMETRY
+    // The dongle does not answer it: the confirm below and its source are the hOn handler's. Read while listening too.
+    if (type == HAIER_T_ALARM && !hon_) {
+      takeAlarm(data, n);
+      return;
+    }
+#endif
     // An alarm report is confirmed, with a CRC if it had one (hon_climate.cpp:412-423,
     // haier_protocol.cpp:246-249).
     if (type == HAIER_T_ALARM) {
@@ -909,6 +930,29 @@ class HaierProtocol : public AcProtocol {
     if (type == HAIER_T_STATUS) takeStatus(data, n, now);
   }
 
+#ifdef MSB_TELEMETRY
+  // A smartAir2 alarm report: data 0F 5A and a bitmap that is one big-endian number, so that code 0 is bit 0 of its
+  // last byte (HAIS PROTOCOL.md:330, uss.py:1881). Held until the next report or a lost link; how often a unit sends
+  // one, and whether it sends a cleared one, is not known. A report without a bitmap is ignored. One with a code that
+  // does not fit UnitCodes makes the codes unknown, so that it is never shown as "none".
+  void takeAlarm(const uint8_t *data, size_t n) {
+    if (n < 2 || data[0] != 0x0F || data[1] != 0x5A) return;
+    const size_t len = n - 2;
+    if (!len) return;
+    uint8_t bits[sizeof(codes_)] = {};
+    for (size_t i = 0; i < len; i++) {
+      const uint8_t v = data[n - 1 - i];  // codes 8 i .. 8 i + 7
+      if (i < sizeof(bits)) bits[i] = v;
+      else if (v) {
+        codesKnown_ = false;
+        return;
+      }
+    }
+    memcpy(codes_, bits, sizeof(codes_));
+    codesKnown_ = true;
+  }
+#endif
+
   // Decode status data; false if it is not a status of the configured command set.
   bool takeStatus(const uint8_t *data, size_t n, uint32_t now) {
     HaierSettings s;
@@ -947,6 +991,10 @@ class HaierProtocol : public AcProtocol {
   bool detecting_ = false;   // set by setListenOnly()
   bool paused_ = false;      // set by setPaused()
   bool hon_ = false;
+#ifdef MSB_TELEMETRY
+  uint8_t codes_[sizeof(UnitCodes::bits)] = {};  // smartAir2: the bitmap of the last alarm report
+  bool codesKnown_ = false;
+#endif
   bool useCrc_ = false;
   HaierReceiver rx_;
   uint32_t rxMs_ = 0;    // millis() of the last byte received

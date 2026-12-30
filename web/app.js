@@ -12,6 +12,11 @@ var EXTRA={turbo:"Turbo",mute:"Quiet fan",sleep:"Sleep",health:"Ionizer",clean:"
   mildew:"Anti-fungus",power_limit:"Power limit",power_limit_value:"Power limit level",vertical_louver:"Vertical louver",
   eco:"Eco",fahrenheit:"Show °F on the unit",freeze_protection:"Freeze protection",beeper:"Beep on command",
   self_clean:"Self clean",sterilize_clean:"Sterilize clean",horizontal_louver:"Horizontal louver"};
+//telemetry:begin
+// The further Midea controls (src/proto/proto_midea.cpp).
+EXTRA.fresh_air="Fresh air";EXTRA.jet_cool="Jet cool";EXTRA.outdoor_silent="Quiet outdoor unit";EXTRA.ieco="iECO";
+EXTRA.gear="Gear";
+//telemetry:end
 // The refusals the dongle gives that have a plainer wording; any other is shown as it comes.
 var WHY={"not allowed while off":"The unit is off. Turn it on to change this.",
   "no status from the unit":"The unit is not answering.",
@@ -569,6 +574,8 @@ function drawLists(){
     // AUX reports its display under the same key; its row stays with its switch.
     ["Display",!aux&&c.display!=null?(c.display?"on":"off"):null],
     ["Follow-Me",c.follow_me!=null?(c.follow_me?"on":"off"):null],
+    // Numbers the unit sends whose meaning is not known: never an error and nothing on the banner.
+    ["Unit code",st&&st.unit_codes?st.unit_codes.map(function(n){return "unit code "+n}).join(", ")||"none":null],
     //telemetry:end
     ["Compressor",degrees(c.t_compressor)],["Inverter",c.inverter===false?"no":null],
     ["Inverter output",c.inverter?c.inverter_power+" %":null],
@@ -665,6 +672,36 @@ function detect(){
       });
   }});
 }
+//telemetry:begin
+// A mode in which the dongle sends no set temperature (capabilities "target"."fixed_modes"; AUX in auto while
+// "Unit holds its own temperature in AUTO" is on):
+// the value is shown and nothing sets it. The drawing and input functions above are wrapped, so that a build without
+// telemetry has its pages as they were.
+function fixedTarget(){
+  var t=caps&&caps.target;
+  return !!(st&&t&&t.fixed_modes&&t.fixed_modes.indexOf(st.mode)>=0);
+}
+var fixedNote=null,readoutAny=drawReadout,spinAny=drawSpin,targetAny=setTarget,typedAny=typed,judgeAny=judge;
+drawSpin=function(t){spinAny(t);if(fixedTarget())$("spin").disabled=true};
+setTarget=function(n){if(!fixedTarget())targetAny(n)};
+typed=function(){if(!fixedTarget())typedAny()};
+drawReadout=function(){
+  readoutAny();
+  var fixed=fixedTarget();
+  if(!fixedNote){
+    fixedNote=el("p","eyebrow","No set temperature is sent in Auto.");
+    $("sending").parentNode.appendChild(fixedNote);
+  }
+  fixedNote.hidden=!fixed;
+  if(!fixed)return;
+  $("dn").disabled=true;$("up").disabled=true;$("scale").setAttribute("aria-disabled","true");
+};
+// A set point still pending when such a mode arrives is dropped without a word: the mode replaced it.
+judge=function(){
+  if(fixedTarget()&&(pend.target||gave.target)){clearTimeout(delay.target);forget("target")}
+  judgeAny();
+};
+//telemetry:end
 function start(){
   $("dn").onclick=function(){step(-1)};$("up").onclick=function(){step(1)};
   var sc=$("scale"),drag=false;

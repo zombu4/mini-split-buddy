@@ -70,21 +70,46 @@ static const uint16_t MIDEA_PROP_BUZZER = 0x001A;         // msmart-ng device.py
 static const uint16_t MIDEA_PROP_SELF_CLEAN = 0x0039;     // msmart-ng command.py:102; midea-local message.py:386
 static const uint16_t MIDEA_PROP_BREEZE_AWAY = 0x0042;    // msmart-ng command.py:143
 static const uint16_t MIDEA_PROP_ANION = 0x021E;          // msmart-ng command.py:83; capability only, see below
+#ifdef MSB_TELEMETRY
+// The further controls (midea-props-design.md 25.3, b1props-research.md), from the published sources only: none has
+// been tried on a unit.
+static const uint16_t MIDEA_PROP_GEAR = 0x0048;            // msmart-ng command.py:41; the power limit in percent
+static const uint16_t MIDEA_PROP_FRESH_AIR = 0x004B;       // msmart-ng command.py:150-173; midea-local message.py:1206-1215
+static const uint16_t MIDEA_PROP_JET_COOL = 0x0067;        // msmart-ng command.py:49
+static const uint16_t MIDEA_PROP_OUTDOOR_SILENT = 0x00CD;  // msmart-ng command.py:156; on is the advertised value
+static const uint16_t MIDEA_PROP_IECO = 0x00E3;            // msmart-ng command.py:154-176
+// The longest value written: iECO's 13 bytes. The data of one property frame, with its message id and CRC-8, fits the
+// 25 bytes of a queued request.
+static const size_t MIDEA_PROP_VALUE_MAX = 13;
+static const size_t MIDEA_PROP_DATA_MAX = 25;
+#endif
 // A reply entry with this bit in its result byte was refused (msmart-ng command.py:1130-1190; 0x11 seen in
 // test_command.py:997-1017).
 static const uint8_t MIDEA_PROP_REFUSED = 0x10;
 
+#ifdef MSB_TELEMETRY
+// One property to set: len bytes of value.
+struct MideaProp {
+  uint16_t id;
+  uint8_t len;
+  uint8_t value[MIDEA_PROP_VALUE_MAX];
+};
+#else
 // One property to set; every property written here has a value of one byte.
 struct MideaProp {
   uint16_t id;
   uint8_t value;
 };
+#endif
 // One entry of a B0 / B1 reply.
 struct MideaPropEntry {
   uint16_t id;
   uint8_t result;  // MIDEA_PROP_REFUSED bit: refused
   uint8_t len;     // number of value bytes, may be 0
   uint8_t value;   // the first value byte, 0 when len is 0
+#ifdef MSB_TELEMETRY
+  uint8_t value2;  // the second value byte, 0 when len is below 2
+#endif
 };
 
 // The lowest and highest set point of one mode, degrees C.
@@ -107,6 +132,13 @@ struct MideaCaps {
 #ifdef MSB_TELEMETRY
   bool filterReminder;  // the unit reports the filter reminder, and a target humidity that can be set
   bool targetHumidity;
+  bool freshAir;          // the further controls of 25.3
+  bool jetCool;
+  uint8_t outdoorSilent;  // the value that switches it on, 0 = the unit has none
+  bool ieco;              // the reply names cool, heat or both
+  bool iecoCool;
+  bool iecoHeat;
+  uint8_t gear;           // the capability's value: 1 = the levels 75 and 50, 2 and 3 = 80 to 1; 0 = none
 #endif
 };
 
@@ -197,7 +229,8 @@ size_t mideaBuildCapabilityQuery(uint8_t *out, bool second, uint8_t proto = 0);
 bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &more);
 
 // Property set frame, data B0 count {id-low id-high length value} msgId CRC-8 (msmart-ng command.py:455-500; the same
-// bytes were sent to the unit in the MRCOOL capture 2026-12-27). 0 if n properties do not fit (more than 5).
+// bytes were sent to the unit in the MRCOOL capture 2026-12-27). 0 if the properties do not fit: without MSB_TELEMETRY
+// more than 5, else when 2 + the sum of (3 + len) + 2 is above MIDEA_PROP_DATA_MAX.
 size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n);
 
 // Property query frame for one id, data B1 01 id-low id-high msgId CRC-8 (msmart-ng command.py:455-500). One id per

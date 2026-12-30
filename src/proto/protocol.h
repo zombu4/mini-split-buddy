@@ -29,7 +29,7 @@ struct ClimateState {
 #endif
 };
 
-#ifdef MSB_TELEMETRY  // the 4 MB build (platformio.ini); the regular 1 MB build has no room for this
+#ifdef MSB_TELEMETRY  // the 4 MB and RTL8720CF builds (platformio.ini); the regular 1 MB build has no room for this
 // Readings of the unit beyond its neutral state, for the web page and GET /api/state only (midea-props-design.md,
 // Addendum 22 critique B4). NAN and -1 mean there is no reading, and the key is then left out.
 struct UnitReadings {
@@ -39,6 +39,13 @@ struct UnitReadings {
   int32_t indoorFanTargetRpm = -1, indoorFanRpm = -1;
   int16_t humidity = -1, targetHumidity = -1;  // percent
   int8_t defrost = -1, filterAlert = -1, display = -1, followMe = -1;  // 0 / 1
+};
+
+// Code numbers a unit sends whose meaning is not known (TCL) or not confirmed (Haier smartAir2). They are no error
+// code: they never go into ClimateState::error. Bit n % 8 of bits[n / 8] is code n, codes 0..87.
+struct UnitCodes {
+  bool known;  // codes have been read on this link; false: reported as null
+  uint8_t bits[11];
 };
 #endif
 
@@ -58,17 +65,31 @@ inline float setPointStep(float t, bool half) { return half ? std::round(t * 2.0
 
 // The setting names of the API's commands, as bits of AcProtocol::failedKeys() (midea-props-design.md, Addendum 17
 // critique B3 and S3). The order is that of the names in api_core.cpp. A power command of a module without a power
-// extra is the mode.
+// extra is the mode. The keys of the further Midea controls are the last ones and exist only under MSB_TELEMETRY, where
+// the masks have 64 bits.
 enum ApiKey : uint8_t {
   AK_TARGET, AK_MODE, AK_FAN, AK_SWING, AK_POWER, AK_TURBO, AK_MUTE, AK_SLEEP, AK_HEALTH, AK_CLEAN, AK_DISPLAY,
   AK_MILDEW, AK_FAHRENHEIT, AK_POWER_LIMIT, AK_POWER_LIMIT_VALUE, AK_VERTICAL_LOUVER, AK_HORIZONTAL_LOUVER, AK_ECO,
   AK_COMFORT, AK_BEEPER, AK_VERTICAL_SWING_RANGE, AK_HORIZONTAL_SWING_RANGE, AK_FAN_STEP, AK_QUIET, AK_HEAT_10C,
-  AK_LOCK_REMOTE, AK_BREEZE_AWAY, AK_IONIZER, AK_FREEZE_PROTECTION, AK_SWING_ANGLE_V, AK_SWING_ANGLE_H, AK_COUNT
+  AK_LOCK_REMOTE, AK_BREEZE_AWAY, AK_IONIZER, AK_FREEZE_PROTECTION, AK_SWING_ANGLE_V, AK_SWING_ANGLE_H,
+#ifdef MSB_TELEMETRY
+  AK_FRESH_AIR, AK_JET_COOL, AK_OUTDOOR_SILENT, AK_IECO, AK_GEAR,
+#endif
+  AK_COUNT
 };
-static_assert(AK_COUNT <= 32, "failedKeys() is a 32 bit mask");
-constexpr uint32_t keyBit(ApiKey k) { return 1u << k; }
+// A set of keys, one bit per ApiKey.
+#ifdef MSB_TELEMETRY
+using KeyMask = uint64_t;
+static_assert(AK_COUNT <= 64, "a KeyMask has 64 bits");
+#else
+using KeyMask = uint32_t;
+static_assert(AK_COUNT <= 32, "a KeyMask has 32 bits");
+#endif
+// The AUX, Haier and TCL modules keep their masks in 32 bits: none of their keys may lie above bit 31.
+static_assert(AK_SWING_ANGLE_H < 32, "the keys of AUX, Haier and TCL fit 32 bits");
+constexpr KeyMask keyBit(ApiKey k) { return static_cast<KeyMask>(1) << k; }
 // The keys a neutral command names.
-inline uint32_t commandKeys(const ClimateCommand &c) {
+inline KeyMask commandKeys(const ClimateCommand &c) {
   return (std::isnan(c.target) ? 0 : keyBit(AK_TARGET)) | (c.mode != -1 ? keyBit(AK_MODE) : 0) |
          (c.fan != -1 ? keyBit(AK_FAN) : 0) | (c.swing != -1 ? keyBit(AK_SWING) : 0) |
          (c.power != -1 ? keyBit(AK_POWER) : 0);
@@ -167,9 +188,9 @@ class AcProtocol {
   virtual uint16_t unfinished() const = 0;
   // keyBit()s of the settings that were accepted and then not sent, refused or left unanswered. A bit is cleared when
   // a newer command for that setting is accepted, and all of them by begin().
-  virtual uint32_t failedKeys() const = 0;
+  virtual KeyMask failedKeys() const = 0;
   // Those of failedKeys() that a later command turned off or overwrote while they waited (state "replaced_keys").
-  virtual uint32_t replacedKeys() const { return 0; }
+  virtual KeyMask replacedKeys() const { return 0; }
   virtual const ClimateState &state() const = 0;
 #ifdef MSB_TELEMETRY
   // Writes the readings the module has now into out, which starts with none; the others are left as they are.
@@ -178,6 +199,14 @@ class AcProtocol {
   virtual uint32_t caps() const = 0;              // CAP_* bits
   // The set points apply() accepts in mode m, degrees C. CL_OFF asks for the limits that hold without a mode.
   virtual void targetRange(ClMode m, float &lo, float &hi) const = 0;
+#ifdef MSB_TELEMETRY
+  // True for a mode in which the dongle sends no set temperature: apply() refuses one, and the
+  // capabilities list the mode in "target"."fixed_modes". A module may answer by a setting (AUX in auto,
+  // auxAutoOwn()), so it is asked each time.
+  virtual bool targetFixed(ClMode m) const { (void)m; return false; }
+  // False: the protocol has no unit codes, and out is left as it was.
+  virtual bool unitCodes(UnitCodes &out) const { (void)out; return false; }
+#endif
   // True for a key of extrasJson() that is a reading: applyExtra() does not take it.
   virtual bool extraReadOnly(const char *key) const { (void)key; return false; }
   // Describes a writable key of extrasJson(); false for a reading and for a key the module does not know.

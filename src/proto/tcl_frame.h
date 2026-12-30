@@ -6,6 +6,8 @@
 //   TCLAC  I-am-nightingale/tclac (no licence), components/tclac/
 //   PROTO  Kannix2005/esphome-tcl-ac (MIT license), PROTOCOL.md, with its recordings under captures/
 //   ACH    adaasch/AC-hack, Readme.md
+//   CODES  kralonur/tcl-ac-original-module-esphome, firmware/components/tcl_ac/ac_report.h: one author's reading of
+//          one version of the original Wi-Fi module's firmware
 //
 // Frame on the wire (PROTO:30-35, ACH:37-41):
 //   BB d1 d2 CMD LEN payload[LEN] XOR
@@ -74,8 +76,13 @@ size_t tclBuildQuery(uint8_t *out);
 size_t tclBuildSet(const TclSettings &s, uint8_t *out);
 
 // Settings and temperatures of a valid status frame (command 03 or 04); false for any other frame. room and
-// outdoor are degrees C.
-bool tclParseStatus(const uint8_t *f, size_t n, TclSettings &s, float &room, float &outdoor);
+// outdoor are degrees C. codes, where given, gets the frame's code flags as UnitCodes::bits holds them (protocol.h);
+// flags in bytes the frame does not carry are clear.
+bool tclParseStatus(const uint8_t *f, size_t n, TclSettings &s, float &room, float &outdoor
+#ifdef MSB_TELEMETRY
+                    , uint8_t *codes = nullptr
+#endif
+);
 
 // Neutral state of parsed settings. False when the unit is on in a mode outside the list; st then keeps its mode.
 // A fan step outside the list leaves st.fan as it was. st.valid follows the return value; st.ms is not written.

@@ -17,4 +17,4 @@ void protoActivate(ProtoId id);
 
 // The failedKeys() of the modules that protoActivate() has stopped since the last call, then forgotten: begin() clears
 // a module's own, and the API still has to name them.
-uint32_t protoDroppedKeys(uint32_t *replaced = nullptr);  // replaced: those of them that had been replaced
+KeyMask protoDroppedKeys(KeyMask *replaced = nullptr);  // replaced: those of them that had been replaced

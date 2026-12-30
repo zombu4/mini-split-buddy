@@ -1125,7 +1125,6 @@ static void testSettings() {
   expect(info.find("\"slot\":2") != std::string::npos && info.find("\"version\":\"" FW_VERSION "\"") != std::string::npos &&
              info.find("\"other_version\":\"2.3.0\"") != std::string::npos && info.find("\"confirmed\":true") != std::string::npos,
          "info: " + info);
-  expect(!hal::ota_policy::uploadRefusal(cfg) == (cfg.web_user[0] != 0), "an upload needs a web login");
   memset(fakeLt.mem + slotOffset(1) + 0x5000, 0xFF, sizeof(OTHER));
   boot();
   info = "{";

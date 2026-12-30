@@ -627,7 +627,53 @@ static void no_write_during_an_upload() {
   expect(saveSsid("new") && storedSsid("new"), "released");
 }
 
+// The off switch of "Unit holds its own temperature in AUTO" lives in the bytes that were padding: every earlier record
+// reads as on, and only the whole pattern is off.
+static void aux_auto_mark_stored() {
+  configDefaults(cfg);
+  expect(auxAutoOwn(cfg) && !cfg.aux_auto_mark[0] && !cfg.aux_auto_mark[1] && !cfg.aux_auto_mark[2],
+         "auto: defaults are on");
+  Config out;
+  const ConfigV2 v2 = makeV2();
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v2), sizeof(v2), out) && auxAutoOwn(out), "auto: v2 on");
+  ConfigV3 v3;
+  memset(&v3, 0, sizeof(v3));
+  v3.magic = CONFIG_MAGIC;
+  v3.version = 3;
+  v3.size = sizeof(v3);
+  v3.crc = configCrcBytes(reinterpret_cast<const uint8_t *>(&v3), offsetof(ConfigV3, crc));
+  memset(&out, 0xFF, sizeof(out));
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v3), sizeof(v3), out) && auxAutoOwn(out), "auto: v3 on");
+  ConfigV4 v4;
+  memset(&v4, 0, sizeof(v4));
+  v4.magic = CONFIG_MAGIC;
+  v4.version = 4;
+  v4.size = sizeof(v4);
+  seal(v4);
+  memset(&out, 0xFF, sizeof(out));
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v4), sizeof(v4), out) && auxAutoOwn(out), "auto: v4 on");
+
+  // A version 5 record with one byte of the pattern wrong, whichever it is, is on.
+  for (int wrong = 0; wrong < 3; wrong++) {
+    blankFlash();
+    configDefaults(cfg);
+    memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+    cfg.aux_auto_mark[wrong] ^= 1;
+    expect(configSave(), "save");
+    memset(&cfg, 0, sizeof(cfg));
+    expect(configLoad() && auxAutoOwn(cfg), "auto: two bytes of three are on");
+  }
+  blankFlash();
+  configDefaults(cfg);
+  memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+  expect(configSave(), "save");
+  memset(&cfg, 0, sizeof(cfg));
+  expect(configLoad() && !auxAutoOwn(cfg), "auto: off survives save and load");
+  expect(configFactoryReset() && configReadStored(out) && auxAutoOwn(out), "auto: a factory reset is on");
+}
+
 int main() {
+  aux_auto_mark_stored();
   clean_sent_day_stored();
   migrate_v2_keeps_wifi();
   migrate_v3_keeps_every_setting();

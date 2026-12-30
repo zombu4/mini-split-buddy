@@ -76,6 +76,8 @@ async function open(protocol, extras, values, caps) {
   const body = new Element("body");
   for (const m of web("index.html").matchAll(/ id="([^"]+)"/g)) (fixed[m[1]] = new Element("div")).id = m[1];
   const ops = new Element("section");
+  // The line about a mode without a set temperature goes beside this one, under the readout.
+  fixed.sending.parentNode = new Element("div");
   const document = {
     body, hidden: false, activeElement: null,
     getElementById: (id) => fixed[id],
@@ -1537,6 +1539,71 @@ async function aux() {
   expect(sent(page) === '{"vertical_louver":0}', "only Swing goes out");
 }
 
+// A mode in which the dongle sends no set temperature (capabilities "target"."fixed_modes"): the value is shown,
+// nothing sets it, and a set point still pending goes without a word.
+async function fixedMode() {
+  const caps = { target: { min: 16, max: 32, step: 0.5, modes: {}, fixed_modes: ["auto"] } };
+  const page = await open("AUX", [], {}, caps);
+  const $ = page.fixed;
+  const note = () => $.sending.parentNode.children.find((e) => e.textContent ===
+    "No set temperature is sent in Auto.");
+  const off = () => $.dn.disabled && $.up.disabled && $.spin.disabled && $.scale.attrs["aria-disabled"] === "true";
+  const on = () => !$.dn.disabled && !$.up.disabled && !$.spin.disabled && $.scale.attrs["aria-disabled"] === "false";
+  expect(on() && note().hidden === true, "fixed: cool sets as before");
+
+  // Still held back when the mode turns: never sent.
+  $.up.onclick();
+  expect($.sp.textContent === "23.5", "fixed: a set point is pending");
+  await page.report({}, { mode: "auto", target: 25 });
+  expect(off() && note().hidden === false && $.sp.textContent === "25", "fixed: auto shows the unit's value");
+  await page.pass(2000);
+  expect(sent(page) === "" && page.heading() === "", "fixed: the held set point is dropped without a message");
+  $.up.onclick();
+  $.dn.onclick();
+  $.scale.onkeydown({ key: "ArrowUp", preventDefault: () => {} });
+  $.spin.value = "20";
+  $.spin.onchange();
+  $.spin.onblur();
+  await page.pass(2000);
+  expect(sent(page) === "" && off() && $.sp.textContent === "25", "fixed: no input sends a set point");
+
+  // Sent and not answered by the state when the mode turns: no message, also after its 10 s.
+  await page.report({}, { mode: "cool", target: 23 });
+  expect(on() && note().hidden === true, "fixed: back in cool");
+  $.up.onclick();
+  await page.pass(800);
+  expect(sent(page) === '{"target":23.5}', "fixed: sent in cool");
+  await page.report({}, { mode: "auto", target: 25 });
+  await page.pass(11000);
+  expect(page.heading() === "" && $.sp.textContent === "25", "fixed: the sent set point ends without a message");
+
+  // Off keeps the controls, and the dongle's refusal is shown as it comes.
+  await page.report({}, { mode: "off" });
+  expect(on() && note().hidden === true, "fixed: off keeps the controls");
+  page.dongle.refuse = "no set temperature while the stored mode is auto: name another mode";
+  $.up.onclick();
+  await page.pass(800);
+  expect(page.heading() === page.dongle.refuse, "fixed: the refusal of an off unit is shown");
+}
+
+// Code numbers of the unit (state "unit_codes"): a Readings row, no row while not known, and nothing on the banner.
+async function unitCodes() {
+  const page = await open("TCL", [], {});
+  const row = () => {
+    const cells = page.fixed.readings.children, i = cells.findIndex((c) => c.textContent === "Unit code");
+    return i < 0 ? null : cells[i + 1].textContent;
+  };
+  expect(row() === null, "unit codes: no row without the key");
+  await page.report({}, { error: null, unit_codes: null });
+  expect(row() === null, "unit codes: no row while not read");
+  await page.report({}, { unit_codes: [] });
+  expect(row() === "none", "unit codes: none");
+  await page.report({}, { unit_codes: [42, 49] });
+  expect(row() === "unit code 42, unit code 49", "unit codes: each number named");
+  expect(page.fixed.banner.textContent.indexOf("code") < 0 && page.fixed.banner.textContent.indexOf("error") < 0,
+    "unit codes: no banner line");
+}
+
 async function others() {
   const haier = choice("vertical_louver", [1, 2, 4, 6, 8, 10, 3], ["a", "b", "c", "d", "e", "f", "g"]);
   const tcl = choice("vertical_louver", [0, 1, 2, 3, 4, 5], ["last", "b", "c", "d", "e", "f"]);
@@ -1545,6 +1612,22 @@ async function others() {
     expect(!page.range("vertical_louver") && page.select("vertical_louver").value === "1", name + ": louver is a select");
     expect(!!page.select("fan_step"), name + ": other choices are selects");
   }
+}
+
+// The further Midea controls (midea-props-design.md 25.3): their names in the page, switches and lists.
+async function further() {
+  const flag = (key) => ({ key, type: "bool", writable: true });
+  const extras = [choice("fresh_air", [0, 40, 60, 80, 100], ["Off", "Low", "Medium", "High", "Boost"]), flag("jet_cool"),
+    flag("outdoor_silent"), flag("ieco"), choice("gear", [100, 75, 50], ["Off", "75", "50"])];
+  const page = await open("Midea", extras, { fresh_air: 0, jet_cool: false, outdoor_silent: false, ieco: false, gear: 100 });
+  const names = { fresh_air: "Fresh air", jet_cool: "Jet cool", outdoor_silent: "Quiet outdoor unit", ieco: "iECO",
+    gear: "Gear" };
+  const texts = page.fixed.extras.all().map((e) => e.textContent);
+  for (const key of Object.keys(names))
+    expect(!!page.row(key) && texts.indexOf(names[key]) >= 0, key + " is named " + names[key]);
+  expect(!!page.select("fresh_air") && !!page.select("gear"), "speed and level are lists");
+  await page.tap("jet_cool");
+  expect(sent(page) === '{"jet_cool":true}', "jet cool is a switch");
 }
 
 async function main() {
@@ -1569,6 +1652,9 @@ async function main() {
   await flags();
   await replacedKeys();
   await errorSeq();
+  await fixedMode();
+  await unitCodes();
+  await further();
   await others();
   for (const what of fails) console.log("FAIL: " + what);
   console.log("control page: " + checks + " checks, " + fails.length + " failed");

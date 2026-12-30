@@ -1,5 +1,5 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// ota_policy.h - what the platforms do differently around updates over the network: who may upload, the settings lock
+// ota_policy.h - what the platforms do differently around updates over the network: the settings lock
 // of an image on trial, the settings of the six-crash stage, the steps of the boot guard. The ESP8266 has none of it:
 // its side returns what the firmware did before these calls existed.
 #pragma once
@@ -8,7 +8,6 @@
 #include "inline.h"
 
 namespace hal::ota_policy {
-HAL_INLINE const char *uploadRefusal(const Config &c);  // why an upload is refused whoever sends it, nullptr if not
 template <class Server> HAL_INLINE bool checkOnly(Server &s);  // the request asks for a check without writing
 HAL_INLINE const char *checkedText();  // after uploadTake(): the answer to a check that passed, else nullptr
 HAL_INLINE bool settingsLocked();      // settings are not written

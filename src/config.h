@@ -7,6 +7,8 @@
 // The last 16 KB of the 1 MB belong to the SDK (core_esp8266_main.cpp:468-469).
 #pragma once
 #include <Arduino.h>
+#include <stddef.h>  // offsetof
+#include <string.h>  // memcmp
 #include "hal/uart_mode.h"  // UartMode
 
 enum Parity : uint8_t { PAR_NONE = 0, PAR_EVEN = 1, PAR_ODD = 2 };
@@ -55,6 +57,9 @@ struct Config {
   // AUX protocol engine
   uint8_t aux_enabled;
   uint8_t ping_reply;
+  // Off switch of "Unit holds its own temperature in AUTO" (auxAutoOwn()). These are the three bytes that were padding
+  // in version 5, so no record changes and every earlier one reads as on.
+  uint8_t aux_auto_mark[3];
   uint32_t poll_ms;          // status poll period (small then big)
   uint16_t reply_timeout_ms; // per-request reply timeout
   uint16_t packet_timeout_ms;// a frame must complete within this time
@@ -93,6 +98,13 @@ struct Config {
 
   uint32_t crc;
 };
+static_assert(offsetof(Config, aux_auto_mark) == 565 && offsetof(Config, poll_ms) == 568 && sizeof(Config) == 836,
+              "the stored layout");
+
+// Config::aux_auto_mark holds this: set temperatures are sent to an AUX unit in auto. Anything else, the zeros of an
+// earlier record among it: the unit holds its own and none is sent.
+static const uint8_t AUX_AUTO_SEND[3] = {0x5A, 0xA5, 0x5A};
+inline bool auxAutoOwn(const Config &c) { return memcmp(c.aux_auto_mark, AUX_AUTO_SEND, sizeof(AUX_AUTO_SEND)) != 0; }
 
 // Frozen copy of the version-4 record, the one with a fixed UTC offset instead of a time zone. It is only read, to carry
 // settings over; never change it.

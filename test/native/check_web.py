@@ -33,7 +33,14 @@ def expect(ok, what):
 web = os.path.join(root, "web")
 header, total = web_embed.generate(web)
 expect(header == web_embed.generate(web)[0], "the same sources give the same header")
-expect(total <= web_embed.BUDGET, "the pages fit the budget")
+expect(total <= web_embed.BUDGET_TELEMETRY, "the pages fit the budget of a build with telemetry")
+regular, regular_total = web_embed.generate(web, False)
+expect(regular_total <= web_embed.BUDGET, "the pages without telemetry fit the budget")
+with open(os.path.join(web, "app.js"), "rb") as f:
+    app = f.read().replace(b"\r\n", b"\n")
+for part in (b"Unit code", b"fixed_modes"):
+    expect(part in app and part not in web_embed.TELEMETRY.sub(b"", app),
+           part.decode() + ": only in the pages of a build with telemetry")
 names = sorted(os.listdir(web))
 expect(re.search(r'#define WEB_ASSETS_HASH "[0-9a-f]{8}"', header) is not None, "asset hash")
 os.makedirs(sys.argv[3], exist_ok=True)

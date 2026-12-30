@@ -1,8 +1,8 @@
 # Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 # PlatformIO pre-build script of the AmebaZ2 environment, in place of tools/web_embed.py: packs the pages of web/ with
 # that script's own functions, after changing a copy where this board differs: the update page takes the .uf2 file, can
-# check it without installing it, shows the two image slots and the state of a trial and asks for a web login first; the
-# over-the-air password is hidden (there is no ArduinoOTA here). web/ itself and the other environments are not touched.
+# check it without installing it and shows the two image slots and the state of a trial; the over-the-air password is
+# hidden (there is no ArduinoOTA here). web/ itself and the other environments are not touched.
 # Each change names the text it replaces and how often that text is there; any other count fails the build.
 import importlib.util
 import os
@@ -21,7 +21,6 @@ STATE_JS = """function showState(u){
   if(u.rolled_back)rows.push(["Rolled back","the last update was taken back"]);
   var dl=$("state");dl.textContent="";
   rows.forEach(function(r){var t=document.createElement("dt"),v=document.createElement("dd");t.textContent=r[0];v.textContent=r[1];dl.appendChild(t);dl.appendChild(v)});
-  if(!u.login_set){$("drop").hidden=true;$("install").hidden=true;$("check").hidden=true;say("Set a web login first (Settings): without one the dongle takes no update.",true)}
 }
 """
 
@@ -36,9 +35,8 @@ CHANGES = [
     ("update.html", '<p class="help">Also possible: ArduinoOTA on port 8266 with espota.py -f firmware.bin.gz. '
      "PlatformIO's upload sends the raw firmware.bin, which does not fit beside version 2.0.0; use it for flashing "
      "over serial only.</p>",
-     '<p class="help">Set a web login after installing and after a factory reset: until then anyone on your network '
-     'can set one. A new version is kept after 10 healthy minutes in which the web page was used; else the previous '
-     'one returns.</p>\n    <dl class="kv" id="state"></dl>', 1),
+     '<p class="help">Without a web login anyone on your network can install a signed release. A new version is '
+     'kept after 10 healthy minutes in which the web page was used; else the previous one returns.</p>\n    <dl class="kv" id="state"></dl>', 1),
     ("update.js", 'function pick(f){\n  file=null;$("install").disabled=true;say("");',
      STATE_JS + 'function pick(f){\n  file=null;$("install").disabled=true;$("check").disabled=true;say("");', 1),
     ("update.js", '  var gz=/\\.gz$/i.test(f.name),free=info&&info.update_free;\n', '', 1),
@@ -116,7 +114,7 @@ def pack_to(project_dir, build_dir):
     sys.path.insert(0, os.path.join(project_dir, "tools"))
     import web_online
     web_online.adapt(web, "rtl")
-    text, total = embed.generate(web, False)  # no MSB_TELEMETRY in this build
+    text, total = embed.generate(web, True)  # with the blocks of MSB_TELEMETRY (platformio.ini, [rtl])
     if total > BUDGET:
         raise ValueError("web pages: %d bytes gzipped, at most %d" % (total, BUDGET))
     out_dir = os.path.join(build_dir, "web_assets")

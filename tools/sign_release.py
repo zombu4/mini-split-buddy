@@ -7,16 +7,20 @@
 # The signed files get the release asset names, with licenses.zip and SHA256SUMS.txt beside them. A version with a suffix other than
 # -rcN is a test build: its statement says so and it is never published. A release and a pre-release carry both
 # boards' files; of a test build, --esp "" or --rtl "" leaves one board out.
+# Nothing is written if an image, licenses.zip or the notes hold the signer's home directory or account name in a path,
+# or a string of src/secrets.h (4 characters or more, not the time zone).
 #   tools/sign_release.py --selftest --key <release key file> --backup-key <backup key file>
 # writes src/hal/ambz2/selftest_sig.h.
 import argparse
 import getpass
 import hashlib
+import io
 import os
 import re
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +32,13 @@ LATEST = "https://github.com/zombu4/mini-split-buddy/releases/latest"
 PRIVATE = (("an e-mail address", r"[\w.+-]+@[\w-]+\.[\w.]+"),
            ("an IP address", r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"),
            ("a home directory path", r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)\w+|~/"))
+# Of src/secrets.h: comments, character and string literals; and the lines whose strings are not private (an included
+# file name, and the time zone, a public example rule).
+C_TOKEN = re.compile(rb'(?<![A-Za-z0-9_])(?:u8|[uUL])?R"([^ ()\\\n]*)\((.*?)\)\1"|//[^\n]*|/\*.*?\*/'
+                     rb'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'', re.S)
+PUBLIC_LINES = re.compile(rb"^[ \t]*#[ \t]*(?:include|define[ \t]+DEFAULT_TIME_ZONE)\b[^\n]*", re.M)
+C_ESCAPE = re.compile(rb"\\(x[0-9A-Fa-f]+|[0-7]{1,3}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", re.S)
+C_LETTERS = {b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v"}
 
 
 def load(path):
@@ -57,11 +68,96 @@ def published_latest():
     raise ReleaseError("the newest published release could not be read")
 
 
-def check_notes(path):
-    text = load(path).decode("utf-8")
+def _unescape(found):
+    code = found.group(1)
+    if len(code) > 1 and code[:1] in (b"u", b"U"):
+        return chr(int(code[1:], 16)).encode("utf-8", "replace")
+    if len(code) > 1 and code[:1] == b"x":
+        return bytes([int(code[1:], 16) & 0xFF])
+    if code[:1] in b"01234567":
+        return bytes([int(code, 8) & 0xFF])
+    return C_LETTERS.get(code, code)
+
+
+def _uncommented(source):
+    return C_TOKEN.sub(lambda t: b" " if t.group(0).startswith((b"//", b"/*")) else t.group(0), source)
+
+
+def c_strings(source):
+    """The values of the string literals of C source; adjacent literals are one value, as the compiler has them."""
+    source = source.replace(b"\r\n", b"\n").replace(b"\\\n", b"")
+    source = PUBLIC_LINES.sub(b"", source)
+    source = _uncommented(source)
+    values, end = [], None
+    for token in C_TOKEN.finditer(source):
+        text = token.group(0)
+        if text.startswith(b"'"):
+            continue
+        value = token.group(2) if token.group(2) is not None else C_ESCAPE.sub(_unescape, text[text.index(b'"') + 1:-1])
+        if end is not None and not source[end:token.start()].strip():
+            values[-1] += value
+        else:
+            values.append(value)
+        end = token.end()
+    return values
+
+
+def private_items(repo):
+    """[(kind, compiled pattern)] of what no released file may hold."""
+    items = []
+    home = os.path.expanduser("~")
+    homes = {h.rstrip("/\\") for h in (home, os.path.realpath(home))} if os.path.isabs(home) else set()
+    for h in sorted(homes):
+        if h and os.path.dirname(h) != h:
+            # Not the start of another account's name.
+            items.append(("the signer's home directory", re.compile(re.escape(os.fsencode(h)) + rb"(?![A-Za-z0-9._-])")))
+    names = {os.path.basename(h) for h in homes}
+    try:
+        names.add(getpass.getuser())
+    except (KeyError, OSError):
+        pass  # no account name known beyond the home directory's
+    for name in sorted(n for n in names if n):
+        n = re.escape(os.fsencode(name))
+        items.append(("the signer's account name in a path",
+                      re.compile(rb"/(?:Users|home)/" + n + rb"/|[A-Za-z]:\\Users\\" + n + rb"\\")))
+    secrets = os.path.join(repo, "src", "secrets.h")
+    if os.path.exists(secrets):
+        for value in c_strings(load(secrets)):
+            if len(value.decode("utf-8", "replace")) >= 4:
+                items.append(("a value of src/secrets.h", re.compile(re.escape(value))))
+    return items
+
+
+def check_private(data, what, items):
+    """ReleaseError naming the file, the kind and the offset of the first item data holds; never the value."""
+    found = []
+    for kind, pattern in items:
+        match = pattern.search(data)
+        if match:
+            found.append((match.start(), kind))
+    if found:
+        at, kind = min(found)
+        raise ReleaseError("%s holds %s at offset %d" % (what, kind, at))
+
+
+def check_notes(path, items):
+    data = load(path)
+    text = data.decode("utf-8")
     for what, pattern in PRIVATE:
         if re.search(pattern, text):
             raise ReleaseError("%s holds %s" % (path, what))
+    check_private(data, os.path.basename(path), items)
+
+
+def checked_licences(items):
+    """The bytes of licenses.zip, its entry names and contents checked."""
+    buffer = io.BytesIO()
+    relsign.licences_zip(buffer)
+    with zipfile.ZipFile(buffer) as archive:
+        for name in archive.namelist():
+            check_private(name.encode(), "%s: an entry name" % relsign.LICENCES_ASSET, items)
+            check_private(archive.read(name), "%s: %s" % (relsign.LICENCES_ASSET, name), items)
+    return buffer.getvalue()
 
 
 def check_keys_in(image, keys, what):
@@ -70,7 +166,7 @@ def check_keys_in(image, keys, what):
             raise ReleaseError("%s was not built with the public keys of src/release_key.h" % what)
 
 
-def prepare(args, keys, latest):
+def prepare(args, keys, latest, items):
     """Checks everything that can be checked before the passphrase is asked for; returns what is to be signed."""
     number = relsign.version_number(args.version)
     if (number & 0xFF) == relsign.FINAL:
@@ -78,7 +174,7 @@ def prepare(args, keys, latest):
         if newest and number < relsign.version_number(newest.lstrip("v")):
             raise ReleaseError("release %s is below the published release %s" % (args.version, newest))
     if args.notes:
-        check_notes(args.notes)
+        check_notes(args.notes, items)
 
     if not (args.esp or args.rtl) or (number & 0xFF and not (args.esp and args.rtl)):
         raise ReleaseError("a release carries the files of both boards")
@@ -91,9 +187,13 @@ def prepare(args, keys, latest):
         if esp_version != args.version:
             raise ReleaseError("%s is version %s, not %s" % (args.esp, esp_version, args.version))
         check_keys_in(esp_image, keys, args.esp)
+        check_private(esp_image, "%s (unpacked)" % os.path.basename(args.esp), items)
     if args.rtl:
         rtl, image = prepare_rtl(args, keys)
-    return number, esp, rtl, image
+        # The file, and the image put together from its blocks: a string can lie across two of them.
+        check_private(rtl, os.path.basename(args.rtl), items)
+        check_private(image, "%s (image)" % os.path.basename(args.rtl), items)
+    return number, esp, rtl, image, checked_licences(items)
 
 
 def prepare_rtl(args, keys):
@@ -142,7 +242,7 @@ def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest
 
     if not (args.version and args.out):
         raise ReleaseError("--version and --out are needed")
-    number, esp, rtl, image = prepare(args, keys, latest)
+    number, esp, rtl, image, licences = prepare(args, keys, latest, private_items(repo))
     passphrase = prompt("Passphrase of the key (Enter if it has none): ") or None
     point = relsign.public_point(args.key, passphrase)
     if point not in keys:
@@ -178,7 +278,8 @@ def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest
         sums.append("%s  %s\n" % (hashlib.sha256(data).hexdigest(), name))
     # The licence texts go with every release (README, "Releases").
     path = os.path.join(args.out, relsign.LICENCES_ASSET)
-    relsign.licences_zip(path)
+    with open(path, "wb") as f:
+        f.write(licences)
     written.append(path)
     sums.append("%s  %s\n" % (hashlib.sha256(load(path)).hexdigest(), relsign.LICENCES_ASSET))
     path = os.path.join(args.out, "SHA256SUMS.txt")

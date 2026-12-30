@@ -79,8 +79,8 @@ class AuxProtocol : public AcProtocol {
   bool busy() const override { return auxBusy(); }
   void numbered(uint16_t seq) override { auxNumbered(seq); }
   uint16_t unfinished() const override { return auxUnfinished(); }
-  uint32_t failedKeys() const override { return auxFailedKeys(); }
-  uint32_t replacedKeys() const override { return auxReplacedKeys(); }
+  KeyMask failedKeys() const override { return auxFailedKeys(); }
+  KeyMask replacedKeys() const override { return auxReplacedKeys(); }
 
   // Built from the engine's state on every call, so it is never older than the last decoded frame.
   const ClimateState &state() const override {
@@ -173,7 +173,12 @@ class AuxProtocol : public AcProtocol {
     a.power = 1;
     a.mode = snap.data[SN_MODE];
     const float target = snap.data[SN_TARGET] / 2.0f;
-    if (snap.data[SN_MODE] != MODE_FAN && target >= 16 && target <= 32) a.setpoint = target;
+    bool ownTarget = snap.data[SN_MODE] != MODE_FAN;  // a mode that takes a set temperature
+#ifdef MSB_TELEMETRY
+    // Where none is sent in auto, the whole command would be refused with one.
+    ownTarget = ownTarget && !(snap.data[SN_MODE] == MODE_AUTO && auxAutoOwn(cfg));
+#endif
+    if (ownTarget && target >= 16 && target <= 32) a.setpoint = target;
     // Every setting is set, whatever the status says after the clean (the Della unit reads mildew off then,
     // measured on a Della unit, 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
     const uint8_t fan = snap.data[SN_FAN];
@@ -213,6 +218,13 @@ class AuxProtocol : public AcProtocol {
     lo = 16.0f;
     hi = 32.0f;
   }
+
+#ifdef MSB_TELEMETRY
+  // One AUX unit (a Della, measured 2026-12-29) acknowledged set temperatures in auto and held 25 C. No status field
+  // read here tells whether a unit would take one, so the setting "Unit holds its own temperature in AUTO" decides for
+  // every AUX unit; it is on unless switched off.
+  bool targetFixed(ClMode m) const override { return m == CL_AUTO && auxAutoOwn(cfg); }
+#endif
 
   // The set frame has its own power bit (AUX_SPEC.md 3.3, body byte 10), and the engine takes power without a mode.
   bool powerDirect() const override { return true; }

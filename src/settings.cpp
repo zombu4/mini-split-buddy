@@ -56,6 +56,9 @@ const SettingsField SETTINGS_FIELDS[] = {
     NUM("packet_timeout_ms", F_U16, packet_timeout_ms, false, 0, G_AUX, PACKET_MIN, PACKET_MAX),
     FLD("display_inverted", F_BOOL, display_inverted, false, 0, G_AUX),
     FLD("hlouver_off_value", F_HLOFF, hlouver_off_value, false, 0, G_AUX),
+#ifdef MSB_TELEMETRY
+    FLD("aux_auto_own", F_AUTOOWN, aux_auto_mark, false, 0, G_AUX),
+#endif
     FLD("mqtt_enabled", F_BOOL, mqtt_enabled, false, SET_APPLY_MQTT, G_MQTT),
     FLD("mqtt_host", F_STR, mqtt_host, false, SET_APPLY_MQTT, G_MQTT),
     NUM("mqtt_port", F_U16, mqtt_port, false, SET_APPLY_MQTT, G_MQTT, PORT_MIN, PORT_MAX),
@@ -127,6 +130,10 @@ static const FieldText TEXTS[] PROGMEM = {
     {"packet_timeout_ms", "Frame timeout", "ms", ""},
     {"display_inverted", "Display bit inverted", "", "For units that report the display switch the other way round."},
     {"hlouver_off_value", "Left-right louver off value", "", ""},
+#ifdef MSB_TELEMETRY
+    {"aux_auto_own", "Unit holds its own temperature in AUTO", "",
+     "On: no set temperature is sent in Auto. Off: it is sent; a unit may take it or keep its own."},
+#endif
     {"mqtt_enabled", "Use MQTT", "", ""},
     {"mqtt_host", "Broker", "", ""},
     {"mqtt_port", "Port", "", ""},
@@ -242,6 +249,9 @@ std::string settingsValue(const Config &c, const SettingsField &f) {
     case F_U16: { uint16_t v; memcpy(&v, p, 2); return std::to_string(v); }
     case F_U32: { uint32_t v; memcpy(&v, p, 4); return std::to_string(v); }
     case F_IP: return c.static_ip ? settingsAddress(p) : std::string();
+#ifdef MSB_TELEMETRY
+    case F_AUTOOWN: return auxAutoOwn(c) ? "1" : "0";
+#endif
   }
   return std::string();
 }
@@ -395,6 +405,16 @@ static std::string readField(Config &n, const SettingsField &f, const std::strin
       break;
     case F_IP:
       break;
+#ifdef MSB_TELEMETRY
+    case F_AUTOOWN: {
+      // Not an F_BOOL: a request without it changes nothing, also one that says it is the form.
+      const int b = readBool(v);
+      if (b < 0) return bad;
+      if (b) memset(p, 0, f.size);
+      else memcpy(p, AUX_AUTO_SEND, sizeof(AUX_AUTO_SEND));
+      break;
+    }
+#endif
   }
   return std::string();
 }
@@ -670,6 +690,9 @@ std::string settingsDescribeField(size_t i) {
   const bool number = f.type == F_U8 || f.type == F_U16 || f.type == F_U32;
   const char *type = f.type == F_STR ? "text" : f.type == F_PASS ? "password" : f.type == F_BOOL ? "bool"
                      : f.type == F_IP ? "ip" : f.type == F_TZ ? "zone" : number ? "number" : "choice";
+#ifdef MSB_TELEMETRY
+  if (f.type == F_AUTOOWN) type = "bool";
+#endif
   std::string j = "{\"name\":" + quoted(f.name) + ",\"group\":" + quoted(groupOf(f.group).id) +
                   ",\"label\":" + quoted(t.label) + ",\"type\":\"" + type + "\",\"reboot\":" +
                   (f.reboot ? "true" : "false");

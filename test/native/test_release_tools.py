@@ -163,14 +163,15 @@ refused("two versions", lambda: relsign.mark_version(
 gzip_fw = module(os.path.join(REPO, "tools", "gzip_fw.py"), "gzip_fw_t")
 
 
-def esp_file(version, key_points):
+def esp_file(version, key_points, extra=b""):
     raw = bytearray(b"\xe9\x01\x03\x40") + bytearray(20000)
     body = relsign.ESP_MARK + version.encode() + b"\0" + b"".join(key_points)
     raw[0x2000:0x2000 + len(body)] = body
+    raw[0x3000:0x3000 + len(extra)] = extra
     return gzip_fw.pack(bytes(raw))
 
 
-def uf2_file(version, key_points, serial, name=relsign.RTL_FIRMWARE):
+def uf2_file(version, key_points, serial, name=relsign.RTL_FIRMWARE, extra=b"", extra_at=0x1400):
     image = bytearray(relsign.test_image())
     struct.pack_into("<I", image, 0xF4, serial)
     image[0x40A0:0x40A0 + len(relsign.RTL_MARK) + 2] = b"\xff" * (len(relsign.RTL_MARK) + 2)  # one version mark
@@ -179,6 +180,8 @@ def uf2_file(version, key_points, serial, name=relsign.RTL_FIRMWARE):
     # A real build holds the mark of the writer's self-test image too, followed by "0" (selftest.h).
     image[0x1180:0x1180 + len(relsign.RTL_MARK) + 2] = relsign.RTL_MARK + b"0\0"
     image[0x1200:0x1200 + 130] = b"".join(key_points)
+
+    image[extra_at:extra_at + len(extra)] = extra
 
     def tag(kind, value):
         return (bytes([len(value) + 4]) + kind.to_bytes(3, "little") + value).ljust((len(value) + 7) & ~3, b"\0")
@@ -301,6 +304,87 @@ built("2.4.1")
 save(rtl_path, uf2_file("2.4.1", public, 7, relsign.RTL_TEST_FIRMWARE)[0])
 refused("the test firmware name in a release", lambda: sign(args("2.4.1")), "test build")
 
+# ---------------------------------------------------------------- private details are never signed
+# A made-up signer and a made-up src/secrets.h in the scratch repository.
+saved = {n: os.environ.get(n) for n in ("HOME", "USER", "LOGNAME", "LNAME", "USERNAME")}
+os.environ.update(HOME="/srv/people/signerhome", USER="signeracct", LOGNAME="signeracct", LNAME="signeracct",
+                  USERNAME="signeracct")
+secrets = os.path.join(repo, "src", "secrets.h")
+save(secrets, rb"""#pragma once
+#include "not_private.h"
+// #define OLD_PASS "commented-away"
+/* "also-commented" */
+#define DEFAULT_WIFI_SSID   "net//work \"one\""   // "a comment"
+#define DEFAULT_WIFI_PASS   "split-" /* between */ "secret"
+#define DEFAULT_HOSTNAME    "abc"
+#define DEFAULT_NTP_SERVER  \
+    "time\056example"
+#define DEFAULT_TIME_ZONE   "EST5EDT,M3.2.0,M11.1.0"
+""")
+expect(sign_release.c_strings(load(secrets)) == [b'net//work "one"', b"split-secret", b"abc", b"time.example"],
+       "the strings of secrets.h")
+
+
+def private_build(esp_extra=b"", rtl_extra=b"", extra_at=0x1400):
+    built("2.4.1")
+    save(esp_path, esp_file("2.4.1", public, esp_extra))
+    save(rtl_path, uf2_file("2.4.1", public, 7, extra=rtl_extra, extra_at=extra_at)[0])
+
+
+def withheld(what, text, value, *more):
+    try:
+        # No passphrase is given: the refusal comes before it is asked for.
+        sign_release.run(args("2.4.1", *more, out="withheld"), repo, answers(), lambda: "2.3.0")
+    except ReleaseError as error:
+        expect(text in str(error) and value not in str(error), "%s: refused with %r" % (what, str(error)))
+    else:
+        expect(False, "%s: not refused" % what)
+    expect(not os.path.exists(os.path.join(work, "withheld")), "%s: nothing written" % what)
+
+
+for value, kind in ((b"/srv/people/signerhome/sdk/a.c", "the signer's home directory"),
+                    (b"/srv/people/signerhome\0", "the signer's home directory"),
+                    (b"/Users/signeracct/a.c", "the signer's account name"),
+                    (b"/home/signerhome/a.c", "the signer's account name"),
+                    (b"D:\\Users\\signeracct\\a.c", "the signer's account name"),
+                    (b'net//work "one"', "a value of src/secrets.h"),
+                    (b"split-secret", "a value of src/secrets.h"),
+                    (b"time.example", "a value of src/secrets.h")):
+    private_build(esp_extra=value)
+    withheld("ESP image, " + kind, "esp.bin.gz (unpacked) holds " + kind, value.decode())
+    private_build(rtl_extra=value)
+    withheld("UF2, " + kind, "rtl.uf2 holds " + kind, value.decode())
+private_build(esp_extra=b"split-secret")
+withheld("the offset", "at offset %d" % 0x3000, "split-secret")
+private_build(rtl_extra=b"/Users/signeracct/a.c", extra_at=0x14F8)
+withheld("a path across two UF2 blocks", "rtl.uf2 (image) holds the signer's account name in a path at offset %d"
+         % 0x14F8, "signeracct")
+
+# Other accounts' paths, short and public values and commented-out strings are signed.
+allowed = (b"/Users/builder/newlib/a.c\0/home/runner/b.c\0C:\\Users\\other\\c.c\0/Users/signeracct2/d.c\0"
+           b"/srv/people/signerhome2/e.c\0abc\0EST5EDT,M3.2.0,M11.1.0\0commented-away\0also-commented\0"
+           b"not_private.h\0a comment\0")
+private_build(esp_extra=allowed, rtl_extra=allowed)
+expect(len(sign(args("2.4.1", out="allowed"))) == 4, "what is not private is signed")
+
+notes = os.path.join(work, "notes.md")
+private_build()
+for value, kind in (("split-secret", "a value of src/secrets.h"),
+                    ("in /srv/people/signerhome", "the signer's home directory")):
+    save(notes, value.encode())
+    withheld("notes, " + kind, "notes.md holds " + kind, value, "--notes", notes)
+save(notes, b"Faster updates.")
+expect(len(sign(args("2.4.1", "--notes", notes, out="clean-notes"))) == 4, "clean notes")
+# licenses.zip: a made-up value that a licence text holds.
+save(secrets, b'#define DEFAULT_HOSTNAME "General Public"\n')
+withheld("licenses.zip", "licenses.zip: ", "General Public")
+os.remove(secrets)
+for name, value in saved.items():
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
 test_repo_header = os.path.join(repo, "src", "release_key.h")
 save(test_repo_header, relsign.key_header(*relsign.keys_of(os.path.join(HERE, "test_keys", "test_release_key.h")),
                                           False).encode())
@@ -327,7 +411,7 @@ expect("Online update" in page and "minisplit-buddy-4m.bin.gz" in page and "Offe
 expect('id="sigoff" hidden>Signature checking is off<' in page and 'id="sigbtn"' in page, "the signature warning and button")
 embed = module(os.path.join(REPO, "tools", "web_embed.py"), "web_embed_t")
 _, total = embed.generate(web4, True)
-expect(total <= embed.BUDGET, "the signed 4 MB pages fit the budget: %d bytes" % total)
+expect(total <= embed.BUDGET_TELEMETRY, "the signed 4 MB pages fit the budget: %d bytes" % total)
 
 # The online card's script on a stub page.
 STUB = """

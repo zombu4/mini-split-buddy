@@ -34,6 +34,45 @@ const uint8_t SET_SLEEP = 0x01;    // byte 19
 // (TCLAC tclac.cpp:512-513, 528; PROTO:132-135).
 const uint8_t VANE_FULL = 0x08;
 
+#ifdef MSB_TELEMETRY
+// The code flags of a status frame (CODES ac_report.h:33-72): the code of bits 0..7 of the byte at, 0 = no code. A
+// unit with no recorded fault has been seen to set 42 and 49 for about 45 s (CAP, 2026-12-15-B-heat-presets.jsonl), so
+// a code says nothing about a fault. Codes 81 and 82 are in byte 67, which no accepted length carries. Code 1 has two
+// source bits.
+struct CodeByte {
+  uint8_t at;
+  uint8_t code[8];
+};
+const CodeByte CODE_BYTES[] = {
+    {16, {56, 57, 0, 1, 54, 55, 52, 53}},
+    {41, {1, 2, 3, 4, 5, 6, 7, 8}},
+    {42, {9, 10, 11, 12, 13, 14, 15, 16}},
+    {43, {17, 18, 19, 20, 21, 22, 23, 24}},
+    {44, {0, 0, 0, 0, 25, 0, 26, 78}},
+    {56, {27, 28, 29, 30, 31, 32, 33, 0}},
+    {57, {34, 35, 36, 37, 38, 39, 40, 0}},
+    {58, {41, 42, 43, 44, 45, 46, 47, 0}},
+    {59, {48, 49, 50, 51, 64, 0, 0, 0}},
+    {65, {0, 0, 0, 0, 0, 0, 80, 0}},
+    {66, {0, 0, 0, 0, 0, 0, 79, 0}},
+};
+// In bytes 56..59 bit 7 set tells to ignore the byte.
+const uint8_t CODE_SUPPRESS_FIRST = 56, CODE_SUPPRESS_LAST = 59, CODE_SUPPRESS = 0x80;
+
+// f is a valid frame: its checksum is at TCL_HEADER + LEN, and no byte from there on is read.
+void readCodes(const uint8_t *f, uint8_t *bits) {
+  memset(bits, 0, sizeof(UnitCodes::bits));
+  const size_t end = TCL_HEADER + f[TCL_OFS_LEN];
+  for (const CodeByte &b : CODE_BYTES) {
+    if (b.at >= end) continue;
+    const uint8_t v = f[b.at];
+    if (b.at >= CODE_SUPPRESS_FIRST && b.at <= CODE_SUPPRESS_LAST && (v & CODE_SUPPRESS)) continue;
+    for (uint8_t i = 0; i < 8; i++)
+      if ((v >> i & 1) && b.code[i]) bits[b.code[i] / 8] |= static_cast<uint8_t>(1u << (b.code[i] % 8));
+  }
+}
+#endif
+
 // Status mode values (TCLAC tclac.h:53-57, PROTO:193, ACH:121).
 int8_t modeFromStatus(uint8_t v) {
   switch (v) {
@@ -119,7 +158,11 @@ size_t tclBuildSet(const TclSettings &s, uint8_t *out) {
   return TCL_SET_LEN;
 }
 
-bool tclParseStatus(const uint8_t *f, size_t n, TclSettings &s, float &room, float &outdoor) {
+bool tclParseStatus(const uint8_t *f, size_t n, TclSettings &s, float &room, float &outdoor
+#ifdef MSB_TELEMETRY
+                    , uint8_t *codes
+#endif
+) {
   if (!tclFrameValid(f, n)) return false;
   if (f[TCL_OFS_CMD] != TCL_CMD_SET && f[TCL_OFS_CMD] != TCL_CMD_POLL) return false;
   s.power = f[ST_MODE] & ST_POWER;
@@ -141,6 +184,9 @@ bool tclParseStatus(const uint8_t *f, size_t n, TclSettings &s, float &room, flo
   // (byte 17 * 2 + bit 3 of byte 18) / 5 - 20 (PROTO:206).
   room = (f[ST_ROOM] * 2 + ((f[ST_ROOM_HALF] & ST_ROOM_HALF_BIT) ? 1 : 0)) / 5.0f - 20.0f;
   outdoor = static_cast<float>(f[ST_OUTDOOR]) - 20.0f;
+#ifdef MSB_TELEMETRY
+  if (codes) readCodes(f, codes);
+#endif
   return true;
 }
 
@@ -168,7 +214,7 @@ bool tclDecodeStatus(const TclSettings &s, float room, float outdoor, ClimateSta
   st.outdoor = outdoor;
   st.error = 0;
 #ifdef MSB_TELEMETRY
-  st.errorKnown = false;  // none of the sources names an error field
+  st.errorKnown = false;  // the status has no error code: its flags are unit codes of unknown meaning (readCodes)
 #endif
   st.valid = modeOk;
   return modeOk;

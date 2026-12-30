@@ -27,9 +27,9 @@ class Fake : public AcProtocol {
   void loop() override {}
   bool linkUp() const override { return false; }
   bool busy() const override { return false; }
-  uint32_t failedKeys() const override { return failed; }
+  KeyMask failedKeys() const override { return failed; }
   uint32_t failed = 0;
-  uint32_t replacedKeys() const override { return replaced; }
+  KeyMask replacedKeys() const override { return replaced; }
   uint32_t replaced = 0;
   void numbered(uint16_t) override {}
   uint16_t unfinished() const override { return 0; }
@@ -110,7 +110,7 @@ int main() {
   expect(protoDroppedKeys() == 0, "given once");
 
   // Round 22 R22-6: with them, which of them had been replaced; a later module's plain failure of a key wins.
-  uint32_t replaced = 99;
+  KeyMask replaced = 99;
   m.failed = 5;
   m.replaced = 5;
   a.failed = 2;

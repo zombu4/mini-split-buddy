@@ -318,6 +318,18 @@ int main(int argc, char **argv) {
   boot();
   expect(mode == BOOT_NORMAL && saveSsid("again") && vaultHas("again"), "and normal work after it");
 
+  // "Unit holds its own temperature in AUTO" switched off is in the vault and stays after a boot. A later save by the
+  // 1 MB build, whose record never held the mark, is taken as a whole: on.
+  migrated("auto");
+  expect(auxAutoOwn(cfg), "auto: on after the move");
+  memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+  Config held;
+  expect(configSave() && vaultReadRecord(held) && !auxAutoOwn(held), "auto: off reaches the vault");
+  expect(boot() && !auxAutoOwn(cfg), "auto: still off after a boot");
+  put(OLD_B, settings("back1m"), 2);
+  expect(boot() && !strcmp(cfg.wifi_ssid, "back1m") && auxAutoOwn(cfg) && vaultReadRecord(held) && auxAutoOwn(held),
+         "auto: the 1 MB build's later save is on");
+
   printf("layout 4m: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

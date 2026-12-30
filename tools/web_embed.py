@@ -3,7 +3,7 @@
 # src/web.cpp to serve. The header is generated under the build directory ($BUILD_DIR/web_assets), not in src/: it is
 # build output, so it stays out of the source tree (and out of the "-dirty" mark of tools/build_id.py), and every
 # environment gets its own. It is rewritten only when its content changes, so web.cpp is recompiled only when web/ has
-# changed. The build fails if the gzipped files take more than BUDGET bytes.
+# changed. The build fails if the gzipped files take more than BUDGET bytes (BUDGET_TELEMETRY with MSB_TELEMETRY).
 # Only code is packed (strip below): the sources keep their comments and layout, the flash does not. The one exception is
 # the licence comment at the start of each file, which check_web.py requires in the shipped bytes. Newlines that carry
 # meaning stay: in JavaScript (automatic semicolon insertion, ECMA-262 12.10) and in HTML (white space between text and
@@ -20,6 +20,7 @@ import zlib
 # The pages live in flash and are sent from there, so their size costs flash and update room, not RAM. tools/gzip_fw.py
 # checks after the build that the image with them still fits the update room.
 BUDGET = 32768
+BUDGET_TELEMETRY = 36 * 1024  # the pages of a build with MSB_TELEMETRY (4 MB of flash; web_ui.py has the RTL limit)
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8"}
 
@@ -371,9 +372,11 @@ def build(env):
     web = os.path.join(env.subst("$PROJECT_DIR"), "web")
     if "MSB_ONLINE_UPDATE" in defines:
         web = signed_pages(env.subst("$PROJECT_DIR"), env.subst("$BUILD_DIR"))
-    text, total = generate(web, "MSB_TELEMETRY" in defines)
-    print("web pages: %d bytes gzipped (at most %d)" % (total, BUDGET))
-    if total > BUDGET:
+    telemetry = "MSB_TELEMETRY" in defines
+    text, total = generate(web, telemetry)
+    budget = BUDGET_TELEMETRY if telemetry else BUDGET
+    print("web pages: %d bytes gzipped (at most %d)" % (total, budget))
+    if total > budget:
         sys.stderr.write("web pages exceed the budget\n")
         env.Exit(1)
     write_if_changed(os.path.join(out_dir, "web_assets.h"), text)

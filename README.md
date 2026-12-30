@@ -31,6 +31,16 @@ A Midea unit that reports them in its capability reply also gets these settings;
 | Keep air off people | aims the louvers so the air does not blow straight at people; on / off, in cool, dry and fan only |
 | Ionizer | on / off |
 | Vertical and horizontal swing angle | 1, 25, 50, 75 or 100 %; the unit reports 0 when no angle is set, shown as "Default" |
+| Fresh air | untested; off, low, medium, high or boost (4 MB and RTL8720CF builds) |
+| Jet cool | untested; on / off (4 MB and RTL8720CF builds) |
+| Quiet outdoor unit | untested; on / off (4 MB and RTL8720CF builds) |
+| iECO | untested; on / off, not switched on in cool or heat unless the unit names that mode (4 MB and RTL8720CF builds) |
+| Gear | untested; power limit level: off, 75 or 50 on some units, off, 80, 60, 40, 20 or 1 on others (4 MB and RTL8720CF builds) |
+
+**Untested:** fresh air, jet cool, quiet outdoor unit, iECO and gear have not been tried on any unit. They were written
+from the protocol as others published it. A control appears only when the unit's capability reply announces the
+function and a read has named its value, and none is taken while the unit is off. The MRCOOL unit named below announces
+none of them.
 
 Tried on a MRCOOL unit (2026-12-27/28): the self clean start and its end, "Keep air off people" (the key
 `breeze_away`) on and off, the ionizer on and off, and both swing angles at 1, 25, 50, 75 and 100. The unit refuses an
@@ -73,6 +83,26 @@ Measured on a Della (AUX protocol) unit on 2026-12-26:
 - After the dongle's ping reply `BB 00 01 80 01 00 08 00 1C 27 00 00 00 00 00 00 1E 58`, the big status request
   `BB 00 06 80 00 00 02 00 21 01 1B 7E` returns a 35-byte status frame.
 - Frames sent at 8N1 got no reply.
+
+Measured on the same unit on 2026-12-29: in mode auto it acknowledged set frames for 21 °C and 20 °C and held 25 °C. The
+4 MB and RTL8720CF builds therefore take no set temperature for an AUX unit in auto (the page's controls are disabled
+there, and a command is refused) while **Unit holds its own temperature in AUTO** is on, in the AUX section of the
+settings page; it is on by default. For an AUX unit that takes a set temperature in auto, switch it off: the temperature
+is then sent as in any mode.
+
+## Unit codes (TCL and Haier smartAir2)
+
+The 4 MB and RTL8720CF builds show code numbers that a TCL or a Haier smartAir2 unit sends, as `unit code N`: in a
+Readings row of the control page, as `unit_codes` in the state, and as a Home Assistant sensor named **Unit code**.
+**Untested:** neither protocol has been tried on a unit, and no nonzero smartAir2 report from a unit was found.
+
+- A code is not an error. What a TCL code means is not known, and the names published for the smartAir2 ones are not
+  confirmed on such a unit. `error` stays `null`, and there is no banner, alarm or problem sensor.
+- TCL: the codes are flags in the status, read as one author's reading of one version of the original Wi-Fi module's
+  firmware gives them. Recordings of a unit with no recorded fault show codes 42 and 49 for about 45 seconds in heat
+  mode. Codes 81 and 82 are in a byte that no accepted status length carries.
+- Haier smartAir2: the codes are those of the last alarm report the unit sent, which the dongle does not confirm. How
+  often a unit sends one, and whether it sends an empty one when a code goes away, is not known.
 
 Frame layout, checksum, field decoding and the command encoding are in `reference/AUX_SPEC.md`. That spec is
 taken from GrKoR's [esphome_aux_ac_component](https://github.com/GrKoR/esphome_aux_ac_component) and
@@ -226,14 +256,14 @@ cable without erasing the flash asks nothing: if the regular firmware saved chan
 4 MB build takes those over the ones in the vault; if it saved none, it takes the ones the 4 MB build saved last.
 
 **Going back.** The transition firmware and the 4 MB build before 2.4.0 take the regular `firmware.bin.gz` as an
-upload. The signed 4 MB build (2.4.0 on) refuses unsigned files, the regular and the transition file among them, so
+upload. The rollback from the transition firmware to the 1 MB image was not tested. The signed 4 MB build (2.4.0 on) refuses unsigned files, the regular and the transition file among them, so
 going back from it needs a serial cable, or the signature check switched off at the dongle
 ("Installing something else", below). The regular firmware reads the settings from where it had them before the move, so it starts with the settings
 of that time, not with changes made in the 4 MB build (after a factory reset there, with defaults). The vault still
 holds the newer ones for a later move (above). Going back from the 4 MB build makes the bootloader copy from above
 1 MB while it rewrites the first sector; a reset during that copy may leave a dongle that needs a serial cable.
-The regular image lacks what only the 4 MB build has room for: the unit's readings from a Midea unit, the nulling of
-old AUX readings, and `"error": null` where no error code is read (it reports 0 there).
+The regular image lacks what only the 4 MB build (and the RTL8720CF build) has: the unit's readings from a Midea unit,
+the unit codes, the Midea fresh air, jet cool, quiet outdoor unit, iECO and gear controls, the nulling of old AUX readings, and `"error": null` where no error code is read (it reports 0 there).
 
 **How the 4 MB build treats the settings.** It keeps them in two copies (`0x3FB000`, `0x3EF000`) and writes every
 save into the vault (`0x3F6000`, `0x3F7000`) as well. If the vault cannot be brought up to date, a firmware upload is
@@ -256,8 +286,13 @@ release newer than the running one.
 
 - **Check for updates** on the **Update** page asks GitHub for the newest release. It reports only; it never installs.
   **Check once a day** does the same by itself. It is off unless switched on.
-- **Install** downloads the file and verifies it before anything is switched over. It needs a web login and a release
-  newer than the running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
+- **Open the page by address or name.** An update, its switches and the signature switch are taken only from the page
+  opened by the dongle's IP address or `name.local`, not through another DNS name such as a router's `name.lan` or a
+  proxy's.
+- **Without a web login** any device on your network can install a newer signed release, upload a signed file (a signed
+  test build too) and ask for the signature check to be switched off (below). Set a web login to prevent this.
+- **Install** downloads the file and verifies it before anything is switched over. It needs a release newer than the
+  running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
   uploads wait; the factory-reset button still works.
 - **Offer pre-releases** (off unless switched on) includes versions such as `2.4.1-rc1`. A dongle on a pre-release
   with the switch off stays on it until a newer full release appears.
@@ -271,18 +306,20 @@ release newer than the running one.
 **Installing something else: switching the signature check off.** The dongle is yours. **Require signed firmware** is
 on by default; with it off, the Update page and ArduinoOTA also take unsigned files and older versions, and the page
 says "Signature checking is off". The online install is not affected: the server's certificate is not checked, so the
-signature is what tells a download from GitHub apart from one that someone on the way made. A stolen web login alone
-cannot switch the check off, because it takes the plug:
+signature is what tells a download from GitHub apart from one that someone on the way made. Switching it off takes a
+power cycle at the unit. Without a web login a device on your network can keep a request waiting, so that any power cut
+counts as that power cycle, and can then switch the check off and install unsigned firmware. Set a web login to
+prevent this. The steps:
 
-1. Set a web login if there is none. On the **Update** page press **Switch signature checking off**.
+1. On the **Update** page press **Switch signature checking off**.
 2. Within 10 minutes, pull the dongle's plug and put it back. A restart from the page, a crash or a reset does not
    count and drops the request.
 3. Within 10 minutes after that, press **Confirm: checking off** on the Update page.
 
 While a request is pending, and while the check is off, every page says so, a page already open within half a minute.
 Asking again while a request is pending changes nothing. A restart drops it, so if you did
-not make it, restart the dongle from the Control or Settings page and change the web password: until that restart or
-the next power cycle the request stands.
+not make it, restart the dongle from the Control or Settings page and set or change the web password: until that restart
+or the next power cycle the request stands.
 
 **Require signed firmware** on the same page switches it on again at once, and so does a factory reset. A serial cable
 works whatever the setting is. With the check off, a file still has to be a firmware for this chip that fits. On the
@@ -319,8 +356,8 @@ The build `pio run -e rtl8720cf` is for the Midea dongle `MD_RTL8720_V1.1` (RTL8
 UART0, RX PA13 and TX PA14. Nothing of it has been run on hardware yet with network updates; do the checks of the
 design (Addendum 24, C1-C13) with a serial adapter attached before relying on them.
 
-- **First install:** by serial cable. Then **set a web login first**, and again after a factory reset: without one the
-  dongle takes no update, and until one is set anyone on the network can set it.
+- **First install:** by serial cable. Set a web login if others share the network: without one anyone on it can install
+  a signed release and change the settings.
 - **Updates:** upload the signed `.uf2` file of a release on the update page, or install it from GitHub (above). **Check only** reads the file and writes nothing. The new image
   goes into the slot that is not running; the running one stays.
 - **Trial:** a new image keeps itself once it has run 10 minutes in normal mode, joined to the network the whole time,
@@ -416,7 +453,8 @@ The full list with requests and responses is in [docs/api.md](docs/api.md). With
 ask for no login.
 
 The pages are the files of `web/`. The build gzips them into the firmware (`tools/web_embed.py`) and stops if they
-take more than 32 KB (36 KB on the RTL8720CF, whose image slot is larger); they load nothing from the internet.
+take more than 32 KB (36 KB in the 4 MB build and on the RTL8720CF, whose image slot is larger); they load nothing
+from the internet.
 
 ## Time zone
 
@@ -450,7 +488,8 @@ unit that was on is set back to what it was doing when the clean has ended (see 
   left to it.
 - **A running unit** (AUX, Midea) is cleaned too, and set back afterwards:
   - The dongle notes the settings. Midea: mode, set point, fan, swing, preset, ionizer, Fahrenheit display, "Keep air
-    off people" and swing angles. AUX: mode, set point, fan, turbo, quiet, sleep, health, mildew, display, Fahrenheit
+    off people", swing angles and, where the unit has them, fresh air, jet cool, quiet outdoor unit, iECO and gear
+    (untested). AUX: mode, set point, fan, turbo, quiet, sleep, health, mildew, display, Fahrenheit
     display, louvers and power limit.
   - Midea takes the start while on and switches itself off. An AUX unit is switched off first, and the start follows
     20 s later, when the lid has closed. Home Assistant and openHAB show the unit as off.

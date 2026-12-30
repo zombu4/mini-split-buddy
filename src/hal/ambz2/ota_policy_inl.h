@@ -5,8 +5,6 @@
 #include "boot_guard.h"
 
 namespace hal::ota_policy {
-// Without a web login any client of the network could replace the firmware.
-HAL_INLINE const char *uploadRefusal(const Config &c) { return c.web_user[0] ? nullptr : "set a web login first"; }
 template <class Server> HAL_INLINE bool checkOnly(Server &s) { return s.hasArg("check"); }
 HAL_INLINE const char *checkedText() {
   return ambz2guard::uploadWasCheckOnly() ? "the file checks out; nothing was written" : nullptr;

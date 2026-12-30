@@ -34,7 +34,7 @@ static void expect(bool ok, const std::string &what) {
 
 struct Server {
   hal::http::Upload up;
-  std::string origin, host = "dongle", user = "me", pass = "secret", body;
+  std::string origin, host = "192.0.2.5", user = "me", pass = "secret", body;
   std::string testbuild, version, daily, prerelease;
   int status = 0;
   hal::http::Upload &upload() { return up; }
@@ -131,14 +131,55 @@ int main() {
   post();
   expect(server.status == 200, "the next one is taken");
 
-  // Without a web login nothing is installed.
+  // Without a web login a release is installed.
   server.version = "2.4.1";
   handleOnlineInstall();
-  expect(server.status == 409 && calls == 0 && server.body.find("set a web login first") != std::string::npos,
-         "install without a login");
+  expect(server.status == 200 && calls == 1 && installed == "2.4.1", "install without a login");
+
+  // A Host that does not name the dongle, with an Origin that matches it: refused with and without a login.
+  server.host = "attacker.example";
+  server.origin = "http://attacker.example";
+  for (const char *user : {"", "me"}) {
+    strcpy(cfg.web_user, user);
+    strcpy(cfg.web_pass, *user ? "secret" : "");
+    void (*const requests[])() = {handleOnlineCheck, handleOnlineInstall, handleOnlineOptions};
+    for (auto request : requests) {
+      calls = 0;
+      server.status = 0;
+      request();
+      expect(server.status == 403 && calls == 0 && server.body.find("name.local") != std::string::npos,
+             std::string("a foreign Host, user ") + user);
+    }
+    post();
+    expect(server.status == 403 && reboots == 0, std::string("a foreign Host on an upload, user ") + user);
+  }
+  cfg.web_user[0] = cfg.web_pass[0] = 0;
+  server.host = std::string(cfg.hostname) + ".local";
+  server.origin = "http://" + server.host;
+  post();
+  expect(server.status == 200 && reboots == 1, "an upload by name.local");
+  server.host = "192.0.2.5";
+  server.origin = "";
+
+  // Six crashes: the compiled defaults have no login, the stored record's is asked for.
+  memset(fakeFlash.mem, 0xFF, sizeof(fakeFlash.mem));
   strcpy(cfg.web_user, "me");
-  handleOnlineInstall();
-  expect(server.status == 200 && installed == "2.4.1", "with one");
+  strcpy(cfg.web_pass, "secret");
+  expect(configSave(), "a stored login");
+  configDefaults(cfg);
+  gBootMode = BOOT_SAFE_DEFAULTS;
+  server.pass = "wrong";
+  post();
+  expect(server.status == 401 && reboots == 0, "safe defaults: an upload needs the stored login");
+  server.pass = "secret";
+  post();
+  expect(server.status == 200 && reboots == 1, "safe defaults: with it");
+  gBootMode = BOOT_NORMAL;
+  server.pass = "wrong";
+  post();
+  expect(server.status == 200 && reboots == 1, "normal mode: the login of cfg, none here");
+  server.pass = "secret";
+
   authorized = false;
   calls = 0;
   handleOnlineCheck();

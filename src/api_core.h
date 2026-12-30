@@ -24,6 +24,10 @@ bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &
 // False if a request with this Origin header may come from another site's page: origin is not empty and its host and
 // port differ from the Host header. Used for POST requests.
 bool apiOriginAllowed(const char *origin, const char *host);
+// True if a Host header names this dongle: an IPv4 address in dotted form, an IPv6 address in brackets, name, or
+// name.local. A port and one trailing dot do not count, letters compare without case. Used for the update and signing
+// requests.
+bool apiHostAllowed(const char *host, const char *name);
 std::string apiEscape(const std::string &s);  // for use between the quotes of a JSON string
 // s cut to max bytes at most, not inside a UTF-8 sequence: for a message that has to fit a fixed buffer.
 std::string apiClip(const std::string &s, size_t max);
@@ -50,8 +54,13 @@ void apiTargetSpan(const AcProtocol &p, float &lo, float &hi);
 // protocol goes between quotes as it is: it must be a short fixed literal that needs no JSON escaping. The only
 // values are the name() of the four modules, which test_detect.cpp checks.
 std::string apiClimateJson(const char *protocol, bool link, const ClimateState *st, const std::string &extras,
-                           uint16_t cmdSeq, uint32_t failedKeys, const uint16_t *errorSeq = nullptr,
-                           uint32_t replacedKeys = 0);
+                           uint16_t cmdSeq, KeyMask failedKeys, const uint16_t *errorSeq = nullptr,
+                           KeyMask replacedKeys = 0
+#ifdef MSB_TELEMETRY
+                           // "unit_codes" after "error": null while not known, else the numbers. No key without codes.
+                           , const UnitCodes *codes = nullptr
+#endif
+                           );
 
 // ---------------------------------------------------------------- command identity
 // Every accepted POST /api/v1/command gets a 16 bit number (midea-props-design.md, Addendum 17 and its critique B1,
@@ -65,27 +74,27 @@ struct CommandSeq {
   void poll(const AcProtocol *p);  // p is nullptr while no module takes commands; done never goes back
 };
 // The settings the fields of a command name, as keyBit()s. "power" and "mode" are one setting, so each names both.
-uint32_t apiKeysOf(const std::vector<JsonField> &fields);
+KeyMask apiKeysOf(const std::vector<JsonField> &fields);
 
 // What became of the settings, kept beside the modules: a protocol change does not lose it, and a second client that
 // commands the same setting does not hide the first one's failure (round 16 review V6, V9).
 struct FailedKeys {
-  uint32_t carried = 0;           // what a module that has stopped since had failed
-  uint32_t carriedReplaced = 0;   // those of carried that the module had as replaced
+  KeyMask carried = 0;            // what a module that has stopped since had failed
+  KeyMask carriedReplaced = 0;    // those of carried that the module had as replaced
   uint16_t post[AK_COUNT] = {};   // the number of the newest command that named the key, 0 = a command without one
   uint16_t seq[AK_COUNT] = {};    // "error_seq": the number of the newest numbered command of the key that failed
   // dropped: the failedKeys() of modules that have stopped since the last call; live: those of the running one. To be
   // called before a command is applied, so that a failure is charged to the command before it. done: CommandSeq::done
   // of an earlier pass; a command it has reached whose key has not failed by now is forgotten and charged with nothing.
   // droppedReplaced: the replacedKeys() of the stopped modules, a part of dropped.
-  void observe(uint32_t dropped, uint32_t live, uint16_t done, uint32_t droppedReplaced = 0);
+  void observe(KeyMask dropped, KeyMask live, uint16_t done, KeyMask droppedReplaced = 0);
   // "replaced_keys": those of the running module (its failedKeys() and replacedKeys()), and those carried over for the
   // keys it has not failed itself.
-  uint32_t replaced(uint32_t liveFailed, uint32_t liveReplaced) const {
+  KeyMask replaced(KeyMask liveFailed, KeyMask liveReplaced) const {
     return liveReplaced | (carriedReplaced & ~liveFailed);
   }
   // A command with the number n (0: none) named keys. accepted: it was taken as a whole.
-  void named(uint32_t keys, uint16_t n, bool accepted);
+  void named(KeyMask keys, uint16_t n, bool accepted);
 };
 
 // The answer to an accepted command.
@@ -94,8 +103,13 @@ std::string apiQueuedJson(uint16_t seq);
 // The extras of a module as typed fields; empty if the text is not a flat object.
 std::vector<JsonField> apiExtras(const std::string &extrasJson);
 
-// The space the capabilities document is built in; the longest one of the modules fits (test_tcl, test_haier).
+// The space the capabilities document is built in; the longest one of the modules fits (test_midea, test_tcl,
+// test_haier).
+#ifdef MSB_TELEMETRY
+const size_t API_CAPABILITIES_RESERVE = 3072;  // a Midea unit with every control
+#else
 const size_t API_CAPABILITIES_RESERVE = 2400;
+#endif
 // What the active module can do: modes, fan and swing values, set point limits per mode, extras with their types.
 std::string apiCapabilitiesJson(const AcProtocol *p, const std::vector<JsonField> &extras);
 
@@ -125,6 +139,9 @@ struct DiscoveryInfo {
   uint32_t caps;           // CAP_* bits
   float targetMin, targetMax;
   bool auxSensors;         // the AUX engine's coil and compressor temperatures and inverter power are in the state
+#ifdef MSB_TELEMETRY
+  bool unitCodes = false;  // the module has unit codes (AcProtocol::unitCodes), and the state has "unit_codes"
+#endif
   std::vector<JsonField> extras;
   std::vector<std::string> readOnly;  // keys of extras that cannot be written
   // The module's extraInfo() of the extras it describes.
@@ -138,6 +155,13 @@ typedef void (*DiscoveryEmit)(void *ctx, const std::string &topic, const std::st
 // entities the module has and which are to be removed.
 size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_t first = 0,
                     size_t count = static_cast<size_t>(-1));
+
+#ifdef MSB_TELEMETRY
+// What the discovery documents are built from, as one text: they are published again when it changes. It reads
+// protocol, caps, the set point limits, unitCodes, extras and info of d. last_error is left out: it comes and goes.
+// The regular build has no unit codes and builds its signature in mqtt.cpp.
+std::string apiDiscoverySignature(const DiscoveryInfo &d);
+#endif
 
 // Home Assistant and openHAB publish "online" on <discovery prefix>/status (openHAB: always homeassistant/status)
 // when they start or scan, and the dongle then publishes its discovery again. Not while a pass is under way, at most

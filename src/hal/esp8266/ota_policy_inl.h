@@ -3,7 +3,6 @@
 #pragma once
 
 namespace hal::ota_policy {
-HAL_INLINE const char *uploadRefusal(const Config &) { return nullptr; }
 template <class Server> HAL_INLINE bool checkOnly(Server &) { return false; }
 HAL_INLINE const char *checkedText() { return nullptr; }
 HAL_INLINE bool settingsLocked() { return false; }

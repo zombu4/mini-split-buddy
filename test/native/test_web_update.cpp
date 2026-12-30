@@ -3,12 +3,18 @@
 // the ota_policy of the platform the test is built for. upload.cpp is replaced by a recorder.
 #include <Arduino.h>
 #include <string>
+#include <memory>
 #include "api_core.h"
+#include "boot.h"
 #include "config.h"
+#ifdef MSB_ONLINE_UPDATE
+#include "upload.h"
+#endif
 #include "hal/ota_policy.h"
 
 uint32_t fake_ms = 1000;
 EspStub ESP;
+BootMode gBootMode = BOOT_NORMAL;
 #ifdef MSB_AMBZ2
 #include <libretiny.h>
 FakeLt fakeLt;
@@ -34,7 +40,7 @@ static void expect(bool ok, const std::string &what) {
 
 struct Server {
   hal::http::Upload up;
-  std::string origin, host = "dongle", user, pass, body;
+  std::string origin, host = "192.0.2.5", user, pass, body;
   bool check = false, challenged = false;
   int status = 0;
   hal::http::Upload &upload() { return up; }
@@ -68,6 +74,14 @@ bool locked() { return false; }
 }
 #endif
 
+#ifdef MSB_ONLINE_UPDATE
+// What the signed build's handlers call besides.
+bool onlineActive() { return false; }
+void uploadSource(const UploadSource &) {}
+const char *uploadNote() { return nullptr; }
+static bool uploadBlocked = false;  // as web.cpp declares it
+#endif
+
 #include "msb_update.inc"
 
 static void post() {
@@ -87,12 +101,28 @@ int main() {
   configDefaults(cfg);
   server.origin = "";
   post();
-#ifdef MSB_AMBZ2
-  expect(begun == 0 && server.status == 500 && server.body.find("set a web login first") != std::string::npos &&
-             reboots == 0,
-         "no web login: refused");
-#else
-  expect(begun == 1 && taken == 1 && server.status == 200 && reboots == 1, "ESP8266: an upload with no login is taken");
+  expect(begun == 1 && taken == 1 && server.status == 200 && reboots == 1, "an upload with no login is taken");
+#ifdef MSB_ONLINE_UPDATE
+  // A Host that does not name the dongle, with an Origin that matches it: refused with and without a login.
+  server.host = "attacker.example";
+  server.origin = "http://attacker.example";
+  post();
+  expect(begun == 0 && server.status == 403 && reboots == 0 && server.body.find("name.local") != std::string::npos,
+         "a foreign Host: refused");
+  strcpy(cfg.web_user, "me");
+  strcpy(cfg.web_pass, "secret");
+  server.user = "me";
+  server.pass = "secret";
+  post();
+  expect(begun == 0 && server.status == 403 && reboots == 0, "a foreign Host, logged in: refused");
+  cfg.web_user[0] = cfg.web_pass[0] = 0;
+  server.user = server.pass = "";
+  server.host = std::string(cfg.hostname) + ".local";
+  server.origin = "http://" + server.host;
+  post();
+  expect(begun == 1 && server.status == 200 && reboots == 1, "by name.local");
+  server.host = "192.0.2.5";
+  server.origin = "";
 #endif
   strcpy(cfg.web_user, "me");
   strcpy(cfg.web_pass, "secret");
@@ -105,7 +135,7 @@ int main() {
   server.origin = "http://elsewhere";
   post();
   expect(begun == 0 && server.status == 403 && reboots == 0, "another site's page: refused");
-  server.origin = "http://dongle";
+  server.origin = "http://192.0.2.5";
   server.check = true;
   post();
 #ifdef MSB_AMBZ2
@@ -113,6 +143,22 @@ int main() {
          "a check-only upload answers and does not restart");
 #else
   expect(!checkOnlyBegun && reboots == 1, "ESP8266 has no check-only upload");
+#endif
+#if defined(MSB_ONLINE_UPDATE) && defined(MSB_AMBZ2)
+  // The defaults of six crash resets keep the stored login here: it is asked for.
+  memset(fakeLt.mem, 0xFF, sizeof(fakeLt.mem));
+  expect(configSave(), "settings stored");
+  hal::ota_policy::sixCrashDefaults(cfg);
+  gBootMode = BOOT_SAFE_DEFAULTS;
+  server.origin = "";
+  server.check = false;
+  server.pass = "wrong";
+  post();
+  expect(begun == 0 && server.status == 401 && reboots == 0, "safe defaults: wrong credentials");
+  server.pass = "secret";
+  post();
+  expect(begun == 1 && server.status == 200, "safe defaults: the right ones");
+  gBootMode = BOOT_NORMAL;
 #endif
 #ifndef MSB_AMBZ2
   Config c = cfg;

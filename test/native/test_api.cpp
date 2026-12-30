@@ -30,7 +30,7 @@ class Fake : public AcProtocol {
   bool busy() const override { return isBusy; }
   void numbered(uint16_t seq) override { if (!held) held = seq; }
   uint16_t unfinished() const override { return held; }
-  uint32_t failedKeys() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
   const ClimateState &state() const override { return st; }
   uint32_t caps() const override { return capsValue; }
   // Different limits per mode, so that the span (16..31) differs from each of them.
@@ -43,6 +43,8 @@ class Fake : public AcProtocol {
     hi = m == CL_HEAT ? 28.0f : m == CL_COOL ? 31.0f : 30.0f;
   }
   bool extraReadOnly(const char *key) const override { return !strcmp(key, "self_clean"); }
+  bool fixedAuto = false;  // targetFixed() of auto
+  bool targetFixed(ClMode m) const override { return fixedAuto && m == CL_AUTO; }
   bool describe = false;  // extraInfo() knows the number and the choice
   bool extraInfo(const char *key, ExtraInfo &out) const override {
     if (!describe) return false;
@@ -132,11 +134,32 @@ static void testClimateJson() {
                          "display", "mildew", "fahrenheit", "power_limit", "power_limit_value", "vertical_louver",
                          "horizontal_louver", "eco", "comfort", "beeper", "vertical_swing_range",
                          "horizontal_swing_range", "fan_step", "quiet", "heat_10c", "lock_remote", "breeze_away",
-                         "ionizer", "freeze_protection", "swing_angle_v", "swing_angle_h"};
+                         "ionizer", "freeze_protection", "swing_angle_v", "swing_angle_h", "fresh_air", "jet_cool",
+                         "outdoor_silent", "ieco", "gear"};
   expect(sizeof(names) / sizeof(*names) == AK_COUNT, "one name for each key");
   for (int i = 0; i < AK_COUNT; i++)
-    expect(has(apiClimateJson("Midea", true, &s, "{}", 1, 1u << i), (std::string("\"error_keys\":[\"") + names[i] + "\"]").c_str()),
+    expect(has(apiClimateJson("Midea", true, &s, "{}", 1, static_cast<KeyMask>(1) << i),
+               (std::string("\"error_keys\":[\"") + names[i] + "\"]").c_str()),
            names[i]);
+
+  // Keys above bit 31: in "error_keys", "replaced_keys" and "error_seq", and named by a command's fields.
+  uint16_t high[AK_COUNT] = {};
+  high[AK_GEAR] = 9;
+  const std::string above = apiClimateJson("Midea", true, &s, "{}", 1, keyBit(AK_IECO) | keyBit(AK_GEAR), high,
+                                           keyBit(AK_GEAR));
+  expect(has(above, "\"error_keys\":[\"ieco\",\"gear\"],\"replaced_keys\":[\"gear\"],\"error_seq\":{\"gear\":9}"),
+         "keys above bit 31");
+  expect(has(apiClimateJson("Midea", true, &s, "{}", 1, keyBit(AK_GEAR)), "\"error_keys\":[\"gear\"]"),
+         "a high key alone");
+  std::vector<JsonField> fields;
+  std::string problem;
+  apiParseObject("{\"gear\":50,\"fresh_air\":0}", fields, problem);
+  expect(apiKeysOf(fields) == (keyBit(AK_GEAR) | keyBit(AK_FRESH_AIR)), "the keys of a command above bit 31");
+  FailedKeys kept;
+  kept.observe(0, 0, 0);
+  kept.named(keyBit(AK_GEAR), 5, true);
+  kept.observe(0, keyBit(AK_GEAR), 4);
+  expect(kept.seq[AK_GEAR] == 5 && !kept.seq[AK_TARGET], "a failure above bit 31 is charged to its command");
 }
 
 // midea-props-design.md, Addendum 17 critique B2: a 16 bit number that starts at random, skips 0 and wraps, and the
@@ -413,6 +436,65 @@ static void testDiscovery() {
          "entities under the abbreviated keys are removed");
 }
 
+#ifdef MSB_TELEMETRY
+// "unit_codes": no key without codes, null while not read, else the numbers; "error" stays null beside them. The
+// discovery sensor is there only for a module that has codes, and is no error, problem or alarm entity.
+static void testUnitCodes() {
+  ClimateState s{};
+  s.valid = true;
+  s.mode = CL_COOL;
+  auto doc = [&](const UnitCodes *u) { return apiClimateJson("TCL", true, &s, "{}", 1, 0, nullptr, 0, u); };
+  expect(!has(doc(nullptr), "unit_codes"), "no key for a protocol without codes");
+  UnitCodes u{};
+  expect(has(doc(&u), "\"error\":null,\"unit_codes\":null,\"cmd_seq\":1"), "not read");
+  u.known = true;
+  expect(has(doc(&u), "\"error\":null,\"unit_codes\":[],"), "read, none");
+  u.bits[0] = 0x03;
+  u.bits[5] = 0x04;   // 42
+  u.bits[6] = 0x02;   // 49
+  u.bits[10] = 0x80;  // 87
+  expect(has(doc(&u), "\"error\":null,\"unit_codes\":[0,1,42,49,87],"), "the numbers in ascending order");
+  expect(!has(apiClimateJson(nullptr, false, nullptr, "", 1, 0, nullptr, 0, &u), "unit_codes"), "no protocol, no key");
+
+  DiscoveryInfo d;
+  d.id = d.base = "dev1";
+  d.name = "n";
+  d.firmware = "1";
+  d.discPrefix = "homeassistant";
+  d.protocol = "Haier";
+  d.caps = ALL_CAPS;
+  d.targetMin = 16.0f;
+  d.targetMax = 30.0f;
+  d.auxSensors = false;
+  d.extras = apiExtras("{\"power\":true}");
+  const std::string topic = "homeassistant/sensor/dev1_unit_codes/config";
+  published.clear();
+  apiDiscovery(d, collect, nullptr);
+  expect(published.count(topic) && published[topic].empty(), "no codes: the sensor is removed");
+  // hOn and smartAir2 have one protocol name; only the codes tell them apart, and the change publishes again.
+  const std::string without = apiDiscoverySignature(d);
+  expect(without == apiDiscoverySignature(d), "signature: the same for the same description");
+  d.extras = apiExtras("{\"power\":true,\"last_error\":\"x\"}");
+  expect(apiDiscoverySignature(d) == without, "signature: last_error does not count");
+  ExtraInfo gone;
+  extraSwitch(gone, false);
+  d.info.emplace_back("power", gone);
+  expect(apiDiscoverySignature(d) != without, "signature: availability counts");
+  d.info.clear();
+  d.extras = apiExtras("{\"power\":true}");
+  d.unitCodes = true;
+  expect(apiDiscoverySignature(d) != without, "signature: smartAir2 differs from hOn");
+  published.clear();
+  apiDiscovery(d, collect, nullptr);
+  const std::string sensor = published[topic];
+  expect(has(sensor, "\"name\":\"Unit code\"") && has(sensor, "value_json.climate.unit_codes") &&
+             !has(sensor, "dev_cla"),
+         "a plain sensor");
+  for (const auto &m : published)
+    expect(!has(m.second, "\"dev_cla\":\"problem\""), "no problem sensor");
+}
+#endif
+
 // The command keys of firmware 1.0.2 that are still taken as input.
 static void testCurrentKeys() {
   const char *const pairs[][2] = {{"powlim", "power_limit"},
@@ -481,6 +563,11 @@ static void testCapabilities() {
              "{\"key\":\"unlisted\",\"type\":\"number\",\"writable\":true}"),
          "a key without a name");
   expect(has(apiCapabilitiesJson(nullptr, {}), "no protocol active"), "no protocol");
+  expect(!has(j, "fixed_modes"), "no fixed_modes where every mode takes a set temperature");
+  p.fixedAuto = true;
+  expect(has(apiCapabilitiesJson(&p, {}), "\"fan_only\":[17.0,30.0]},\"fixed_modes\":[\"auto\"]},"),
+         "fixed_modes inside target");
+  p.fixedAuto = false;
 
   p.describe = true;
   const std::string d = apiCapabilitiesJson(&p, apiExtras("{\"power_limit_value\":80,\"vertical_louver\":7}"));
@@ -506,6 +593,35 @@ static void testCapabilities() {
          "fan with fan_step");
   expect(parse("{\"fan_step\":2}", p, c, err, -1, EX) && parse("{\"fan\":\"low\"}", p, c, err, -1, EX),
          "each of the two alone");
+}
+
+// The five further Midea controls have discovery entities where the module lists them, and are removed where not.
+static void testFurtherControls() {
+  DiscoveryInfo d;
+  d.id = d.base = "dev1";
+  d.name = "n";
+  d.firmware = "1";
+  d.discPrefix = "homeassistant";
+  d.protocol = "Midea";
+  d.caps = ALL_CAPS;
+  d.targetMin = 16.0f;
+  d.targetMax = 30.0f;
+  d.auxSensors = false;
+  d.extras = apiExtras("{\"eco\":false}");
+  published.clear();
+  apiDiscovery(d, collect, nullptr);
+  for (const char *key : {"fresh_air", "jet_cool", "outdoor_silent", "ieco", "gear"})
+    for (const char *component : {"switch", "select", "number", "sensor", "binary_sensor"}) {
+      const std::string topic = std::string("homeassistant/") + component + "/dev1_" + key + "/config";
+      expect(published.count(topic) && published[topic].empty(), "a control the unit lacks is removed");
+    }
+  d.extras = apiExtras("{\"jet_cool\":false,\"outdoor_silent\":true,\"ieco\":false}");
+  published.clear();
+  apiDiscovery(d, collect, nullptr);
+  expect(has(published["homeassistant/switch/dev1_jet_cool/config"], "\"name\":\"Jet cool\"") &&
+             has(published["homeassistant/switch/dev1_outdoor_silent/config"], "\"name\":\"Quiet outdoor unit\"") &&
+             has(published["homeassistant/switch/dev1_ieco/config"], "\"name\":\"iECO\""),
+         "the three further switches");
 }
 
 // Number and select entities of described extras, and their removal when the unit does not have the setting.
@@ -623,6 +739,25 @@ static void testOrigin() {
   expect(!apiOriginAllowed("http://", ""), "no Host header");
 }
 
+static void testHost() {
+  const char *const taken[] = {"192.0.2.69", "192.168.4.1:80", "203.0.113.7:8443", "255.255.255.255", "192.0.2.1.",
+                               "[fe80::1]", "[::1]:8080", "[::ffff:192.0.2.1]", "minisplit-1", "MiniSplit-1:80",
+                               "minisplit-1.local", "MINISPLIT-1.LOCAL.", "minisplit-1.local.:81", "minisplit-1."};
+  for (const char *host : taken) expect(apiHostAllowed(host, "minisplit-1"), (std::string("Host taken: ") + host).c_str());
+  const char *const refused[] = {"", ".", ":80", "attacker.example", "minisplit-1.lan", "minisplit-1.example.com",
+                                 "minisplit-1.local.example.com", "minisplit", "minisplit-10", "minisplit-1.loca",
+                                 "minisplit-1..", "minisplit-1:", "minisplit-1:80a", ".local", "192.0.2", "192.0.2.69.1",
+                                 "192.0.2.256", "192.0.2.1000", "192..2.69", "192.0.2.69.example.com", "fe80::1",
+                                 "[fe80::1", "[fe80::1]x", "[fe80::1]:", "[attacker.example]", "[1.2.3.4]"};
+  for (const char *host : refused) expect(!apiHostAllowed(host, "minisplit-1"), (std::string("Host refused: ") + host).c_str());
+  expect(!apiHostAllowed(".local", "") && !apiHostAllowed("", ""), "no host name set");
+  expect(apiHostAllowed("192.0.2.69", ""), "an address needs no name");
+  // A stored host name with a dot, as an older build could save one, may be a public DNS name.
+  for (const char *host : {"attacker.example", "attacker.example.local", "ATTACKER.EXAMPLE:80"})
+    expect(!apiHostAllowed(host, "attacker.example"), (std::string("dotted name refused: ") + host).c_str());
+  expect(apiHostAllowed("192.0.2.69", "attacker.example"), "the address beside a dotted name");
+}
+
 // The pure parts of the MQTT birth message handling and of the command hooks (mqtt.cpp, apiv1.cpp).
 static void testHooks() {
   const uint8_t *on = reinterpret_cast<const uint8_t *>("online");
@@ -640,6 +775,7 @@ static void testHooks() {
 int main() {
   testHooks();
   testOrigin();
+  testHost();
   testClip();
   testClimateJson();
   testCommandSeq();
@@ -648,11 +784,15 @@ int main() {
   testDiscovery();
   testDiscoveryPasses();
   testDiscoveryControls();
+  testFurtherControls();
   testRepublish();
   testRounding();
   testCurrentKeys();
   testStreamSlot();
   testCapabilities();
+#ifdef MSB_TELEMETRY
+  testUnitCodes();
+#endif
   printf("api: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

@@ -135,6 +135,16 @@ static void discoveryLoop(bool look) {
   d.extras = apiExtras(x.c_str());
   if (d.extras.empty()) return;  // no status yet
   if (!p->discoveryReady()) return;  // what the unit has is not all known yet
+#ifdef MSB_TELEMETRY
+  UnitCodes codes;
+  d.unitCodes = p->unitCodes(codes);
+  for (const JsonField &f : d.extras) {
+    if (p->extraReadOnly(f.key.c_str())) d.readOnly.push_back(f.key);
+    ExtraInfo info;
+    if (p->extraInfo(f.key.c_str(), info)) d.info.emplace_back(f.key, info);
+  }
+  const String sig = apiDiscoverySignature(d).c_str();
+#else
   String sig = String(d.protocol) + ' ' + String(d.caps) + ' ' + String(d.targetMin, 1) + ' ' + String(d.targetMax, 1);
   for (const JsonField &f : d.extras) {
     // last_error comes and goes; its entity does not depend on it.
@@ -149,6 +159,7 @@ static void discoveryLoop(bool look) {
       if (!info.available) sig += '-';
     }
   }
+#endif
   if (sig != lastDiscovery) {
     lastDiscovery = sig;
     discNext = 0;

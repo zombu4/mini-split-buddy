@@ -14,7 +14,7 @@ CARD = """  <section class="card">
     <p><label><input type="checkbox" id="ondaily"> Check once a day (never installs)</label></p>
     <p><label><input type="checkbox" id="onpre"> Offer pre-releases</label></p>
     <p class="help" id="onstay" hidden>This pre-release stays until a newer full release.</p>
-    <p class="help">Install needs a web login and a newer release.@EXTRA@</p>
+    <p class="help">Install needs a newer release.@EXTRA@</p>
     <p class="help" id="sigtext">&nbsp;</p>
     <p><button type="button" class="btn" id="sigbtn" hidden></button></p>
   </section>
@@ -30,7 +30,7 @@ function sig(s){
   $("sigtext").textContent=step==="power_cycle"?"Now pull the plug and put it back within "+min+" min."
     :step==="confirm"?"Power cycled. Confirm within "+min+" min."
     :off?"Unsigned and older uploads are installed."
-    :"Only signed firmware is installed. Switching that off takes a web login and the plug.";
+    :"Only signed firmware is installed. Switching that off takes the plug.";
   signing=off?"on":step==="confirm"?"confirm":"off";
   $("sigbtn").textContent=off?"Require signed firmware":step==="confirm"?"Confirm: checking off":"Switch signature checking off";
   $("sigbtn").hidden=step==="power_cycle";

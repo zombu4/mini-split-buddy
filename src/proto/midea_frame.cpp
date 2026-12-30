@@ -214,6 +214,20 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
       caps.filterReminder = v[0] == 1 || v[0] == 2 || v[0] == 4;  // msmart-ng command.py, "filter_notice"
     } else if (id == CAPS_ID_HUMIDITY && size >= 1) {
       caps.targetHumidity = v[0] == 2 || v[0] == 3;  // msmart-ng command.py, "humidity_manual_set"
+    } else if (id == MIDEA_PROP_FRESH_AIR && size >= 1) {
+      caps.freshAir = v[0] == 1;
+    } else if (id == MIDEA_PROP_JET_COOL && size >= 1) {
+      caps.jetCool = v[0] >= 1 && v[0] <= 4;
+    } else if (id == MIDEA_PROP_OUTDOOR_SILENT && size >= 1) {
+      caps.outdoorSilent = v[0] >= 1 && v[0] <= 3 ? v[0] : 0;
+    } else if (id == MIDEA_PROP_GEAR && size >= 1) {
+      caps.gear = v[0] >= 1 && v[0] <= 3 ? v[0] : 0;
+    } else if (id == MIDEA_PROP_IECO && size >= 1) {
+      // Start and end value (msmart-ng command.py, ieco_cool and ieco_heat; a missing end counts as 0).
+      const uint8_t start = v[0], last = size >= 2 ? v[1] : 0;
+      caps.iecoCool = start == 1 || start == 3 || start == 8 || last == 1 || last == 2 || last == 8;
+      caps.iecoHeat = start == 3 || start == 4 || start == 8 || last == 2 || last == 3 || last == 8;
+      caps.ieco = caps.iecoCool || caps.iecoHeat;
 #endif
     } else if (id == CAPS_ID_TEMPERATURES && size >= CAPS_TEMPERATURES_SIZE) {
       // Half degrees: min and max for cool, then auto, then heat (Capabilities.cpp:250-257).
@@ -229,6 +243,29 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
 }
 
 // Requests have no result byte: id, length, value (msmart-ng command.py:455-500).
+#ifdef MSB_TELEMETRY
+size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n) {
+  uint8_t d[MIDEA_PROP_DATA_MAX] = {MIDEA_ID_PROP_SET};
+  size_t need = 2 + 2;  // the id and the count, then the message id and the CRC-8
+  for (size_t i = 0; i < n; i++) {
+    if (p[i].len > MIDEA_PROP_VALUE_MAX) return 0;
+    need += 3 + p[i].len;
+    if (need > sizeof(d)) return 0;
+  }
+  d[1] = static_cast<uint8_t>(n);
+  size_t at = 2;
+  for (size_t i = 0; i < n; i++) {
+    d[at++] = static_cast<uint8_t>(p[i].id & 0xFF);
+    d[at++] = static_cast<uint8_t>(p[i].id >> 8);
+    d[at++] = p[i].len;
+    memcpy(d + at, p[i].value, p[i].len);
+    at += p[i].len;
+  }
+  d[at++] = msgId;
+  d[at] = mideaCrc8(d, at);
+  return mideaBuildFrame(out, MIDEA_T_CONTROL, proto, d, at + 1);
+}
+#else
 size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n) {
   uint8_t d[24] = {MIDEA_ID_PROP_SET};
   if (2 + 4 * n + 2 > sizeof(d)) return 0;
@@ -244,6 +281,7 @@ size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const M
   d[at] = mideaCrc8(d, at);
   return mideaBuildFrame(out, MIDEA_T_CONTROL, proto, d, at + 1);
 }
+#endif
 
 size_t mideaBuildPropertyQuery(uint8_t *out, uint8_t msgId, uint8_t proto, uint16_t id) {
   uint8_t d[6] = {MIDEA_ID_PROP_QUERY, 0x01, static_cast<uint8_t>(id & 0xFF), static_cast<uint8_t>(id >> 8), msgId};
@@ -305,7 +343,11 @@ bool mideaParsePropertyReply(const uint8_t *f, size_t n, MideaPropEntry *out, si
     const size_t size = d[at + 3];
     if (size > end - at - 4) break;
     out[count++] = MideaPropEntry{static_cast<uint16_t>(d[at] | (d[at + 1] << 8)), d[at + 2],
-                                  static_cast<uint8_t>(size), static_cast<uint8_t>(size ? d[at + 4] : 0)};
+                                  static_cast<uint8_t>(size), static_cast<uint8_t>(size ? d[at + 4] : 0)
+#ifdef MSB_TELEMETRY
+                                  , static_cast<uint8_t>(size >= 2 ? d[at + 5] : 0)
+#endif
+    };
     at += 4 + size;
   }
   return true;

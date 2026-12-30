@@ -1,8 +1,8 @@
 # Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 # Checks of the AmebaZ2 build's pages (src/hal/ambz2/web_ui.py): web/ is left as it is, the packed pages fit the budget,
-# the update page takes the .uf2 file, offers the check, shows the slots and asks for a web login, the over-the-air
-# password is hidden, the scripts still parse and the update page's script behaves on a stub page (needs node), and a
-# text that is gone from web/ fails the build.
+# the update page takes the .uf2 file, offers the check, shows the slots and says what a missing web login means, the
+# over-the-air password is hidden, the scripts still parse and the update page's script behaves on a stub page (needs
+# node), and a text that is gone from web/ fails the build.
 # Use: check_web_ambz2.py <work directory>
 import gzip
 import hashlib
@@ -60,10 +60,12 @@ expect('accept=".uf2"' in page and "firmware.bin.gz" not in page, "the update pa
 expect("Online update" in page and "slot is lost" not in script and "loses the other slot" in page,
        "the online update card with its note on the other slot")
 expect('id="check"' in page and 'id="state"' in page and 'id="install"' in page, "check button and slot state")
-expect("Set a web login" in page, "the login note")
+expect("Without a web login anyone on your network can install a signed release." in page, "the login note")
+expect("Unit code" in pages["app_js"] and "fixed_modes" in pages["app_js"],
+       "the control page has the parts of a build with telemetry")
 expect('class="card about"' in page and 'id="lib"' in page, "the library notice stays")
-expect('q.push("check=1")' in script and "Set a web login first" in script and "showState(i.update)" in script,
-       "the script checks, asks for a login and shows the state")
+expect('q.push("check=1")' in script and "showState(i.update)" in script, "the script checks and shows the state")
+expect("login" not in script, "no login gate")
 expect("#form .item:has(#f-ota_pass){display:none}" in pages["app_css"], "the OTA password is hidden")
 expect("#detect" not in pages["app_css"] and '<a href="/update">Update</a>' in pages["index_html"],
        "detection and the Update tab are as on ESP8266")
@@ -94,31 +96,26 @@ global.MSB={$:element,say:function(m,text){m.textContent=text||""},
 require(process.argv[3]);
 function check(ok,what){if(!ok){console.log("FAIL: "+what);process.exitCode=1}}
 var values=element("state").children.map(function(c){return c.textContent}).join("|");
-if(!info.update.login_set){
-  check(element("drop").hidden&&element("install").hidden&&element("check").hidden,"no file field without a login");
-  check(element("msg").textContent.indexOf("Set a web login first")===0,"asks for the login")
-}else{
-  check(values.indexOf("on trial")>=0&&values.indexOf("2.3.0")>=0&&values.indexOf("2.2.9")>=0,"slots and trial: "+values);
-  check(values.indexOf("9 min")>=0&&values.indexOf("12 min")>=0,"time left: "+values);
-  element("file").files=[{name:"firmware.bin.gz",size:5}];element("file").onchange.call(element("file"));
-  check(element("install").disabled&&element("msg").textContent.indexOf(".uf2")>=0,"only .uf2");
-  element("file").files=[{name:"a.uf2",size:1400000}];element("file").onchange.call(element("file"));
-  check(!element("install").disabled&&!element("check").disabled,"a .uf2 larger than the slot is offered");
-  answer={ok:true,detail:"the file checks out; nothing was written"};element("check").onclick();
-  check(urls[0]==="/update?check=1"&&element("msg").textContent.indexOf("Checked:")===0,"check only: "+element("msg").textContent);
-  answer={ok:true};element("install").onclick();
-  check(urls[1]==="/update"&&element("msg").textContent.indexOf("Installed")===0,"install");
-}
+check(!element("drop").hidden&&!element("install").hidden&&!element("check").hidden,"file field and buttons");
+check(values.indexOf("on trial")>=0&&values.indexOf("2.3.0")>=0&&values.indexOf("2.2.9")>=0,"slots and trial: "+values);
+check(values.indexOf("9 min")>=0&&values.indexOf("12 min")>=0,"time left: "+values);
+element("file").files=[{name:"firmware.bin.gz",size:5}];element("file").onchange.call(element("file"));
+check(element("install").disabled&&element("msg").textContent.indexOf(".uf2")>=0,"only .uf2");
+element("file").files=[{name:"a.uf2",size:1400000}];element("file").onchange.call(element("file"));
+check(!element("install").disabled&&!element("check").disabled,"a .uf2 larger than the slot is offered");
+answer={ok:true,detail:"the file checks out; nothing was written"};element("check").onclick();
+check(urls[0]==="/update?check=1"&&element("msg").textContent.indexOf("Checked:")===0,"check only: "+element("msg").textContent);
+answer={ok:true};element("install").onclick();
+check(urls[1]==="/update"&&element("msg").textContent.indexOf("Installed")===0,"install");
 """
 stub = os.path.join(work, "stub.js")
 with open(stub, "w") as out:
     out.write(STUB)
-for login in (True, False):
-    info = {"update_free": 917504, "signature": {"required": True, "off_step": None, "seconds_left": None}, "update": {
-        "slot": 1, "version": "2.3.0", "other_version": "2.2.9", "trial": True, "confirmed": False, "keep_in_s": 500,
-        "restart_in_s": 700, "self_test_failed": False, "rolled_back": False, "login_set": login}}
-    expect(subprocess.run(["node", stub, json.dumps(info), os.path.join(js, "update.js")]).returncode == 0,
-           "the update page's script, login set: %s" % login)
+info = {"update_free": 917504, "signature": {"required": True, "off_step": None, "seconds_left": None}, "update": {
+    "slot": 1, "version": "2.3.0", "other_version": "2.2.9", "trial": True, "confirmed": False, "keep_in_s": 500,
+    "restart_in_s": 700, "self_test_failed": False, "rolled_back": False}}
+expect(subprocess.run(["node", stub, json.dumps(info), os.path.join(js, "update.js")]).returncode == 0,
+       "the update page's script")
 
 # With signature checking off, Install asks before a file that is not Mini Split Buddy firmware, on both signed boards.
 WARN = """
