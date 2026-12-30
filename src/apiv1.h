@@ -15,6 +15,9 @@
 void apiBegin(hal::http::Server &s);  // register the routes
 void apiLoop();                      // serve the event streams; call on every loop() pass
 void apiStop();                      // close the event streams (before a flash write)
+// Before an online check connects: resets event streams, the oldest first, until the memory has room for the check with
+// the ones left (hal::tls::streamsFit), and holds those.
+void apiMakeRoom();
 
 const char *apiBuildId();   // the git short hash of the build, else its date and time
 AcProtocol *apiProtocol();  // the running module; nullptr while there is none or a detection sweep runs

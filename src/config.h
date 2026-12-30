@@ -1,12 +1,15 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // config.h - persistent settings of the Mini Split Buddy firmware.
 // Stored as one struct with a CRC32, in two copies of one 4 KB sector each, so that a power loss while one is
-// erased and rewritten leaves the other. 1 MB / 64 KB FS layout (core tools/sdk/ld/eagle.flash.1m64.ld):
-//   copy A  0xFB000  the EEPROM sector (_EEPROM_start, line 20): where firmware 1.0.2 and earlier keep the record
-//   copy B  0xFA000  the last sector of the filesystem area (_FS_end 0xFB000, line 17); no filesystem is used here
-// The last 16 KB of the 1 MB belong to the SDK (core_esp8266_main.cpp:468-469).
+// erased and rewritten leaves the other. 4 MB layout (ld/eagle.flash.4m.vault.ld):
+//   copy A  0x3FB000  the EEPROM sector (_EEPROM_start)
+//   copy B  0x3EF000  the last sector below _FS_end; no filesystem is used here
+// The vault (vault.h) holds the settings once more. The copies of the 1 MB layout, 0xFB000 (where firmware 1.0.2 and
+// earlier keep the record) and 0xFA000, are read for a dongle that was moved from it, and erased by a factory reset.
 #pragma once
 #include <Arduino.h>
+#include <stddef.h>  // offsetof
+#include <string.h>  // memcmp
 #include "hal/uart_mode.h"  // UartMode
 
 enum Parity : uint8_t { PAR_NONE = 0, PAR_EVEN = 1, PAR_ODD = 2 };
@@ -55,6 +58,9 @@ struct Config {
   // AUX protocol engine
   uint8_t aux_enabled;
   uint8_t ping_reply;
+  // Off switch of "Unit holds its own temperature in AUTO" (auxAutoOwn()). These are the three bytes that were padding
+  // in version 5, so no record changes and every earlier one reads as on.
+  uint8_t aux_auto_mark[3];
   uint32_t poll_ms;          // status poll period (small then big)
   uint16_t reply_timeout_ms; // per-request reply timeout
   uint16_t packet_timeout_ms;// a frame must complete within this time
@@ -93,6 +99,13 @@ struct Config {
 
   uint32_t crc;
 };
+static_assert(offsetof(Config, aux_auto_mark) == 565 && offsetof(Config, poll_ms) == 568 && sizeof(Config) == 836,
+              "the stored layout");
+
+// Config::aux_auto_mark holds this: set temperatures are sent to an AUX unit in auto. Anything else, the zeros of an
+// earlier record among it: the unit holds its own and none is sent.
+static const uint8_t AUX_AUTO_SEND[3] = {0x5A, 0xA5, 0x5A};
+inline bool auxAutoOwn(const Config &c) { return memcmp(c.aux_auto_mark, AUX_AUTO_SEND, sizeof(AUX_AUTO_SEND)) != 0; }
 
 // Frozen copy of the version-4 record, the one with a fixed UTC offset instead of a time zone. It is only read, to carry
 // settings over; never change it.
@@ -293,12 +306,8 @@ bool configLoad();            // false when defaults were used
 bool configMigrate(const uint8_t *raw, size_t len, Config &out);
 bool configSave();            // cfg to flash
 // The same for a change the firmware made itself (the detected protocol and the name it gives). After a factory reset
-// in the 4 MB build such a save leaves the vault marked as holding nothing the user set (vault.h).
-#ifdef MSB_LAYOUT_4M
+// such a save leaves the vault marked as holding nothing the user set (vault.h).
 bool configSaveOwn();
-#else
-inline bool configSaveOwn() { return configSave(); }
-#endif
 // Records the day of a sent self clean in live and in the stored record, whose other settings stay as they are. False
 // if flash holds no intact record (nothing is written then) or the write failed; live has the day either way.
 bool configStoreCleanSentDay(Config &live, uint16_t day);
@@ -307,16 +316,13 @@ bool configStoreCleanArmedSince(Config &live, uint32_t since);
 // The stored record (an older one converted) without touching cfg; false if flash holds no intact one, and out
 // is then not to be used. Used where cfg holds the compiled defaults (BOOT_SAFE_DEFAULTS).
 bool configReadStored(Config &out);
-#ifdef MSB_LAYOUT_4M
-// The 4 MB layout's own two copies, and the two of the 1 MB layout; configReadStored() chooses among them and the
+// The password ArduinoOTA asks for with the record c: its update password, else its web password if a web login is
+// set, else "" (none).
+const char *configOtaPassword(const Config &c);
+// This layout's own two copies, and the two of the 1 MB layout; configReadStored() chooses among them and the
 // vault (vault.h).
 bool configReadPrimary(Config &out);
 bool configReadOld(Config &out);
-#elif defined(MSB_TRANSITION)
-// The record of the 4 MB layout's two copies. They are above 1 MB, so the caller raises the chip size (flashwide.h).
-// Nothing is written.
-bool configReadNew(Config &out);
-#endif
 bool configWrite(Config &c);  // header and CRC filled in, written to flash
 uint32_t configWriteCount();  // how many configWrite() calls (configSave included) succeeded since boot
 // Write defaults to flash and erase the other copy. False if either failed.

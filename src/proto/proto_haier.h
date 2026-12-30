@@ -2,6 +2,6 @@
 // proto_haier.h - the Haier UART protocol (smartAir2 and hOn command sets) as a protocol module behind AcProtocol.
 // Frames: haier_frame.h; link driver: proto_haier.cpp. The command set is cfg.haier_variant, read at begin().
 #pragma once
-#include "protocol.h"
+#include "registry.h"
 
-AcProtocol &haierProtocol();  // the single Haier module
+extern const ProtoModule haierModule;  // the Haier module (registry.h)

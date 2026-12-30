@@ -1,6 +1,7 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // mqtt.cpp - MQTT state publishing, command topics, Home Assistant discovery.
 #include "mqtt.h"
+#include "online.h"
 #include "acaux.h"
 #include "apiv1.h"
 #include "config.h"
@@ -86,6 +87,12 @@ static void onMessage(char *t, uint8_t *payload, unsigned int len) {
   // as it is.
   if (key == "clean_schedule") {
     fields[0].key = "clean_enabled";
+    // A save takes more memory than an online job leaves to spare (hal/esp8266/tls_budget.h).
+    if (onlineBusy()) {
+      refusal = key + ": busy with an update or a check";
+      pubSoon = true;
+      return;
+    }
     std::unique_ptr<Config> n(new Config(cfg));
     const SettingsResult r = settingsApply(cfg, *n, fields, false, LiveNet());
     if (r.error.length()) refusal = key + ": " + r.error.c_str();
@@ -124,20 +131,14 @@ static void discoveryLoop(bool look) {
   d.extras = apiExtras(x.c_str());
   if (d.extras.empty()) return;  // no status yet
   if (!p->discoveryReady()) return;  // what the unit has is not all known yet
-  String sig = String(d.protocol) + ' ' + String(d.caps) + ' ' + String(d.targetMin, 1) + ' ' + String(d.targetMax, 1);
+  UnitCodes codes;
+  d.unitCodes = p->unitCodes(codes);
   for (const JsonField &f : d.extras) {
-    // last_error comes and goes; its entity does not depend on it.
-    if (f.key == "last_error") continue;
-    sig += ' ';
-    sig += f.key.c_str();
     if (p->extraReadOnly(f.key.c_str())) d.readOnly.push_back(f.key);
     ExtraInfo info;
-    if (p->extraInfo(f.key.c_str(), info)) {
-      d.info.emplace_back(f.key, info);
-      // A setting that becomes available (AUX power limit, once the unit says it is an inverter) is announced then.
-      if (!info.available) sig += '-';
-    }
+    if (p->extraInfo(f.key.c_str(), info)) d.info.emplace_back(f.key, info);
   }
+  const String sig = apiDiscoverySignature(d).c_str();
   if (sig != lastDiscovery) {
     lastDiscovery = sig;
     discNext = 0;
@@ -175,6 +176,15 @@ void mqttStop() {
     mq.disconnect();
   }
   enabled = false;
+}
+
+void mqttRelease() {
+  mqttStop();  // publishes "offline" while the buffer is whole
+  mq.setBufferSize(8);
+  lastClimate = String();
+  lastDiscovery = String();
+  availTopic = String();
+  refusal = String();
 }
 
 void mqttPublishStateSoon() { pubSoon = true; }

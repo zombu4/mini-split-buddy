@@ -2,6 +2,6 @@
 // proto_tcl.h - the TCL UART protocol as a protocol module behind AcProtocol. Frames: tcl_frame.h; link driver:
 // proto_tcl.cpp.
 #pragma once
-#include "protocol.h"
+#include "registry.h"
 
-AcProtocol &tclProtocol();  // the single TCL module
+extern const ProtoModule tclModule;  // the TCL module (registry.h)

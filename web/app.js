@@ -12,6 +12,9 @@ var EXTRA={turbo:"Turbo",mute:"Quiet fan",sleep:"Sleep",health:"Ionizer",clean:"
   mildew:"Anti-fungus",power_limit:"Power limit",power_limit_value:"Power limit level",vertical_louver:"Vertical louver",
   eco:"Eco",fahrenheit:"Show °F on the unit",freeze_protection:"Freeze protection",beeper:"Beep on command",
   self_clean:"Self clean",sterilize_clean:"Sterilize clean",horizontal_louver:"Horizontal louver"};
+// The further Midea controls (src/proto/proto_midea.cpp).
+EXTRA.fresh_air="Fresh air";EXTRA.jet_cool="Jet cool";EXTRA.outdoor_silent="Quiet outdoor unit";EXTRA.ieco="iECO";
+EXTRA.gear="Gear";
 // The refusals the dongle gives that have a plainer wording; any other is shown as it comes.
 var WHY={"not allowed while off":"The unit is off. Turn it on to change this.",
   "no status from the unit":"The unit is not answering.",
@@ -23,7 +26,7 @@ var WHY={"not allowed while off":"The unit is off. Turn it on to change this.",
 var DETECT="Detect protocol: the dongle first listens for about 40 seconds without sending anything. If it hears no unit, "+
   "it sends the read-only status query of Midea, Haier and TCL, up to three times each. No setting is sent to the unit, "+
   "and the controls are not available while it searches.";
-var caps=null,st=null,info=null,dev=null,unreachable=false,capsKey="",streaming=false,es=null,loading=null;
+var caps=null,st=null,info=null,dev=null,unreachable=false,updating=false,capsKey="",streaming=false,es=null,loading=null;
 // The API's words ("upper middle", "stop") in sentence case for the page; the values sent back stay as they are.
 function sentence(s){s=String(s).replace(/_/g," ");return s.charAt(0).toUpperCase()+s.slice(1)}
 function name(k){return NAMES[k]||sentence(k)}
@@ -32,7 +35,10 @@ function why(s){return WHY[s]||s}
 
 /* ---------- what may be operated ---------- */
 function safeMode(){return !!(dev&&dev.boot_mode&&dev.boot_mode!=="normal")}
-function ready(){return !!(st&&st.protocol&&st.link&&st.valid&&!(dev&&dev.engine_paused)&&!unreachable)}
+// The dongle answers for a few seconds between a failed install and the restart behind it, with no protocol module
+// (installFail, src/online.cpp). "online"."install_failed" of /api/v1/info tells that from a unit never found.
+function restarting(){return !!(st&&!st.protocol&&info&&info.online&&info.online.install_failed)}
+function ready(){return !!(st&&st.protocol&&st.link&&st.valid&&!(dev&&dev.engine_paused)&&!unreachable&&!updating)}
 // No unit controls at all: safe mode, or the dongle has no protocol module running.
 function alone(){return safeMode()||!!(st&&!st.protocol)}
 
@@ -127,6 +133,10 @@ function title(k){return k==="target"?"Set point":EXTRA[k]||sentence(k)}
 function drawBanner(){
   var lines=[],bad=false;
   if(unreachable){lines.push("The dongle is not answering. Showing the last values.");bad=true}
+  if(updating)lines.push("The dongle is installing an update and is not talking to the air conditioner. "+
+    "The controls are off until it has restarted.");
+  if(restarting())lines.push("The update was not installed. The dongle is restarting and is not talking to the air "+
+    "conditioner. The controls are back when it has restarted.");
   if(safeMode()){
     lines.push("Safe mode ("+(dev.boot_mode==="safe_defaults"?"built-in default settings":"stored settings")+
       ", crash resets in a row: "+dev.crash_count+", last reset: "+dev.reset_reason+
@@ -134,7 +144,7 @@ function drawBanner(){
       (dev.boot_mode==="safe_defaults"?"Restart to try the stored settings again, or reset all settings.":
         "Restart to leave safe mode, or reset all settings."));
   }
-  if(st&&!st.protocol&&!safeMode()&&dev){
+  if(st&&!st.protocol&&!safeMode()&&dev&&!restarting()){
     if(info&&info.detecting)lines.push("Looking for the unit. Detection running: "+(dev.detect||info.detect)+".");
     else lines.push("No unit has been found yet."+(dev.detect?" Protocol detection: "+dev.detect+".":""));
   }
@@ -547,10 +557,25 @@ function cleanRow(c){
   if(caps.self_clean===false)return ["Self clean","not supported"];
   return ["Weekly self clean",caps.self_clean?selfClean(c.self_clean_schedule,c.time):null];
 }
+function measure(v,u){return v!=null?v+" "+u:null}
 function drawLists(){
   var c=dev||{},n=c.stats,x=(st&&st.extras)||{},aux=!!(st&&st.protocol==="AUX");
   kv($("readings"),[
     ["Indoor coil",degrees(c.t_inbound)],["Outdoor coil",degrees(c.t_outbound)],
+    ["Discharge pipe",degrees(c.t_discharge)],
+    ["Compressor",c.compressor_hz!=null?c.compressor_hz+" Hz"+(c.compressor_target_hz!=null?
+      " (target "+c.compressor_target_hz+" Hz)":""):null],
+    ["Compressor current",measure(c.compressor_amps,"A")],["Supply voltage",measure(c.supply_volts,"V")],
+    ["Outdoor fan",measure(c.outdoor_fan_rpm,"rpm")],["Outdoor unit power",measure(c.outdoor_power_w,"W")],
+    ["Indoor fan",c.indoor_fan_rpm!=null?c.indoor_fan_rpm+" rpm"+(c.indoor_fan_target_rpm!=null?
+      " (target "+c.indoor_fan_target_rpm+" rpm)":""):null],
+    ["Humidity",measure(c.humidity,"%")],["Target humidity",measure(c.target_humidity,"%")],
+    ["Filter alert",c.filter_alert!=null?(c.filter_alert?"yes":"no"):null],
+    // AUX reports its display under the same key; its row stays with its switch.
+    ["Display",!aux&&c.display!=null?(c.display?"on":"off"):null],
+    ["Follow-Me",c.follow_me!=null?(c.follow_me?"on":"off"):null],
+    // Numbers the unit sends whose meaning is not known: never an error and nothing on the banner.
+    ["Unit code",st&&st.unit_codes?st.unit_codes.map(function(n){return "unit code "+n}).join(", ")||"none":null],
     ["Compressor",degrees(c.t_compressor)],["Inverter",c.inverter===false?"no":null],
     ["Inverter output",c.inverter?c.inverter_power+" %":null],
     ["Indoor fan",c.real_fan!=null?"step "+c.real_fan:null],["Defrosting",c.defrost!=null?(c.defrost?"yes":"no"):null],
@@ -585,6 +610,8 @@ function drawHead(){
   txt($("name"),info?info.name:"Air conditioner");
   var p=$("linkpill"),kind="bad",text;
   if(unreachable)text="Dongle not answering";
+  else if(updating){text="Installing an update";kind="warn"}
+  else if(restarting()){text="Restarting after an update";kind="warn"}
   else if(safeMode()){text="Safe mode";kind="warn"}
   else if(!st){text="Connecting";kind=""}
   else if(st.link){text="Unit answering";kind="ok"}
@@ -603,9 +630,28 @@ function draw(){
   $("hero").hidden=none;document.querySelector(".ops").hidden=none;
   drawHead();drawBanner();drawTicks();drawReadout();drawSegs();drawExtras();drawLists();
 }
-function reachable(){unreachable=false}
-function lost(){unreachable=true;draw()}
-function readState(){return get("/api/v1/state").then(function(s){st=s;reachable();draw()}).catch(lost)}
+function reachable(){unreachable=false;updating=false}
+// A 503 is an answer: the dongle gives it to these reads while an online check or install runs (src/busyweb.h). The
+// short /api/v1/info is answered during both, and its online.state tells which. During a check the values shown stay
+// and nothing is said. An install has ended the link to the unit: the page says so, with the controls off.
+function lost(e){
+  if(e.status!==503){unreachable=true;updating=false;draw();return}
+  return get("/api/v1/info").then(function(i){
+    var s=i.online&&i.online.state;
+    // The short answer lacks members of the full one: it serves only a page that has none yet.
+    if(!info)info=i;
+    unreachable=false;updating=s==="downloading"||s==="restarting";draw();
+  },function(x){
+    unreachable=x.status!==503;if(unreachable)updating=false;draw();
+  });
+}
+// A protocol that is gone since the last state: the status is read before the state is drawn (restarting()).
+function readState(){
+  return get("/api/v1/state").then(function(s){
+    var gone=!!(st&&st.protocol&&!s.protocol);
+    return (gone?get("/api/v1/info").then(function(i){info=i}):Promise.resolve()).then(function(){st=s;reachable();draw()});
+  }).catch(lost);
+}
 // The device details, the capabilities and the state, one request after the other: the dongle serves one at a time.
 function readAll(){
   if(loading)return loading;
@@ -646,6 +692,33 @@ function detect(){
       });
   }});
 }
+// A mode in which the dongle sends no set temperature (capabilities "target"."fixed_modes"; AUX in auto while
+// "Unit holds its own temperature in AUTO" is on):
+// the value is shown and nothing sets it. The drawing and input functions above are wrapped.
+function fixedTarget(){
+  var t=caps&&caps.target;
+  return !!(st&&t&&t.fixed_modes&&t.fixed_modes.indexOf(st.mode)>=0);
+}
+var fixedNote=null,readoutAny=drawReadout,spinAny=drawSpin,targetAny=setTarget,typedAny=typed,judgeAny=judge;
+drawSpin=function(t){spinAny(t);if(fixedTarget())$("spin").disabled=true};
+setTarget=function(n){if(!fixedTarget())targetAny(n)};
+typed=function(){if(!fixedTarget())typedAny()};
+drawReadout=function(){
+  readoutAny();
+  var fixed=fixedTarget();
+  if(!fixedNote){
+    fixedNote=el("p","eyebrow","No set temperature is sent in Auto.");
+    $("sending").parentNode.appendChild(fixedNote);
+  }
+  fixedNote.hidden=!fixed;
+  if(!fixed)return;
+  $("dn").disabled=true;$("up").disabled=true;$("scale").setAttribute("aria-disabled","true");
+};
+// A set point still pending when such a mode arrives is dropped without a word: the mode replaced it.
+judge=function(){
+  if(fixedTarget()&&(pend.target||gave.target)){clearTimeout(delay.target);forget("target")}
+  judgeAny();
+};
 function start(){
   $("dn").onclick=function(){step(-1)};$("up").onclick=function(){step(1)};
   var sc=$("scale"),drag=false;

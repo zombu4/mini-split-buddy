@@ -7,18 +7,22 @@
 # Only code is packed (strip below): the sources keep their comments and layout, the flash does not. The one exception is
 # the licence comment at the start of each file, which check_web.py requires in the shipped bytes. Newlines that carry
 # meaning stay: in JavaScript (automatic semicolon insertion, ECMA-262 12.10) and in HTML (white space between text and
-# elements). No minifier from outside: PlatformIO runs this with nothing but the Python standard library.
+# elements). No minifier from outside. The files are packed with Zopfli (tools/requirements.txt), an ordinary gzip
+# stream; the build fails if the package is missing.
 # The gzip streams have no time stamp and no file name (RFC 1952: MTIME 0, FLG 0), so the same sources give the same
 # bytes. Also imported by test/native/check_web.py.
 import os
 import re
+import shutil
 import struct
 import sys
 import zlib
 
+import zopfli.zlib
+
 # The pages live in flash and are sent from there, so their size costs flash and update room, not RAM. tools/gzip_fw.py
 # checks after the build that the image with them still fits the update room.
-BUDGET = 32768
+BUDGET = 36 * 1024
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8"}
 
@@ -296,9 +300,8 @@ def strip(name, data):
 
 
 def pack(data):
-    """One gzip member: deflate level 9, MTIME 0, XFL 2 (best), OS 255 (unknown)."""
-    deflate = zlib.compressobj(9, zlib.DEFLATED, -15)
-    body = deflate.compress(data) + deflate.flush()
+    """One gzip member: Zopfli's DEFLATE stream, MTIME 0, XFL 2 (best), OS 255 (unknown)."""
+    body = zopfli.zlib.compress(data, numiterations=15)[2:-4]  # without the zlib container
     head = struct.pack("<BBBBIBB", 0x1F, 0x8B, 8, 0, 0, 2, 255)
     return head + body + struct.pack("<II", zlib.crc32(data), len(data) & 0xFFFFFFFF)
 
@@ -319,7 +322,8 @@ def generate(web_dir):
         if kind is None:
             raise ValueError("web/%s: no content type for this kind of file" % name)
         with open(os.path.join(web_dir, name), "rb") as source:
-            packed = pack(strip(name, source.read()))
+            data = source.read()
+        packed = pack(strip(name, data))
         total += len(packed)
         version = zlib.crc32(name.encode() + packed, version)
         rows = [",".join("0x%02x" % b for b in packed[i:i + 16]) for i in range(0, len(packed), 16)]
@@ -344,9 +348,22 @@ def write_if_changed(path, text):
     return True
 
 
+def signed_pages(project_dir, build_dir):
+    """A copy of web/ with the update page of the online update (tools/web_online.py)."""
+    sys.path.insert(0, os.path.join(project_dir, "tools"))
+    sys.dont_write_bytecode = True
+    import web_online
+
+    web = os.path.join(build_dir, "web_online")
+    shutil.rmtree(web, ignore_errors=True)
+    shutil.copytree(os.path.join(project_dir, "web"), web, ignore=shutil.ignore_patterns(".*"))
+    web_online.adapt(web)
+    return web
+
+
 def build(env):
     out_dir = os.path.join(env.subst("$BUILD_DIR"), "web_assets")
-    text, total = generate(os.path.join(env.subst("$PROJECT_DIR"), "web"))
+    text, total = generate(signed_pages(env.subst("$PROJECT_DIR"), env.subst("$BUILD_DIR")))
     print("web pages: %d bytes gzipped (at most %d)" % (total, BUDGET))
     if total > BUDGET:
         sys.stderr.write("web pages exceed the budget\n")

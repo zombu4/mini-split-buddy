@@ -1,16 +1,21 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // proto_haier.cpp - link driver of the Haier UART protocol. The dongle speaks first: it asks for the device version
 // (hOn: then the device id), polls the status every 5 s, sends set and power frames and confirms the unit's alarm
-// reports. The behaviour follows two sources, cited as file:line:
+// reports (hOn). A smartAir2 alarm report is read for its unit codes and not confirmed. The behaviour follows two sources, cited as file:line:
 //   HP    paveldn/HaierProtocol (MIT license), below src/:  protocol/haier_protocol.cpp (timeouts, retries),
 //         transport/protocol_transport.cpp (partial frame timeout)
 //   ESPH  ESPHome's haier component:  haier_base.cpp, smartair2_climate.cpp, hon_climate.cpp (sequences, timings)
+//   HAIS  enapt/haismart-local: PROTOCOL.md and packages/haismart-hrdp/src/haismart_hrdp/uss.py (alarm report bits)
 // Not taken over from ESPH: WiFi signal reports, the alarm status poll, and the switch-off after a self clean
 // (hon_climate.cpp:1213-1220): the dongle never switches a unit off on its own.
 // Self clean is hOn only and uses the group-parameters frame (hon_climate.cpp:1586-1602), not the single parameter
 // 5D 0D (:1603-1609): the group method is the source's default (climate.py:202-205) and the one this module sets
 // settings with.
 #include "proto_haier.h"
+#include <new>
+#ifdef ARDUINO_ARCH_ESP8266
+#include "../hal/esp8266/tls_budget.h"
+#endif
 #include "haier_frame.h"
 #include "../acuart.h"
 #include "../bridge.h"
@@ -22,6 +27,9 @@
 #include <strings.h>
 
 namespace {
+
+const char NAME[] = "Haier";
+bool beeperSetting = false;  // kept while the module does not exist, as across begin()
 
 const uint32_t ANSWER_MS = 200;              // HP protocol/haier_protocol.cpp:10
 const uint32_t COOLDOWN_MS = 400;            // least time between two frames sent (haier_protocol.cpp:11)
@@ -99,7 +107,7 @@ int optionValue(const char *const *options, const char *v) {
 class HaierProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_HAIER; }
-  const char *name() const override { return "Haier"; }
+  const char *name() const override { return NAME; }
   // 9600 baud 8N1 (HP doc/usage_platformio.rst:87).
   LineSettings line() const override { return LineSettings{9600, 8, 'N', 1}; }
 
@@ -122,6 +130,7 @@ class HaierProtocol : public AcProtocol {
     clearPending();
     failed_ = replaced_ = 0;
     sentKeys_ = 0;
+    codesKnown_ = false;
     cleanDue_ = false;
     cleanSend_ = CSEND_NONE;
     neutral_ = ClimateState{};
@@ -175,9 +184,16 @@ class HaierProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+  // smartAir2 only: hOn reports its error code in the status.
+  bool unitCodes(UnitCodes &out) const override {
+    if (hon_) return false;
+    out.known = codesKnown_;
+    memcpy(out.bits, codes_, sizeof(codes_));
+    return true;
+  }
   bool busy() const override { return hasPending(pending_) || cleanDue_ || (active_ && req_ == REQ_SET); }
-  uint32_t failedKeys() const override { return failed_; }
-  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  KeyMask failedKeys() const override { return failed_; }
+  KeyMask replacedKeys() const override { return replaced_ & failed_; }
   void numbered(uint16_t seq) override {
     if (hasPending(pending_) && !queuedSeq_) queuedSeq_ = seq;
   }
@@ -294,7 +310,7 @@ class HaierProtocol : public AcProtocol {
       n += snprintf_P(buf + n, sizeof(buf) - n,
                     PSTR(",\"sleep\":%s,\"self_clean\":%s,\"sterilize_clean\":%s,\"beeper\":%s,\"fahrenheit\":%s,"
                     "\"lock_remote\":%s,\"vertical_louver\":%u,\"horizontal_louver\":%u"),
-                    jsonBool(st_.sleep), jsonBool(st_.selfClean), jsonBool(st_.steriClean), jsonBool(beeper_),
+                    jsonBool(st_.sleep), jsonBool(st_.selfClean), jsonBool(st_.steriClean), jsonBool(beeperSetting),
                     jsonBool(st_.fahrenheit), jsonBool(st_.lockRemote), static_cast<unsigned>(st_.vaneV),
                     static_cast<unsigned>(st_.vaneH));
     if (pgm_read_byte(lastError_)) {
@@ -362,7 +378,7 @@ class HaierProtocol : public AcProtocol {
     if (on < 0) { err = F("bad value"); return false; }
     if (!ready(err)) return false;
     if (isBeeper) {
-      beeper_ = on == 1;
+      beeperSetting = on == 1;
       failed_ &= ~keyBit(AK_BEEPER);
       lastError_ = "";
       return true;
@@ -603,6 +619,8 @@ class HaierProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+    neutral_.errorKnown = false;  // read again with the next status
+    codesKnown_ = false;          // and the unit codes with the next report
     dropKeys();
     clearPending();
     dropClean(CSEND_NO_LINK);
@@ -641,7 +659,7 @@ class HaierProtocol : public AcProtocol {
     // A position queued before the swing of its direction was switched on is dropped (hon_climate.cpp:775-790).
     if (p.vaneV != -1 && n.swing != CS_VERTICAL && n.swing != CS_BOTH) n.vaneV = static_cast<uint8_t>(p.vaneV);
     if (p.vaneH != -1 && n.swing != CS_HORIZONTAL && n.swing != CS_BOTH) n.vaneH = static_cast<uint8_t>(p.vaneH);
-    n.beeper = beeper_;
+    n.beeper = beeperSetting;
     // Fan: the one asked for, else on a mode change the one last used in fan-only or in the other modes
     // (smartair2_climate.cpp:251-272, 426-432).
     if (p.fan != -1) n.fan = p.fan;
@@ -850,6 +868,11 @@ class HaierProtocol : public AcProtocol {
     uint8_t type = f[HAIER_OFS_TYPE];
     const uint8_t *data = f + HAIER_OFS_DATA;
     size_t n = f[HAIER_OFS_LEN] - HAIER_MIN_LEN;
+    // The dongle does not answer it: the confirm below and its source are the hOn handler's. Read while listening too.
+    if (type == HAIER_T_ALARM && !hon_) {
+      takeAlarm(data, n);
+      return;
+    }
     // An alarm report is confirmed, with a CRC if it had one (hon_climate.cpp:412-423,
     // haier_protocol.cpp:246-249).
     if (type == HAIER_T_ALARM) {
@@ -906,6 +929,27 @@ class HaierProtocol : public AcProtocol {
     if (type == HAIER_T_STATUS) takeStatus(data, n, now);
   }
 
+  // A smartAir2 alarm report: data 0F 5A and a bitmap that is one big-endian number, so that code 0 is bit 0 of its
+  // last byte (HAIS PROTOCOL.md:330, uss.py:1881). Held until the next report or a lost link; how often a unit sends
+  // one, and whether it sends a cleared one, is not known. A report without a bitmap is ignored. One with a code that
+  // does not fit UnitCodes makes the codes unknown, so that it is never shown as "none".
+  void takeAlarm(const uint8_t *data, size_t n) {
+    if (n < 2 || data[0] != 0x0F || data[1] != 0x5A) return;
+    const size_t len = n - 2;
+    if (!len) return;
+    uint8_t bits[sizeof(codes_)] = {};
+    for (size_t i = 0; i < len; i++) {
+      const uint8_t v = data[n - 1 - i];  // codes 8 i .. 8 i + 7
+      if (i < sizeof(bits)) bits[i] = v;
+      else if (v) {
+        codesKnown_ = false;
+        return;
+      }
+    }
+    memcpy(codes_, bits, sizeof(codes_));
+    codesKnown_ = true;
+  }
+
   // Decode status data; false if it is not a status of the configured command set.
   bool takeStatus(const uint8_t *data, size_t n, uint32_t now) {
     HaierSettings s;
@@ -932,6 +976,7 @@ class HaierProtocol : public AcProtocol {
     neutral_.room = s.room;
     neutral_.outdoor = s.outdoor;
     neutral_.error = s.error;
+    neutral_.errorKnown = hon_;  // hOn reads the unit's error byte (haier_frame.cpp, decodeHon); smartAir2 has none
     neutral_.ms = now;
     return true;
   }
@@ -941,6 +986,8 @@ class HaierProtocol : public AcProtocol {
   bool detecting_ = false;   // set by setListenOnly()
   bool paused_ = false;      // set by setPaused()
   bool hon_ = false;
+  uint8_t codes_[sizeof(UnitCodes::bits)] = {};  // smartAir2: the bitmap of the last alarm report
+  bool codesKnown_ = false;
   bool useCrc_ = false;
   HaierReceiver rx_;
   uint32_t rxMs_ = 0;    // millis() of the last byte received
@@ -985,14 +1032,18 @@ class HaierProtocol : public AcProtocol {
   uint32_t queuedKeys_ = 0;  // the keys of what is queued
   uint32_t sentKeys_ = 0;    // the keys of the set command on the wire
   uint16_t queuedSeq_ = 0, wireSeq_ = 0;  // the oldest command number (numbered()) queued and on the wire
-  bool beeper_ = false;  // the beeper setting (hOn); kept across begin()
   ClimateState neutral_ = {};
   uint32_t rxFrames_ = 0, txFrames_ = 0;
   uint32_t framesAtBegin_ = 0;
 };
 
-HaierProtocol instance;
+AcProtocol *create() { return new (std::nothrow) HaierProtocol; }
+
+// The heap model counts the running module's block (tls_budget.h).
+#ifdef ARDUINO_ARCH_ESP8266
+static_assert(sizeof(HaierProtocol) + 8 <= tlsbudget::MODULE_HEAP, "tls_budget.h counts a smaller protocol module");
+#endif
 
 }  // namespace
 
-AcProtocol &haierProtocol() { return instance; }
+const ProtoModule haierModule = {PROTO_HAIER, NAME, create};

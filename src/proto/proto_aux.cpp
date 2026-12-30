@@ -2,13 +2,19 @@
 // proto_aux.cpp - adapter between AcProtocol and the AUX engine in acaux.cpp. The engine does all work on the
 // wire; this file only translates between the brand-neutral types and AcState / AcCommand (reference/AUX_SPEC.md).
 #include "proto_aux.h"
+#include <new>
 #include "../acaux.h"
 #include "../config.h"
+#ifdef ARDUINO_ARCH_ESP8266
+#include "../hal/esp8266/tls_budget.h"
+#endif
 #include <initializer_list>
 #include <stdlib.h>
 #include <strings.h>
 
 namespace {
+
+const char NAME[] = "AUX";
 
 // Small-status values -> neutral state. A mode or fan byte outside the values of AUX_SPEC.md 3.3 has no neutral
 // equivalent: the state is then reported as not valid.
@@ -64,9 +70,11 @@ const uint8_t SNAP_NO_POWLIM = 0xFF;  // else the percent, with 0x80 while the l
 class AuxProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_AUX; }
-  const char *name() const override { return "AUX"; }
+  const char *name() const override { return NAME; }
   // 4800 baud, 8 data bits, even parity, 1 stop bit (AUX_SPEC.md 0).
   LineSettings line() const override { return LineSettings{4800, 8, 'E', 1}; }
+
+  ~AuxProtocol() override { auxQueueRelease(); }
 
   void begin() override {
     framesAtBegin_ = auxStats().rx_frames;
@@ -79,8 +87,8 @@ class AuxProtocol : public AcProtocol {
   bool busy() const override { return auxBusy(); }
   void numbered(uint16_t seq) override { auxNumbered(seq); }
   uint16_t unfinished() const override { return auxUnfinished(); }
-  uint32_t failedKeys() const override { return auxFailedKeys(); }
-  uint32_t replacedKeys() const override { return auxReplacedKeys(); }
+  KeyMask failedKeys() const override { return auxFailedKeys(); }
+  KeyMask replacedKeys() const override { return auxReplacedKeys(); }
 
   // Built from the engine's state on every call, so it is never older than the last decoded frame.
   const ClimateState &state() const override {
@@ -100,9 +108,11 @@ class AuxProtocol : public AcProtocol {
       n.target = s.setpoint;
     }
     // Room and outdoor temperature and the error byte come with the big status (AUX_SPEC.md 3.4).
-    n.room = s.big_valid ? s.ambient : NAN;
-    n.outdoor = s.big_valid ? static_cast<float>(s.t_outdoor) : NAN;
-    n.error = s.big_valid ? s.error_byte : 0;
+    const bool big = auxBigFresh(s, millis(), cfg.poll_ms);  // an old one is not served as current
+    n.errorKnown = big;
+    n.room = big ? s.ambient : NAN;
+    n.outdoor = big ? static_cast<float>(s.t_outdoor) : NAN;
+    n.error = big ? s.error_byte : 0;
     return neutral_;
   }
 
@@ -124,7 +134,7 @@ class AuxProtocol : public AcProtocol {
   }
   bool restoreSupported() const override { return auxRestoreEnabled; }
   bool cleanNeedsOff() const override { return true; }
-  // The Della unit's clean took 63.1 to 63.9 minutes (.claude/scope/measured.md 2026-12-28): an end before 60 minutes
+  // The Della unit's clean took 63.1 to 63.9 minutes (measured on a Della unit, 2026-12-28): an end before 60 minutes
   // means it was stopped, and none by 95 minutes is given up.
   void cleanDuration(uint32_t &minS, uint32_t &maxS) const override {
     minS = 60 * 60;
@@ -167,9 +177,12 @@ class AuxProtocol : public AcProtocol {
     a.power = 1;
     a.mode = snap.data[SN_MODE];
     const float target = snap.data[SN_TARGET] / 2.0f;
-    if (snap.data[SN_MODE] != MODE_FAN && target >= 16 && target <= 32) a.setpoint = target;
+    bool ownTarget = snap.data[SN_MODE] != MODE_FAN;  // a mode that takes a set temperature
+    // Where none is sent in auto, the whole command would be refused with one.
+    ownTarget = ownTarget && !(snap.data[SN_MODE] == MODE_AUTO && auxAutoOwn(cfg));
+    if (ownTarget && target >= 16 && target <= 32) a.setpoint = target;
     // Every setting is set, whatever the status says after the clean (the Della unit reads mildew off then,
-    // .claude/scope/measured.md 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
+    // measured on a Della unit, 2026-12-28). A fan speed clears turbo and mute; the engine applies them after it.
     const uint8_t fan = snap.data[SN_FAN];
     if (fan == FAN_AUTO || fan == FAN_LOW || fan == FAN_MEDIUM || fan == FAN_HIGH) a.fan = fan;
     a.turbo = (f & SNAP_TURBO) ? 1 : 0;
@@ -207,6 +220,11 @@ class AuxProtocol : public AcProtocol {
     lo = 16.0f;
     hi = 32.0f;
   }
+
+  // One AUX unit (a Della, measured 2026-12-29) acknowledged set temperatures in auto and held 25 C. No status field
+  // read here tells whether a unit would take one, so the setting "Unit holds its own temperature in AUTO" decides for
+  // every AUX unit; it is on unless switched off.
+  bool targetFixed(ClMode m) const override { return m == CL_AUTO && auxAutoOwn(cfg); }
 
   // The set frame has its own power bit (AUX_SPEC.md 3.3, body byte 10), and the engine takes power without a mode.
   bool powerDirect() const override { return true; }
@@ -345,11 +363,23 @@ class AuxProtocol : public AcProtocol {
   mutable ClimateState neutral_ = {};
 };
 
-AuxProtocol instance;
+// The command queue exists with the module (acaux.h).
+AcProtocol *create() {
+  if (!auxQueueBegin()) return nullptr;
+  AuxProtocol *p = new (std::nothrow) AuxProtocol;
+  if (!p) auxQueueRelease();
+  return p;
+}
+
+// The heap model counts the running module's two blocks: the module and its command queue (tls_budget.h).
+#ifdef ARDUINO_ARCH_ESP8266
+static_assert(sizeof(AuxProtocol) + 8 + AUX_QUEUE_MAX * sizeof(AcCommand) + 8 <= tlsbudget::MODULE_HEAP,
+              "tls_budget.h counts a smaller protocol module");
+#endif
 
 }  // namespace
 
-// On since the logged clean of the Della unit (.claude/scope/measured.md 2026-12-28).
+// On since the logged clean of the Della unit (measured on a Della unit, 2026-12-28).
 bool auxRestoreEnabled = true;
 
-AcProtocol &auxProtocol() { return instance; }
+const ProtoModule auxModule = {PROTO_AUX, NAME, create};

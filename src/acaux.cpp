@@ -3,6 +3,8 @@
 // Every rule here is taken from reference/AUX_SPEC.md (which cites GrKoR aux_ac.h / AUX_HVAC_Protocol).
 #include "acaux.h"
 #include <stddef.h>
+#include <new>
+#include <umm_malloc/umm_heap_select.h>
 #include "acuart.h"
 #include "bridge.h"
 #include "config.h"
@@ -51,8 +53,7 @@ static bool seqIsCommand = false;
 
 // Commands not yet sent, oldest first. They are applied one after another to the body of the set frame, so a newer
 // command always acts on the result of the older ones (applyCommand's rules clear what it replaces).
-static const uint8_t QUEUE_MAX = 16;
-static AcCommand queue[QUEUE_MAX];
+static AcCommand *queue = nullptr;  // AUX_QUEUE_MAX entries (auxQueueBegin); queueLen is 0 while there is none
 static uint8_t queueLen = 0;
 static uint32_t failed = 0;       // auxFailedKeys()
 static uint32_t replaced = 0;     // auxReplacedKeys()
@@ -68,8 +69,17 @@ static CleanSend cleanSend = CSEND_NONE;
 static bool cleanInFrame = false;
 
 // log
-static const size_t LOG_N = 48;
-static AuxLogEntry logBuf[LOG_N];
+static const size_t LOG_N = AUX_LOG_ENTRIES;
+static AuxLogEntry *logBuf = nullptr;  // LOG_N entries (auxLogBegin)
+static_assert(sizeof(AuxLogEntry) % 4 == 0 && alignof(AuxLogEntry) == 4, "a log entry is copied in words");
+
+// The log may be in IRAM, which takes 32 bit loads and stores: volatile keeps the compiler from making a byte copy.
+typedef uint32_t __attribute__((__may_alias__)) LogWord;
+static void copyEntry(void *to, const void *from) {
+  volatile LogWord *t = static_cast<volatile LogWord *>(to);
+  const volatile LogWord *f = static_cast<const volatile LogWord *>(from);
+  for (size_t i = 0; i < sizeof(AuxLogEntry) / 4; i++) t[i] = f[i];
+}
 static size_t logHead = 0, logCount = 0;
 
 // ---------------------------------------------------------------- helpers
@@ -87,18 +97,36 @@ uint16_t auxCrc(const uint8_t *data, size_t len) {
   return crc & 0xFFFF;
 }
 
+void auxLogBegin() {
+  if (logBuf) return;
+  HeapSelectIram iram;  // tls_budget.h, LOG_BLOCK
+  logBuf = new (std::nothrow) AuxLogEntry[LOG_N];
+}
+
+void auxLogRelease() {
+  delete[] logBuf;
+  logBuf = nullptr;
+  logHead = logCount = 0;
+}
+
 void auxLogRaw(char dir, const uint8_t *data, size_t len) {
-  AuxLogEntry &e = logBuf[logHead];
+  if (!logBuf) return;
+  AuxLogEntry e = {};
   e.ms = millis();
   e.dir = dir;
   e.len = len > sizeof(e.data) ? sizeof(e.data) : len;
   if (e.len) memcpy(e.data, data, e.len);
+  copyEntry(&logBuf[logHead], &e);
   logHead = (logHead + 1) % LOG_N;
   if (logCount < LOG_N) logCount++;
 }
 
 size_t auxLogCount() { return logCount; }
-const AuxLogEntry &auxLogAt(size_t i) { return logBuf[(logHead + LOG_N - logCount + i) % LOG_N]; }
+AuxLogEntry auxLogAt(size_t i) {
+  AuxLogEntry e;
+  copyEntry(&e, &logBuf[(logHead + LOG_N - logCount + i) % LOG_N]);
+  return e;
+}
 void auxLogClear() { logHead = logCount = 0; }
 
 const char *modeName(uint8_t m) {
@@ -276,6 +304,12 @@ static uint32_t replayCommand(uint8_t *body, AcCommand c) {
   const bool powerAfter = after[10] & 0x20;
   uint32_t left = 0;
   if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_FAN) left |= keyBit(AK_TARGET);  // applyCommand() ignores it
+  // With "Unit holds its own temperature in AUTO" on (proto_aux.cpp, targetFixed()) none goes into the frame in auto.
+  // The setting counts as it is now, when the frame is built.
+  if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_AUTO && auxAutoOwn(cfg)) {
+    c.setpoint = NAN;
+    left |= keyBit(AK_TARGET);
+  }
   if (c.clean == 1 && powerAfter) { c.clean = -1; left |= keyBit(AK_CLEAN); }
   if (c.health == 1 && !powerAfter) { c.health = -1; left |= keyBit(AK_HEALTH); }
   applyCommand(body, c);
@@ -344,6 +378,15 @@ static void pendingBody(uint8_t *b) {
   for (uint8_t i = 0; i < queueLen; i++) applyCommand(b, queue[i]);
 }
 
+// Whether the mode bits of pendingBody() are the unit's or a command's, and not those of the zeroed body before the
+// first status, which read as auto (MODE_AUTO is 0).
+static bool modeKnown(const AcCommand &c) {
+  if (st.small_valid || sentValid || c.mode >= 0) return true;
+  for (uint8_t i = 0; i < queueLen; i++)
+    if (queue[i].mode >= 0) return true;
+  return false;
+}
+
 const AcState &auxPendingState() {
   static AcState pending;
   pending = st;
@@ -375,6 +418,14 @@ bool auxQueueCommand(const AcCommand &in, String &err) {
   bool powerAfter = after[10] & 0x20;
   // applyCommand() leaves the set temperature alone in fan mode, so it is refused and not reported as queued.
   if (!isnan(c.setpoint) && (after[7] & 0xE0) == MODE_FAN) { err = F("no set temperature in fan mode"); return false; }
+  // With "Unit holds its own temperature in AUTO" on (proto_aux.cpp, targetFixed()) none is taken for an AUX unit in
+  // auto. While the mode is not known the command is queued, and replayCommand() judges it on the status that is read.
+  // An off unit keeps its mode bits; nothing was measured about one, so its text speaks of the stored mode only.
+  if (!isnan(c.setpoint) && modeKnown(c) && (after[7] & 0xE0) == MODE_AUTO && auxAutoOwn(cfg)) {
+    if (powerAfter) err = F("no set temperature is sent in auto mode");
+    else err = F("no set temperature while the stored mode is auto: name another mode");
+    return false;
+  }
   if (c.clean == 1 && powerAfter) { err = F("self clean only while the unit is off"); return false; }
   if (c.health == 1 && !powerAfter) { err = F("health only while the unit is on"); return false; }
   if ((c.powlim_on >= 0 || c.powlim_val >= 0) && !(st.big_valid && st.inverter)) {
@@ -387,7 +438,8 @@ bool auxQueueCommand(const AcCommand &in, String &err) {
     err = acUartActive() ? F("no TX pin") : F("AC UART not open");
     return false;
   }
-  if (queueLen >= QUEUE_MAX) { err = F("command queue full"); return false; }
+  if (!queue) { err = F("AUX engine not running"); return false; }
+  if (queueLen >= AUX_QUEUE_MAX) { err = F("command queue full"); return false; }
   queue[queueLen++] = c;
   failed &= ~keysOf(c);
   replaced &= ~keysOf(c);
@@ -493,6 +545,10 @@ static void prepareStep() {
       if (askFan && askFan != fanSetting(body)) gone |= keyBit(AK_FAN);
       if ((askV >= 0 && askV != !(body[2] & 0x07)) || (askH >= 0 && askH != !(body[3] & 0xE0))) gone |= keyBit(AK_SWING);
       if (askL >= 0 && askL != (body[2] & 0x07)) gone |= keyBit(AK_VERTICAL_LOUVER);
+      // A set temperature taken in another mode, with a later command that leaves the unit in fan mode, or in auto
+      // while the unit holds its own there: the frame may carry it, and the unit does not use it.
+      const uint8_t lastMode = body[7] & 0xE0;
+      if ((lastMode == MODE_AUTO && auxAutoOwn(cfg)) || lastMode == MODE_FAN) gone |= sentKeys & keyBit(AK_TARGET);
       queueLen = 0;
       wireSeq = queuedSeq;
       queuedSeq = 0;
@@ -660,7 +716,19 @@ static void sendPending() {
 }
 
 // ---------------------------------------------------------------- public
+bool auxQueueBegin() {
+  if (!queue) queue = new (std::nothrow) AcCommand[AUX_QUEUE_MAX];
+  return queue != nullptr;
+}
+
+void auxQueueRelease() {
+  dropQueue();
+  delete[] queue;
+  queue = nullptr;
+}
+
 void auxBegin() {
+  auxQueueBegin();
   memset(&st, 0, sizeof(st));
   running = cfg.aux_enabled != 0;
   hasPing = false;

@@ -11,6 +11,7 @@
 
 void mqttBegin();
 void mqttStop();
+void mqttRelease();  // mqttStop(), then the client's buffer and the kept texts go; only before the restart of an update
 void mqttLoop();
 bool mqttConnected();
 void mqttPublishStateSoon();

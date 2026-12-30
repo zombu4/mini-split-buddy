@@ -22,6 +22,16 @@
 
 uint32_t fake_ms = 1000;
 EspStub ESP;
+void diagFeed() {}
+static void (*onDelay)(uint32_t since) = nullptr;  // called for every millisecond waited, with the time since it was set
+void delay(uint32_t ms) {
+  static uint32_t waited = 0;
+  if (!onDelay) waited = 0;
+  while (ms--) {
+    fake_ms++;
+    if (onDelay) onDelay(++waited);
+  }
+}
 WiFiStub WiFi;
 Config cfg;
 
@@ -42,6 +52,7 @@ void acUartFlush() {}
 static bool canSend = true;  // false: a receive-only wiring
 bool acUartCanSend() { return canSend; }
 bool configSave() { saves++; return true; }
+bool configSaveOwn() { return configSave(); }  // the save the firmware makes by itself (config.h)
 
 static int fails = 0, checks = 0;
 static void expect(bool ok, const char *what) { checks++; if (!ok) { fails++; printf("FAIL: %s\n", what); } }
@@ -78,9 +89,10 @@ static const char *TCL_STATUS =
     "BB 01 00 03 37 04 00 14 88 00 00 00 00 00 00 00 00 69 23 08 00 00 00 00 00 00 00 00 00 20 66 FF 42 00 50 1D "
     "1D 1B 00 00 80 00 00 00 00 E7 00 00 00 54 40 05 05 00 00 7A 00 00 00 00 ED";
 
-// Forget everything: no bridge, no saved protocol, no sweep, nothing sent.
+// Forget everything: no bridge, no web login, no saved protocol, no sweep, nothing sent.
 static void reset() {
   bridgeStop();
+  cfg.web_user[0] = cfg.web_pass[0] = 0;
   detectStop();
   protoActivate(PROTO_NONE);
   cfg.protocol = PROTO_NONE;
@@ -218,7 +230,7 @@ static void testWeakFrames() {
 
 // A new bridge client connects and is accepted. The peers live as long as the program: the bridge keeps its pointer.
 static TcpPeer &connectBridge(bool pauseEngine) {
-  static TcpPeer peers[32];
+  static TcpPeer peers[128];
   static size_t used = 0;
   TcpPeer &peer = peers[used++];
   cfg.bridge_enabled = 1;
@@ -392,7 +404,122 @@ static void testBridgePause(ProtoId id, const char *frame) {
   expect(!bridgeEnginePaused() && !sent.empty(), "the module sends again after the client left");
 }
 
+// With a web login the client is nobody until it has sent its AUTH line: nothing passes and nothing is paused.
+static TcpPeer &loginClient() {
+  fake_ms += 2000;  // past the pause behind a failed login
+  reset();
+  strcpy(cfg.web_user, "me");
+  strcpy(cfg.web_pass, "pa:ss word");
+  TcpPeer &peer = connectBridge(true);
+  protoActivate(PROTO_AUX);
+  sent.clear();
+  return peer;
+}
+static std::vector<uint8_t> bytes(const std::string &s) { return std::vector<uint8_t>(s.begin(), s.end()); }
+
+static void testBridgeLogin() {
+  TcpPeer &quiet = loginClient();
+  quiet.toDongle = {};
+  feed(PING);
+  advance(100);
+  bridgeForward(0x42);
+  bridgeLoop();
+  expect(!bridgeEnginePaused() && !sent.empty() && quiet.fromDongle.empty(), "before AUTH: no pause, nothing to it");
+
+  // The line in one piece, bytes for the unit behind it in the same packet.
+  TcpPeer &once = loginClient();
+  once.toDongle = bytes("AUTH me:pa:ss word\n\x55\x66");
+  bridgeLoop();  // the bridge alone: the module has sent nothing of its own since
+  expect(once.fromDongle == bytes("OK\r\n") && bridgeEnginePaused(), "logged in");
+  expect(sent == std::vector<uint8_t>({0x55, 0x66}), "what follows the line reaches the unit, and the line does not");
+  once.fromDongle.clear();
+  bridgeForward(0x42);
+  bridgeLoop();
+  expect(once.fromDongle == std::vector<uint8_t>({0x42}), "and the unit's bytes reach the client");
+
+  // Byte by byte, with a carriage return.
+  TcpPeer &slow = loginClient();
+  for (uint8_t c : bytes("AUTH me:pa:ss word\r\n")) {
+    slow.toDongle = {c};
+    bridgeLoop();
+  }
+  expect(slow.open && slow.fromDongle == bytes("OK\r\n") && sent.empty(), "byte by byte");
+
+  for (const char *line : {"AUTH you:pa:ss word\n", "AUTH me:pa:ss wrong\n", "AUTH me:pa:ss word and more\n",
+                           "AUTH me:pa:ss\n", "auth me:pa:ss word\n", "AUTH me:pa:ss word\r\r\n", "\n"}) {
+    TcpPeer &wrong = loginClient();
+    wrong.toDongle = bytes(std::string(line) + "\x55");
+    bridgeLoop();
+    expect(!wrong.open && wrong.fromDongle == bytes("ERR auth\r\n") && sent.empty() && !bridgeEnginePaused(), line);
+  }
+
+  // Without a newline a right beginning, a wrong one and the whole right line are answered alike: nothing before
+  // 10 s, then ERR auth.
+  for (const char *part : {"AUTH me:", "AUTH me:p", "AUTH me:x", "x", "AUTH me:pa:ss word", "AUTH me:pa:ss word and more"}) {
+    TcpPeer &late = loginClient();
+    late.toDongle = bytes(part);
+    bridgeLoop();
+    fake_ms += 9999;
+    bridgeLoop();
+    expect(late.open && late.fromDongle.empty(), (std::string("9999 ms: still waited for: ") + part).c_str());
+    fake_ms += 1;
+    bridgeLoop();
+    expect(!late.open && late.fromDongle == bytes("ERR auth\r\n") && sent.empty(),
+           (std::string("10 s without the whole line: ") + part).c_str());
+  }
+
+  // A wrong first byte does not end the line: the answer comes with the newline.
+  TcpPeer &slowly = loginClient();
+  slowly.toDongle = bytes("x");
+  bridgeLoop();
+  expect(slowly.open && slowly.fromDongle.empty(), "a wrong byte: no answer yet");
+  slowly.toDongle = bytes("UTH me:pa:ss word\n");
+  bridgeLoop();
+  expect(!slowly.open && slowly.fromDongle == bytes("ERR auth\r\n"), "and the line is refused at its end");
+
+  // A client that keeps sending does not hold up loop(): one pass takes 64 bytes.
+  TcpPeer &flood = loginClient();
+  flood.toDongle = std::vector<uint8_t>(1000, 'x');
+  bridgeLoop();
+  expect(flood.open && flood.toDongle.size() == 936, "64 bytes a pass");
+
+  // After a failed login every client is turned away for 2 s.
+  TcpPeer &failed = loginClient();
+  failed.toDongle = bytes("AUTH me:x\n");
+  bridgeLoop();
+  static TcpPeer next;
+  next = TcpPeer();
+  WiFiServer::incoming = &next;
+  fake_ms += 1999;
+  bridgeLoop();
+  expect(!next.open && next.fromDongle == bytes("ERR busy\r\n"), "1999 ms after a failure: turned away");
+  next = TcpPeer();
+  next.toDongle = bytes("AUTH me:pa:ss word\n");
+  WiFiServer::incoming = &next;
+  fake_ms += 1;
+  bridgeLoop();
+  expect(next.open && next.fromDongle == bytes("OK\r\n"), "2 s after it: taken");
+
+  // The one slot: a second client is turned away while the first has not logged in.
+  TcpPeer &first = loginClient();
+  static TcpPeer second;
+  second = TcpPeer();
+  WiFiServer::incoming = &second;
+  bridgeLoop();
+  expect(first.open && !second.open && second.fromDongle == bytes("ERR busy\r\n"), "a second client");
+
+  // Without a web login no line is asked for.
+  reset();
+  TcpPeer &open = connectBridge(true);
+  open.toDongle = bytes("AUTH me:x\n");
+  sent.clear();
+  bridgeLoop();
+  expect(sent == bytes("AUTH me:x\n") && open.fromDongle.empty(), "no login: everything passes as it is");
+  reset();
+}
+
 static void testBridge() {
+  testBridgeLogin();
   testBridgeDuringSweep();
   testBridgeHeldSweepFinds();
   testBridgeStopsProbes();
@@ -434,13 +561,117 @@ static void testBridge() {
   expect(!sent.empty(), "released by bridgeStop");
 }
 
+// Before an update (bridgeDropForUpdate): what the client has sent goes to the unit, the client is told and gone.
+static std::string told(const TcpPeer &p) { return std::string(p.fromDongle.begin(), p.fromDongle.end()); }
+static void testBridgeDrop() {
+  reset();
+  TcpPeer &peer = connectBridge(true);
+  protoActivate(PROTO_AUX);
+  bridgeLoop();
+  sent.clear();
+  peer.toDongle.assign(150, 0x5A);
+  uint32_t start = fake_ms;
+  bridgeDropForUpdate();
+  expect(sent == std::vector<uint8_t>(150, 0x5A), "all the client's waiting bytes reach the unit, in order");
+  expect(told(peer) == "ERR update\r\n" && !peer.open && !peer.aborted, "told, then closed");
+  expect(!bridgeClientConnected() && !bridgeEnginePaused(), "no client, module not paused");
+  expect(fake_ms - start >= 600, "quiet before the close and after it");
+
+  // Bytes that arrive during the quiet time are written too; a client that never stops is cut off at the drain time.
+  reset();
+  TcpPeer &late = connectBridge(true);
+  bridgeLoop();
+  sent.clear();
+  static TcpPeer *feeding;
+  feeding = &late;
+  late.toDongle = {0x01};
+  onDelay = [](uint32_t since) {
+    if (since == 200) feeding->toDongle = {0x02};
+  };
+  bridgeDropForUpdate();
+  onDelay = nullptr;
+  expect(sent == std::vector<uint8_t>({0x01, 0x02}), "a byte 200 ms later is still written");
+  reset();
+  TcpPeer &endless = connectBridge(true);
+  bridgeLoop();
+  sent.clear();
+  feeding = &endless;
+  onDelay = [](uint32_t since) {
+    if (since % 100 == 0 && feeding->open) feeding->toDongle.push_back(0x33);
+  };
+  start = fake_ms;
+  bridgeDropForUpdate();
+  onDelay = nullptr;
+  expect(!endless.open && fake_ms - start <= 1000 + 300 + 1 && sent.size() >= 9, "a client that never stops: 1 s");
+
+  // Not logged in: nothing reaches the unit, but the line is sent.
+  TcpPeer &stranger = loginClient();
+  stranger.toDongle = bytes("AUTH me:pa");
+  bridgeLoop();
+  stranger.toDongle = {0x44};
+  bridgeDropForUpdate();
+  expect(sent.empty() && told(stranger) == "ERR update\r\n" && !stranger.open, "not logged in: nothing to the unit");
+
+  // Detection running or no TX pin: counted, not written.
+  reset();
+  canSend = false;
+  TcpPeer &rxOnly = connectBridge(true);
+  bridgeLoop();
+  uint32_t lost = bridgeBytesDropped();
+  rxOnly.toDongle = {0x01, 0x02, 0x03};
+  bridgeDropForUpdate();
+  expect(sent.empty() && bridgeBytesDropped() - lost == 3, "no TX: counted as dropped");
+  canSend = true;
+
+  // A connection that waits to be accepted is told and closed; the server takes clients afterwards.
+  reset();
+  connectBridge(true);
+  static TcpPeer waiting;
+  waiting = TcpPeer();
+  waiting.stuck = true;
+  WiFiServer::incoming = &waiting;
+  bridgeDropForUpdate();
+  expect(told(waiting) == "ERR update\r\n" && !waiting.open && waiting.aborted && !WiFiServer::incoming,
+         "a waiting connection is turned away");
+  // Also one that answers is reset, not closed: nothing of it waits for the peer.
+  reset();
+  connectBridge(true);
+  static TcpPeer answering;
+  answering = TcpPeer();
+  WiFiServer::incoming = &answering;
+  bridgeDropForUpdate();
+  expect(told(answering) == "ERR update\r\n" && answering.aborted, "a waiting connection is reset");
+  static TcpPeer again;
+  again = TcpPeer();
+  WiFiServer::incoming = &again;
+  bridgeLoop();
+  expect(bridgeClientConnected() && again.open, "a client is taken on the next pass");
+
+  // A login pause that runs still runs afterwards.
+  TcpPeer &wrong = loginClient();
+  wrong.toDongle = bytes("AUTH x:y\n");
+  bridgeLoop();
+  bridgeDropForUpdate();
+  static TcpPeer next;
+  next = TcpPeer();
+  WiFiServer::incoming = &next;
+  bridgeLoop();
+  expect(told(next) == "ERR busy\r\n", "the pause behind a failed login is kept");
+
+  // Stopping without a bridge does nothing.
+  reset();
+  bridgeDropForUpdate();
+  expect(!bridgeClientConnected(), "no server");
+  fake_ms += 2000;  // past the pause behind the failed login, for the tests that follow
+}
+
 // A command queued while AUX was not running is gone when AUX starts.
 static void testNoStaleAuxCommand() {
   reset();
   AcCommand c;
   c.power = 1;
   String err;
-  expect(auxQueueCommand(c, err), "queued while AUX is not active");
+  expect(!auxQueueCommand(c, err), "no queue without the AUX module: not taken");
   protoActivate(PROTO_AUX);
   feed(PING);
   advance(100);
@@ -742,20 +973,49 @@ static void testAutoName() {
   cfg.hostname[0] = 0;
 }
 
+// The saved protocol's module cannot be allocated when a sweep that found nothing hands the line back to it.
+static bool noModuleMemory = false;
+static AcProtocol *mideaOrNone() { return noModuleMemory ? nullptr : mideaModule.create(); }
+static void testSavedModuleWithoutMemory() {
+  reset();
+  static ProtoModule module = mideaModule;
+  module.create = mideaOrNone;
+  protoRegister(module);
+  cfg.protocol = PROTO_MIDEA;
+  cfg.proto_detected = 1;
+  noModuleMemory = true;
+  detectStart(false);
+  advance(41000);
+  expect(!detectRunning() && !protoActive() && !strcmp(detectStatus().c_str(), "no memory for the protocol module"),
+         "no memory: no module, and the reason");
+  advance(120000);
+  expect(!detectRunning() && !protoActive(), "while there is none");
+  noModuleMemory = false;
+  advance(60100);
+  expect(!detectRunning() && protoActive() && protoActive()->id() == PROTO_MIDEA, "the saved protocol is tried again");
+  protoActivate(PROTO_NONE);
+  protoRegister(mideaModule);
+  advance(120000);
+  expect(!protoActive(), "a module that was ended on purpose stays ended");
+}
+
 int main() {
   cfg.aux_enabled = 1;
   cfg.ping_reply = 1;
   cfg.poll_ms = 7000;
   cfg.reply_timeout_ms = 580;
   cfg.packet_timeout_ms = 150;
-  protoRegister(auxProtocol());
-  protoRegister(mideaProtocol());
-  protoRegister(haierProtocol());
-  protoRegister(tclProtocol());
+  protoRegister(auxModule);
+  protoRegister(mideaModule);
+  protoRegister(haierModule);
+  protoRegister(tclModule);
 
   // api_core.h: apiClimateJson() puts the name between quotes without escaping it, into a buffer of 48 bytes.
   for (ProtoId id : {PROTO_AUX, PROTO_MIDEA, PROTO_HAIER, PROTO_TCL}) {
-    const std::string name = protoById(id)->name();
+    const std::string name = protoName(id);
+    protoActivate(id);
+    expect(protoActive() && name == protoActive()->name(), "the registered name is the module's");
+    protoActivate(PROTO_NONE);
     expect(!name.empty() && name.size() <= 32 &&
                name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") ==
                    std::string::npos,
@@ -769,12 +1029,14 @@ int main() {
   testWeakFrames();
   testNoise();
   testBridge();
+  testBridgeDrop();
   testNoStaleAuxCommand();
   testPauseInherited();
   testNoProbeUnderPause();
   testEchoIsNoMatch();
   testBridgeLimits();
   testAutoName();
+  testSavedModuleWithoutMemory();
   printf("detect: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

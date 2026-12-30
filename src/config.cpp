@@ -4,9 +4,7 @@
 #include "autoname.h"
 #include "build_defaults.h"
 #include "tzrule.h"
-#ifdef MSB_LAYOUT_4M
 #include "vault.h"
-#endif
 #include "hal/board.h"
 #include "hal/store.h"
 #include "hal/sys.h"
@@ -200,14 +198,10 @@ static bool writesHeld = false;
 
 void configHoldWrites(bool hold) { writesHeld = hold; }
 
-#if defined(MSB_LAYOUT_4M) || defined(MSB_TRANSITION)
 static bool otherLayout = false;  // the reads go to the other flash layout's copies
-#endif
 
 static uint32_t copyOffset(int copy) {
-#if defined(MSB_LAYOUT_4M) || defined(MSB_TRANSITION)
   if (otherLayout) return hal::store::otherCopyOffset(copy);
-#endif
   return hal::store::copyOffset(copy);
 }
 
@@ -343,13 +337,7 @@ static int storeRecord(const Config &c) {
   return target;
 }
 
-#ifdef MSB_LAYOUT_4M
-#define READ_COPIES configReadPrimary
-#else
-#define READ_COPIES configReadStored
-#endif
-
-bool READ_COPIES(Config &out) {
+bool configReadPrimary(Config &out) {
   std::unique_ptr<Slot> s(new Slot);
   Newest n;
   findNewest(*s, n);  // a copy that cannot be read does not hide the other one
@@ -363,16 +351,6 @@ bool READ_COPIES(Config &out) {
   return configMigrate(reinterpret_cast<const uint8_t *>(s.get()), sizeof(s->record), out);
 }
 
-#ifdef MSB_TRANSITION
-bool configReadNew(Config &out) {
-  otherLayout = true;
-  const bool ok = configReadStored(out);
-  otherLayout = false;
-  return ok;
-}
-#endif
-
-#ifdef MSB_LAYOUT_4M
 bool configReadOld(Config &out) {
   otherLayout = true;
   const bool ok = configReadPrimary(out);
@@ -381,7 +359,11 @@ bool configReadOld(Config &out) {
 }
 
 bool configReadStored(Config &out) { return vaultChoose(out); }
-#endif
+
+const char *configOtaPassword(const Config &c) {
+  if (c.ota_pass[0]) return c.ota_pass;
+  return c.web_user[0] ? c.web_pass : "";
+}
 
 bool configLoad() {
   bool ok = configReadStored(cfg);
@@ -390,25 +372,19 @@ bool configLoad() {
 }
 
 static uint32_t writeCount = 0;  // see configWriteCount()
-#ifdef MSB_LAYOUT_4M
 static bool ownWrite = false;  // the save in progress is the firmware's own (configSaveOwn, the self clean's dates)
-#endif
 
 bool configWrite(Config &c) {
   c.magic = CONFIG_MAGIC;
   c.version = CONFIG_VERSION;
   c.size = sizeof(Config);
   c.crc = configCrc(c);
-#ifdef MSB_LAYOUT_4M
   // With a vault that cannot be read and no copy, a copy written now would be taken at the next boot and go over the
   // vault. Only a factory reset (which does not come through here) writes then.
   if (vaultHeld()) return false;
-#endif
   if (storeRecord(c) < 0) return false;
   writeCount++;
-#ifdef MSB_LAYOUT_4M
   vaultStored(c, false, ownWrite);
-#endif
   return true;
 }
 
@@ -416,14 +392,12 @@ uint32_t configWriteCount() { return writeCount; }
 
 bool configSave() { return configWrite(cfg); }
 
-#ifdef MSB_LAYOUT_4M
 bool configSaveOwn() {
   ownWrite = true;
   const bool ok = configSave();
   ownWrite = false;
   return ok;
 }
-#endif
 
 // Sets one field in live and in the stored record; the other stored settings stay as they are.
 template <class T> static bool storeField(Config &live, T Config::*field, T value) {
@@ -431,14 +405,10 @@ template <class T> static bool storeField(Config &live, T Config::*field, T valu
   std::unique_ptr<Config> stored(new Config);  // on the heap: too large for the stack of the ESP8266
   if (!configReadStored(*stored)) return false;
   (*stored).*field = value;
-#ifdef MSB_LAYOUT_4M
   ownWrite = true;
   const bool ok = configWrite(*stored);
   ownWrite = false;
   return ok;
-#else
-  return configWrite(*stored);
-#endif
 }
 
 bool configStoreCleanSentDay(Config &live, uint16_t day) { return storeField(live, &Config::clean_sent_day, day); }
@@ -452,7 +422,6 @@ bool configFactoryReset() {
   configDefaults(cfg);
   const int copy = storeRecord(cfg);
   if (copy < 0 || !hal::store::erase(copyOffset(1 - copy))) return false;
-#ifdef MSB_LAYOUT_4M
   // The vault first, so that the old copies, still in flash if power is lost here, are not taken as newer.
   vaultStored(cfg, true);
   const bool vaulted = vaultState() == VAULT_OK;  // else a slot may still hold the earlier passwords
@@ -461,7 +430,4 @@ bool configFactoryReset() {
     for (int i = 0; i < 2; i++)
       if (!hal::store::erase(hal::store::otherCopyOffset(i))) return false;
   return vaulted;
-#else
-  return true;
-#endif
 }

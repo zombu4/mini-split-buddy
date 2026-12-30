@@ -23,7 +23,26 @@ struct ClimateState {
   ClSwing swing;
   float room;       // indoor temperature
   float outdoor;    // outdoor temperature
-  uint8_t error;    // the unit's error code, 0 = none
+  uint8_t error;    // the unit's error code, 0 = none; says something only while errorKnown
+  bool errorKnown;  // the module has read error from the unit's own status; false: reported as null, never as 0
+};
+
+// Readings of the unit beyond its neutral state, for the web page and GET /api/state only (midea-props-design.md,
+// Addendum 22 critique B4). NAN and -1 mean there is no reading, and the key is then left out.
+struct UnitReadings {
+  float coilIndoor = NAN, coilOutdoor = NAN, discharge = NAN;  // degrees C
+  int16_t compressorHz = -1, compressorTargetHz = -1, compressorAmps = -1, supplyVolts = -1;
+  int32_t outdoorFanRpm = -1, outdoorPowerW = -1;
+  int32_t indoorFanTargetRpm = -1, indoorFanRpm = -1;
+  int16_t humidity = -1, targetHumidity = -1;  // percent
+  int8_t defrost = -1, filterAlert = -1, display = -1, followMe = -1;  // 0 / 1
+};
+
+// Code numbers a unit sends whose meaning is not known (TCL) or not confirmed (Haier smartAir2). They are no error
+// code: they never go into ClimateState::error. Bit n % 8 of bits[n / 8] is code n, codes 0..87.
+struct UnitCodes {
+  bool known;  // codes have been read on this link; false: reported as null
+  uint8_t bits[11];
 };
 
 // A change request. A field at its default is left as it is.
@@ -37,22 +56,29 @@ struct ClimateCommand {
 
 // A set point rounded to the step a module takes: 0.5 degree (half) or 1 degree. NAN stays NAN. A home automation
 // system set to Fahrenheit sends the converted value (72 F is 22.22 C), see
-// .superpowers/sdd/2026-12-27-mini-split-buddy/openhab-critique.md B3.
+// openhab-critique.md B3.
 inline float setPointStep(float t, bool half) { return half ? std::round(t * 2.0f) / 2.0f : std::round(t); }
 
 // The setting names of the API's commands, as bits of AcProtocol::failedKeys() (midea-props-design.md, Addendum 17
 // critique B3 and S3). The order is that of the names in api_core.cpp. A power command of a module without a power
-// extra is the mode.
+// extra is the mode. The keys of the further Midea controls are the last ones; the masks
+// have 64 bits.
 enum ApiKey : uint8_t {
   AK_TARGET, AK_MODE, AK_FAN, AK_SWING, AK_POWER, AK_TURBO, AK_MUTE, AK_SLEEP, AK_HEALTH, AK_CLEAN, AK_DISPLAY,
   AK_MILDEW, AK_FAHRENHEIT, AK_POWER_LIMIT, AK_POWER_LIMIT_VALUE, AK_VERTICAL_LOUVER, AK_HORIZONTAL_LOUVER, AK_ECO,
   AK_COMFORT, AK_BEEPER, AK_VERTICAL_SWING_RANGE, AK_HORIZONTAL_SWING_RANGE, AK_FAN_STEP, AK_QUIET, AK_HEAT_10C,
-  AK_LOCK_REMOTE, AK_BREEZE_AWAY, AK_IONIZER, AK_FREEZE_PROTECTION, AK_SWING_ANGLE_V, AK_SWING_ANGLE_H, AK_COUNT
+  AK_LOCK_REMOTE, AK_BREEZE_AWAY, AK_IONIZER, AK_FREEZE_PROTECTION, AK_SWING_ANGLE_V, AK_SWING_ANGLE_H,
+  AK_FRESH_AIR, AK_JET_COOL, AK_OUTDOOR_SILENT, AK_IECO, AK_GEAR,
+  AK_COUNT
 };
-static_assert(AK_COUNT <= 32, "failedKeys() is a 32 bit mask");
-constexpr uint32_t keyBit(ApiKey k) { return 1u << k; }
+// A set of keys, one bit per ApiKey.
+using KeyMask = uint64_t;
+static_assert(AK_COUNT <= 64, "a KeyMask has 64 bits");
+// The AUX, Haier and TCL modules keep their masks in 32 bits: none of their keys may lie above bit 31.
+static_assert(AK_SWING_ANGLE_H < 32, "the keys of AUX, Haier and TCL fit 32 bits");
+constexpr KeyMask keyBit(ApiKey k) { return static_cast<KeyMask>(1) << k; }
 // The keys a neutral command names.
-inline uint32_t commandKeys(const ClimateCommand &c) {
+inline KeyMask commandKeys(const ClimateCommand &c) {
   return (std::isnan(c.target) ? 0 : keyBit(AK_TARGET)) | (c.mode != -1 ? keyBit(AK_MODE) : 0) |
          (c.fan != -1 ? keyBit(AK_FAN) : 0) | (c.swing != -1 ? keyBit(AK_SWING) : 0) |
          (c.power != -1 ? keyBit(AK_POWER) : 0);
@@ -131,6 +157,7 @@ enum CleanSend : uint8_t {
 // main loop pass until end() is called.
 class AcProtocol {
  public:
+  virtual ~AcProtocol() = default;
   virtual ProtoId id() const = 0;
   virtual const char *name() const = 0;
   virtual LineSettings line() const = 0;
@@ -151,13 +178,21 @@ class AcProtocol {
   virtual uint16_t unfinished() const = 0;
   // keyBit()s of the settings that were accepted and then not sent, refused or left unanswered. A bit is cleared when
   // a newer command for that setting is accepted, and all of them by begin().
-  virtual uint32_t failedKeys() const = 0;
+  virtual KeyMask failedKeys() const = 0;
   // Those of failedKeys() that a later command turned off or overwrote while they waited (state "replaced_keys").
-  virtual uint32_t replacedKeys() const { return 0; }
+  virtual KeyMask replacedKeys() const { return 0; }
   virtual const ClimateState &state() const = 0;
+  // Writes the readings the module has now into out, which starts with none; the others are left as they are.
+  virtual void readings(UnitReadings &out) const { (void)out; }
   virtual uint32_t caps() const = 0;              // CAP_* bits
   // The set points apply() accepts in mode m, degrees C. CL_OFF asks for the limits that hold without a mode.
   virtual void targetRange(ClMode m, float &lo, float &hi) const = 0;
+  // True for a mode in which the dongle sends no set temperature: apply() refuses one, and the
+  // capabilities list the mode in "target"."fixed_modes". A module may answer by a setting (AUX in auto,
+  // auxAutoOwn()), so it is asked each time.
+  virtual bool targetFixed(ClMode m) const { (void)m; return false; }
+  // False: the protocol has no unit codes, and out is left as it was.
+  virtual bool unitCodes(UnitCodes &out) const { (void)out; return false; }
   // True for a key of extrasJson() that is a reading: applyExtra() does not take it.
   virtual bool extraReadOnly(const char *key) const { (void)key; return false; }
   // Describes a writable key of extrasJson(); false for a reading and for a key the module does not know.

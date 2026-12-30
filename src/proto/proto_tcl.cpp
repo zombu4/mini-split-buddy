@@ -2,6 +2,10 @@
 // proto_tcl.cpp - link driver of the TCL UART protocol. The dongle speaks first: it polls the status every 5 s and
 // sends set frames; the unit answers both with a status frame. Sources as in tcl_frame.h (TCLAC, PROTO, ACH).
 #include "proto_tcl.h"
+#include <new>
+#ifdef ARDUINO_ARCH_ESP8266
+#include "../hal/esp8266/tls_budget.h"
+#endif
 #include "tcl_frame.h"
 #include "../acuart.h"
 #include "../bridge.h"
@@ -12,6 +16,9 @@
 #include <strings.h>
 
 namespace {
+
+const char NAME[] = "TCL";
+bool beeperSetting = false;  // kept while the module does not exist, as across begin()
 
 const uint32_t POLL_MS = 5000;  // status poll period (TCLAC tclac.h:150)
 // The unit handles one request at a time and drops one sent before its answer; the answer comes about 300 ms after
@@ -82,7 +89,7 @@ int optionValue(const char *const *options, const char *v) {
 class TclProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_TCL; }
-  const char *name() const override { return "TCL"; }
+  const char *name() const override { return NAME; }
   // 9600 baud, 8 data bits, even parity, 1 stop bit (PROTO:25, ACH:29).
   LineSettings line() const override { return LineSettings{9600, 8, 'E', 1}; }
 
@@ -101,6 +108,7 @@ class TclProtocol : public AcProtocol {
     clearPending();
     failed_ = replaced_ = 0;
     sentKeys_ = 0;
+    codesKnown_ = false;
     st_ = TclSettings{};
     display_ = true;            // TCLAC packages/core.yaml:158-164: display on by default
     neutral_ = ClimateState{};
@@ -170,9 +178,14 @@ class TclProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+  bool unitCodes(UnitCodes &out) const override {
+    out.known = codesKnown_;
+    memcpy(out.bits, codes_, sizeof(codes_));
+    return true;
+  }
   bool busy() const override { return hasPending() || setOnWire_; }
-  uint32_t failedKeys() const override { return failed_; }
-  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  KeyMask failedKeys() const override { return failed_; }
+  KeyMask replacedKeys() const override { return replaced_ & failed_; }
   void numbered(uint16_t seq) override {
     if (hasPending() && !queuedSeq_) queuedSeq_ = seq;
   }
@@ -237,7 +250,7 @@ class TclProtocol : public AcProtocol {
                      "\"vertical_louver\":%u,\"horizontal_louver\":%u,\"vertical_swing_range\":%u,"
                      "\"horizontal_swing_range\":%u,\"fan_step\":%u"),
                      jsonBool(st_.eco), jsonBool(st_.sleep), jsonBool(st_.health), jsonBool(st_.comfort),
-                     jsonBool(st_.display), jsonBool(beeper_),
+                     jsonBool(st_.display), jsonBool(beeperSetting),
                      static_cast<unsigned>(st_.vaneV & TCL_VANE_POSITION),
                      static_cast<unsigned>(st_.vaneH & TCL_VANE_POSITION),
                      static_cast<unsigned>((st_.vaneV & TCL_VANE_V_RANGE) >> TCL_VANE_RANGE_SHIFT),
@@ -307,7 +320,7 @@ class TclProtocol : public AcProtocol {
     if (value < 0) { err = F("bad value"); return false; }
     if (!ready(err)) return false;
     if (isBeeper) {
-      beeper_ = value == 1;
+      beeperSetting = value == 1;
       failed_ &= ~keyBit(AK_BEEPER);
       lastError_ = "";
       return true;
@@ -409,6 +422,7 @@ class TclProtocol : public AcProtocol {
   void dropLink() {
     heard_ = false;
     fresh_ = false;
+    codesKnown_ = false;  // read again with the next status
     dropKeys();
     clearPending();
     if (setOnWire_) waiting_ = false;
@@ -464,7 +478,7 @@ class TclProtocol : public AcProtocol {
       n.turbo = n.quiet = false;  // either one sends the fan speed as auto (tcl_frame.cpp)
       n.fanStep = static_cast<uint8_t>(pending_.fanStep);
     }
-    n.beeper = beeper_;
+    n.beeper = beeperSetting;
     return n;
   }
 
@@ -583,7 +597,8 @@ class TclProtocol : public AcProtocol {
     lastFrameMs_ = now;
     TclSettings s;
     float room, outdoor;
-    if (!tclParseStatus(rx_, rxLen_, s, room, outdoor)) return;
+    if (!tclParseStatus(rx_, rxLen_, s, room, outdoor, codes_)) return;
+    codesKnown_ = true;
     st_ = s;
     if (s.power) display_ = s.display;
     statusKnown_ = true;
@@ -616,21 +631,27 @@ class TclProtocol : public AcProtocol {
   bool statusKnown_ = false;  // a status since begin()
   TclSettings st_ = {};
   bool display_ = true;     // the display bit of the last status of a running unit
+  uint8_t codes_[sizeof(UnitCodes::bits)] = {};  // the code flags of the last status
+  bool codesKnown_ = false;                      // a status since the link was last dropped or begin()
   Pending pending_ = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   uint32_t failed_ = 0;      // failedKeys()
   uint32_t replaced_ = 0;    // replacedKeys()
   uint32_t queuedKeys_ = 0;  // the keys of what is queued
   uint32_t sentKeys_ = 0;    // the keys of the set command on the wire
   uint16_t queuedSeq_ = 0, wireSeq_ = 0;  // the oldest command number (numbered()) queued and on the wire
-  bool beeper_ = false;  // the beeper setting; kept across begin()
   const char *lastError_ = "";
   ClimateState neutral_ = {};
   uint32_t rxFrames_ = 0, txFrames_ = 0, junk_ = 0;
   uint32_t framesAtBegin_ = 0;
 };
 
-TclProtocol instance;
+AcProtocol *create() { return new (std::nothrow) TclProtocol; }
+
+// The heap model counts the running module's block (tls_budget.h).
+#ifdef ARDUINO_ARCH_ESP8266
+static_assert(sizeof(TclProtocol) + 8 <= tlsbudget::MODULE_HEAP, "tls_budget.h counts a smaller protocol module");
+#endif
 
 }  // namespace
 
-AcProtocol &tclProtocol() { return instance; }
+const ProtoModule tclModule = {PROTO_TCL, NAME, create};

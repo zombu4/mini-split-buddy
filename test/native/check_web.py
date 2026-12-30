@@ -142,26 +142,35 @@ expect(gzip_fw.check_room(460000, small, FS)[1] == ["the gzip image does not fit
 expect(gzip_fw.check_room(200000, image(100000) + b"\0" * 700000, FS)[1] ==
        ["the image is too large to unpack below the upload over this build"], "an image too large to unpack fails")
 
-# What the layout change needs of each build (tools/gzip_fw.py check_layout).
+# One flash sector of the update room has to be left over a build.
+room = gzip_fw.update_room(gzip_fw.sketch_size(small), FS)
+expect(not gzip_fw.check_room(room - 4096, small, FS)[1], "4096 bytes of update room spare passes")
+expect(gzip_fw.check_room(room - 4095, small, FS)[1] ==
+       ["less than 4096 bytes of update room are left over this build"], "4095 bytes spare fails")
+
+# pack(): Zopfli's stream inflates to the image, and the same image gives the same file.
+given = bytearray(b"\xe9\x01\x03\x20") + bytearray((i * 7 + (i >> 9)) & 0xFF for i in range(4, 30000))
+packed = gzip_fw.pack(bytes(given))
+expect(gzip.decompress(packed) == bytes(given) and packed == gzip_fw.pack(bytes(given)), "the packed image")
+with open(os.path.join(root, "web", "app.js"), "rb") as f:
+    text = f.read()
+expect(web_embed.pack(text) == web_embed.pack(text) and gzip.decompress(web_embed.pack(text)) == text, "a packed page")
+
+# What the flash layout needs of a build (tools/gzip_fw.py check_layout).
 ld = os.path.join(root, "ld", "eagle.flash.4m.vault.ld")
 four = bytearray(image(100))
 four[3] = 0x40
-expect(not gzip_fw.check_layout("esp8266_4m", bytes(four), 390000, ld)[1], "a 4 MB image with its script passes")
-big = bytes(four) + b"\0" * 600000
-expect(gzip_fw.check_layout("esp8266_4m", big, 390000, ld)[1] ==
-       ["the image is too large to unpack below the upload in the transition firmware"], "4 MB image too large")
-expect("the gzip image does not fit the update room of the transition firmware" in
-       gzip_fw.check_layout("esp8266_4m", bytes(four), 600000, ld)[1], "4 MB gzip too large")
+expect(not gzip_fw.check_layout(bytes(four), ld), "a 4 MB image with its script passes")
 with tempfile.TemporaryDirectory() as tmp:
     stock = os.path.join(tmp, "stock.ld")
     with open(ld) as f, open(stock, "w") as out:
         out.write(f.read().replace("0x405F0000", "0x405FA000"))
-    expect(any("_FS_end" in why for why in gzip_fw.check_layout("esp8266_4m", bytes(four), 390000, stock)[1]),
+    expect(any("_FS_end" in why for why in gzip_fw.check_layout(bytes(four), stock)),
            "a script that does not keep the vault's zone free is refused")
 small1m = bytearray(image(100))
 small1m[3] = 0x20
-expect(gzip_fw.check_layout("esp8266_4m", bytes(small1m), 390000, ld)[1] ==
-       ["the image header carries flash size code 2"], "4 MB build with a 1 MB header")
+expect(gzip_fw.check_layout(bytes(small1m), ld) == ["the image header carries flash size code 2"],
+       "a build with a 1 MB header")
 
 for what in fails:
     print("FAIL: " + what)

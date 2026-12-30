@@ -6,6 +6,7 @@
 // Both are serviced first in every loop() pass; the UART side is stopped before any flash write.
 #include <Arduino.h>
 #include "hal/gpio.h"
+#include "hal/http.h"
 #include "hal/mdns.h"
 #include "hal/ntp.h"
 #include "hal/ota.h"
@@ -13,6 +14,7 @@
 #include "hal/sys.h"
 #include "hal/wallclock.h"
 #include "hal/wifi.h"
+#include "acaux.h"
 #include "acuart.h"
 #include "apiv1.h"
 #include "boot.h"
@@ -22,6 +24,9 @@
 #include "diag.h"
 #include "mqtt.h"
 #include "netmgr.h"
+#include "hal/tls.h"
+#include "online.h"
+#include "signing.h"
 #include "proto/proto_aux.h"
 #include "proto/proto_haier.h"
 #include "proto/proto_midea.h"
@@ -32,6 +37,7 @@
 #include "settings.h"
 #include "upload.h"
 #include "web.h"
+#include <memory>
 
 static uint32_t rebootAt = 0;
 static bool flashing = false;
@@ -64,21 +70,34 @@ static void setupBoardPins() {
 static void startProtocol() {
   detectStop();
   ProtoId id = static_cast<ProtoId>(cfg.protocol);
-  if (cfg.proto_detected == 1 && protoById(id)) protoActivate(id);
+  if (cfg.proto_detected == 1 && protoRegistered(id)) protoActivate(id);
   else detectStart(false);
 }
 
 bool flashWriteActive() { return flashing; }
 
+void closeConnections() {
+  bridgeDropForUpdate();
+  apiStop();
+}
+
+// At once and not on the next apiLoop() pass: onlineLoop() runs right after it and opens the TLS connection. A TCP bridge
+// client stays: a check writes nothing (tls_budget.h, BRIDGE_HELD). Event streams stay too where the memory has room.
+void freeForOnlineJob() {
+  if (hal::http::TAKES_BUSY_REQUESTS) apiMakeRoom();
+}
+
 void prepareForFlashWrite() {
   flashing = true;
   configHoldWrites(true);  // no settings write until the reboot that ends every upload
   diagPause(true);  // an upload may hold loop() in one handler for a long time
+  bridgeDropForUpdate();  // first: what its client has sent still goes to the unit
   detectStop();
   apiStop();
-  mqttStop();
+  mqttRelease();
   bridgeStop();
   protoActivate(PROTO_NONE);  // ends the running module
+  auxLogRelease();            // every path from here ends in a restart
   acUartEnd();
 }
 
@@ -129,6 +148,7 @@ static void buttonLoop() {
   if (!pressed) { buttonDownSince = 0; return; }
   if (!buttonDownSince) buttonDownSince = now ? now : 1;
   if (now - buttonDownSince >= 10000) {
+    onlineCancel("a factory reset was asked for");  // the reset's save needs the memory an online job holds
     factoryReset();
     scheduleReboot(200);
     buttonDownSince = 0;
@@ -178,8 +198,15 @@ static void otaFailed() {
 }
 
 static void setupOta() {
+  // With the compiled defaults of six crash resets running, the password is the stored record's.
+  std::unique_ptr<Config> stored;
+  const Config *login = &cfg;
+  if (gBootMode == BOOT_SAFE_DEFAULTS) {
+    stored.reset(new Config);
+    if (configReadStored(*stored)) login = stored.get();
+  }
   // upload.h: otaStarted() refuses a filesystem image, the vault and a stored gzip image.
-  hal::ota::begin<otaStarted, otaProgress, otaFailed>(cfg.hostname, cfg.ota_pass);
+  hal::ota::begin<otaStarted, otaProgress, otaFailed>(cfg.hostname, configOtaPassword(*login));
   hal::mdns::begin(cfg.hostname);
   hal::mdns::addHttpService(80);
   // The dongle's own service, for clients of the v1 API; TXT "proto" is kept current by mdnsLoop().
@@ -217,13 +244,17 @@ void setup() {
   diagBegin();                  // keeps the previous run's record, starts the loop-stall watchdog
   gBootMode = bootSettings(gBootMode);
   memcpy(appliedName, cfg.hostname, sizeof(appliedName));
+  hal::tls::holdStack();  // before anything else takes from the heap: every update path then has its stack
+  auxLogBegin();  // at a fixed point, at the low end of the heap, before the network code takes from it
   netBegin();
   setupOta();
   webBegin();
-  protoRegister(auxProtocol());
-  protoRegister(mideaProtocol());
-  protoRegister(haierProtocol());
-  protoRegister(tclProtocol());
+  signingBegin();  // the one start a request to switch "Require signed firmware" off counts for
+  onlineBegin();
+  protoRegister(auxModule);
+  protoRegister(mideaModule);
+  protoRegister(haierModule);
+  protoRegister(tclModule);
   if (gBootMode == BOOT_NORMAL) {
     cleanRestore();
     startProtocol();
@@ -235,11 +266,14 @@ void setup() {
 
 void loop() {
   diagSetPhase(PH_OTA);
+  if (!onlineActive())  // ArduinoOTA calls Update.begin() before onStart, which would end a download's update
   hal::ota::handle();
   hal::mdns::handle();
   diagSetPhase(PH_WEB);
   webLoop();
   apiLoop();
+  onlineLoop();
+  signingLoop();
   nameLoop();
   mdnsLoop();
   diagSetPhase(PH_NET);

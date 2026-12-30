@@ -8,6 +8,8 @@
 #define HAL_PIN_TAKEN_OVER " is taken over by the swapped UART"
 
 namespace hal::board {
+// ArduinoOTA runs (ota_inl.h), and takes its password only before it starts.
+static const bool HAS_ARDUINO_OTA = true;
 // Pin rules: GPIO 6..11 are the SPI flash pins.
 HAL_INLINE bool pinAllowed(int pin) {
   if (pin < 0 || pin > 16) return false;

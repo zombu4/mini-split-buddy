@@ -5,11 +5,11 @@ The files in `licenses/` are copies of the license files, or of the notice at th
 packages the build uses: `framework-arduinoespressif8266` 3.30102.0 and `toolchain-xtensa` 2.100300.220621 (PlatformIO)
 and `PubSubClient` 2.8 (`platformio.ini`). Paths below are relative to the framework package unless said otherwise.
 
-Everything up to the last section is about the ESP8266 images. The RTL8720CF image is built from other packages:
-see [RTL8720CF images](#rtl8720cf-images-libretiny).
-
 The list follows what the build script compiles or hands to the linker (`tools/platformio-build.py`) and what the
 sources include. Which object files end up in a particular image depends on the build.
+
+The build also uses the Python package `zopfli` (pinned in `tools/requirements.txt`; the installed package states
+`License: Apache-2.0`) to compress the images and the web pages. It is a build tool: no image holds any of its code.
 
 The core and SoftwareSerial are under the LGPL 2.1. What a binary release attaches for them is listed under
 [Releases in README.md](README.md#releases); what a recipient of an image may do is in [LICENSE](LICENSE), term 6.
@@ -20,6 +20,11 @@ The core and SoftwareSerial are under the LGPL 2.1. What a binary release attach
 `Ticker`. The package declares `LGPL-2.1-or-later` (`package.json`); its `LICENSE` file is the LGPL 2.1:
 [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt). Single files carry their own notices, some of them other licenses
 (below); some carry none.
+
+`ESP8266WebServer` is not taken from the package: it is built from [lib/MsbWebServer](lib/MsbWebServer), a copy of that
+library changed by the Mini Split Buddy authors on 2026-12-29 (each changed file says so under its header). The copy,
+its changes and the files added to it are under the LGPL 2.1 or any later version,
+[licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt). `lib/` is not under [LICENSE](LICENSE).
 
 Copyright lines found in those sources:
 
@@ -59,7 +64,7 @@ Copyright lines found in those sources:
 | Xtensa frames and exception handler | `cores/esp8266/exc-c-wrapper-handler.S`, `xtruntime-frames.h` | MIT; Copyright (c) 2002-2004, 2006-2007, 2010 and 2002-2012 Tensilica Inc. | [notice](licenses/Tensilica-notice.txt) |
 | TWI definitions | `cores/esp8266/twi_util.h` | BSD; Copyright (c) 2002 Marek Michalkiewicz, 2005, 2007 Joerg Wunsch | [notice](licenses/twi_util.h-notice.txt) |
 | AES key unwrap | `cores/esp8266/aes_unwrap.cpp` | GPL version 2, or alternatively BSD; Copyright (c) 2003-2007 Jouni Malinen | [notice](licenses/aes_unwrap.cpp-notice.txt) |
-| Watchdog dump, IRAM helpers | `cores/esp8266/hwdt_app_entry.cpp`, `mmu_iram.cpp`, `mmu_iram.h` | Apache 2.0; Copyright 2020 Michael Hightower. The package holds no copy of the Apache license text; the notice points to <http://www.apache.org/licenses/LICENSE-2.0> | [notice](licenses/hwdt_app_entry.cpp-notice.txt) |
+| Watchdog dump, IRAM helpers | `cores/esp8266/hwdt_app_entry.cpp`, `mmu_iram.cpp`, `mmu_iram.h` | Apache 2.0; Copyright 2020 Michael Hightower. The package holds no copy of the Apache license text; the notice points to <http://www.apache.org/licenses/LICENSE-2.0> | [notice](licenses/hwdt_app_entry.cpp-notice.txt), [license](licenses/Apache-2.0.txt) |
 | umm_malloc | `cores/esp8266/umm_malloc` | MIT; Copyright (c) 2015 Ralph Hempel | [license](licenses/umm_malloc.txt) |
 | dbglog | `cores/esp8266/umm_malloc/dbglog` | MIT; Copyright (c) 2016 Ralph Hempel | [license](licenses/dbglog.txt) |
 | SPIFFS | `cores/esp8266/spiffs` | MIT; Copyright (c) 2013-2017 Peter Andersson | [license](licenses/spiffs.txt) |
@@ -67,6 +72,13 @@ Copyright lines found in those sources:
 | eboot boot loader (part of the image) | `bootloaders/eboot` | 3-clause BSD; Copyright (c) 2015 Ivan Grokhotkov | [license](licenses/eboot.txt) |
 | uzlib (used by eboot) | `tools/sdk/uzlib` | Zlib license; Copyright (c) 2003 Joergen Ibsen, 1997-2014 Simon Tatham, 2014-2020 Paul Sokolovsky | [license](licenses/uzlib.txt) |
 | BearSSL | `tools/sdk/ssl/bearssl`, `libbearssl.a` | MIT; Copyright (c) 2016 Thomas Pornin | [license](licenses/BearSSL.txt) |
+
+`src/hal/esp8266/p256_verify.c` (the signed ESP8266 build) is BearSSL's `ec_p256_m31.c` from the core package's sources,
+as far as signature verification needs it, its tables moved to flash. The same MIT License; the notice is in the file.
+
+`third_party/bearssl` holds the files of BearSSL (<https://www.bearssl.org>, commit
+`7bea48e5e850ab4cafbe68d3765cdaba13a86d6f`) that a TLS 1.2 client and an ECDSA P-256 verification link, unchanged; its
+license is in `third_party/bearssl/LICENSE.txt`. The host tests use it; no image holds it.
 
 ## SoftwareSerial (EspSoftwareSerial 8.0.1)
 
@@ -109,58 +121,7 @@ The build links `libstdc++`, `libm`, `libc` and `libgcc` from `toolchain-xtensa`
 `GPL-2.0-or-later`, and no license file was found in the package. The C++ headers state GPL version 3 or later with the
 GCC Runtime Library Exception 3.1; one such notice: [licenses/libstdc++-new-notice.txt](licenses/libstdc++-new-notice.txt).
 
-## RTL8720CF images (LibreTiny)
-
-A binary built with LibreTiny for the RTL8720CF (`[env:rtl8720cf]` in `platformio.ini`) carries the notices of this
-section. None of the ESP8266 sections above applies to it, except PubSubClient. The list follows the archives in the
-link map of the build.
-
-### LibreTiny
-
-Platform `libretiny` 1.14.0, <https://github.com/libretiny-eu/libretiny>. MIT License, Copyright (c) 2022 Kuba
-Szczodrzyński. Also from the same project: `library-uf2ota` 5.0.0 (the package holds no license file).
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
-rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
-persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
-Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
-WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-### Realtek AmebaZ2 SDK
-
-Package `framework-realtek-ambz2` v2022.11.17, bundled by LibreTiny: sources and prebuilt libraries (among them
-`lib_wlan.a`, `lib_soc_is.a`, `lib_wps.a`). The package's `Realtek_Disclaimer-2019.pdf`, (c) Realtek 2019, says of
-Realtek's "reference designs" (it names software and development kits among what it covers):
-
-- Customers may use, copy and modify them only in connection with the development of end products that include
-  Realtek's products. No other license is granted.
-- They are provided "as is" and with all faults, without warranties, and Realtek is not liable for damages from their
-  use.
-- They may not be used in life-critical medical equipment without a special signed contract.
-
-The document does not mention redistribution of the prebuilt libraries or of binaries that contain them. Single source
-files in the package may carry their own notices.
-
-### Other parts in the image
-
-| Part | License as stated in the package | Copyright |
-|---|---|---|
-| LibreTiny Arduino libraries taken from the ESP32 core, among them `WebServer`, `FS`, `IPv6Address` | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | see the file headers, for example (c) 2014 Ivan Grokhotkov |
-| `framework-arduino-api` 2022.08.24 (`String`, `Print`, `Stream`, `IPAddress`) | LGPL 2.1 or later (file headers), [text](licenses/LGPL-2.1.txt) | (c) 2014 Arduino |
-| lwIP 2.1.3 (`library-lwip`), with its mDNS responder and SNTP | BSD (`COPYING`) | (c) 2001, 2002 Swedish Institute of Computer Science, and the file headers |
-| FreeRTOS kernel 10.0.1 (`library-freertos`, `library-freertos-port`) | MIT (file headers) | (C) 2017 Amazon.com, Inc. or its affiliates |
-| FlashDB 1.2.0 (`library-flashdb`; its flash abstraction layer) | Apache 2.0 (`LICENSE`), <http://www.apache.org/licenses/LICENSE-2.0> | see the package |
-| printf 6.1.0 (`library-printf`) | MIT (`LICENSE`) | (c) 2014 Marco Paland, (c) 2021 Eyal Rozenberg |
-| PubSubClient 2.8 | MIT, [text](licenses/PubSubClient-MIT.txt) | (c) 2008-2020 Nicholas O'Leary |
-| `libc` (newlib nano), `libm`, `libgcc`, `libnosys` | those of the `toolchain-gccarmnoneeabi` 1.100301.220327 package | see the toolchain |
-
-This section is not a complete set of release material: the license texts of lwIP, FreeRTOS, FlashDB, printf and the
-toolchain libraries are not copied into `licenses/`, and whether the LGPL parts may be linked together with the Realtek
-prebuilt libraries in a published binary has not been settled. Settle both before publishing an RTL8720CF image.
+Copies of the runtime libraries' license files: [COPYING.NEWLIB](licenses/newlib-COPYING.NEWLIB.txt), and for libgcc the
+[GCC Runtime Library Exception](licenses/libgcc-COPYING.RUNTIME.txt) and [GPL 3](licenses/libgcc-COPYING3.txt). These
+copies came from `toolchain-gccarmnoneeabi` 1.100301.220327 (`distro-info/licenses`); the newlib text was not checked
+against the newlib of the Xtensa toolchain.

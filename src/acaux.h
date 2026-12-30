@@ -39,6 +39,12 @@ struct AcState {
   uint8_t big_body[25];
 };
 
+// Whether what the big status carries is still current: it is no older than three of the engine's polls, one every
+// pollMs (runSequencer() in acaux.cpp).
+inline bool auxBigFresh(const AcState &s, uint32_t now, uint32_t pollMs) {
+  return s.big_valid && now - s.big_ms <= 3 * pollMs;
+}
+
 // A change request; fields left at their "untouched" value are not changed.
 struct AcCommand {
   int8_t power = -1;          // 0/1
@@ -63,7 +69,14 @@ struct AcStats {
   uint32_t pings, poll_ok, poll_timeouts, cmd_ok, cmd_failed;
 };
 
+// The commands the queue holds (the heap model counts its block, proto/proto_aux.cpp).
+const uint8_t AUX_QUEUE_MAX = 16;
+
 void auxBegin();
+// The command queue, on the heap: auxBegin() allocates it too. auxQueueRelease() drops what waits; without a queue no
+// command is taken.
+bool auxQueueBegin();
+void auxQueueRelease();
 void auxLoop();
 void auxStop();                    // stop sending (OTA, settings change); parser keeps running when UART is open
 bool auxLinkUp();                  // a ping arrived in the last 10 s
@@ -101,8 +114,14 @@ struct AuxLogEntry {
   uint8_t len;
   uint8_t data[35];
 };
+// The log is on the heap, in the signed 4 MB build on the second one (IRAM): setup() allocates it once, a firmware update
+// releases it (main.cpp). While there is none, auxLogRaw() records nothing and auxLogCount() is 0. Entries are copied
+// into and out of it in whole 32 bit words.
+const size_t AUX_LOG_ENTRIES = 48;
+void auxLogBegin();
+void auxLogRelease();
 size_t auxLogCount();
-const AuxLogEntry &auxLogAt(size_t i);  // 0 = oldest
+AuxLogEntry auxLogAt(size_t i);  // a copy; 0 = oldest
 void auxLogClear();
 void auxLogRaw(char dir, const uint8_t *data, size_t len);
 

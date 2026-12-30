@@ -26,6 +26,8 @@
 #include "proto/proto_tcl.h"
 #include "proto/tcl_frame.h"
 
+#include <new>
+
 // The modules' receive counters and buffers are private; the comparison reads them.
 #define private public
 namespace midea {
@@ -38,6 +40,17 @@ namespace haier {
 #include "proto/proto_haier.cpp"
 }
 #undef private
+
+// The modules the comparison reads; in the firmware the registry creates the running one.
+namespace midea {
+MideaProtocol instance;
+}
+namespace tcl {
+TclProtocol instance;
+}
+namespace haier {
+HaierProtocol instance;
+}
 
 uint32_t fake_ms = 1000;
 EspStub ESP;
@@ -510,6 +523,7 @@ static void differ(const char *name, Module &m, Make make, uint32_t gap, const B
 }
 
 int main() {
+  auxLogBegin();
   testAux();
   configDefaults(cfg);
   differ<RefMidea>("midea", midea::instance, mideaFrame, 100, {MIDEA_START, 0x0B, 0x20, 0xFF},

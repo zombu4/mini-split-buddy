@@ -4,12 +4,11 @@
 #include "autoname.h"
 #include "config.h"
 #include "hal/store.h"
-#ifdef MSB_LAYOUT_4M
+#include "onlineprefs.h"
+#include "signing.h"
 #include "vault.h"
-#endif
 
 BootMode bootSettings(BootMode mode) {
-#ifdef MSB_LAYOUT_4M
   const bool stored = configLoad();
   // A chip this image was not built for: nothing is written. A vault that cannot be read with no other copy of the
   // settings: the dongle is not run on defaults, only reachable (hotspot, web pages, updates).
@@ -17,20 +16,19 @@ BootMode bootSettings(BootMode mode) {
   if (!vaultChipOk() || vaultHeld()) mode = BOOT_SAFE_DEFAULTS;
   // The settings chosen from the vault or the 1 MB layout's copies go into this layout's copies.
   if (mode == BOOT_NORMAL && stored) configSave();
-#else
-  configLoad();
-#endif
-  if (mode == BOOT_SAFE_DEFAULTS) configDefaults(cfg);  // not saved: stored settings stay for inspection
+  if (mode == BOOT_SAFE_DEFAULTS) configDefaults(cfg);  // not saved: stored settings stay
   // A protocol saved before this firmware, or chosen by hand, names the dongle too (autoname.h).
   if (mode == BOOT_NORMAL && autoNameApply(cfg)) configSaveOwn();
   return mode;
 }
 
 bool factoryReset() {
-#ifdef MSB_LAYOUT_4M
+  // Before the settings' reset, so that a switch left behind is reported with it.
+  const bool prefs = onlinePrefsErase();  // "Require signed firmware" is on again
+  signingForget();
+  if (!prefs) {
+    configFactoryReset();
+    return false;
+  }
   return configFactoryReset();  // defaults in both vault slots, and the 1 MB copies erased
-#else
-  const bool wiped = hal::store::wipeLargerLayout();
-  return configFactoryReset() && wiped;
-#endif
 }

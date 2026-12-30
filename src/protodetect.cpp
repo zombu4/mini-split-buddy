@@ -33,39 +33,30 @@ uint8_t tries = 0;         // probes sent to the present candidate
 uint32_t since = 0;        // start of the present window
 ProtoId result = PROTO_NONE;
 Nothing nothing = N_NONE;
-AcProtocol *watched = nullptr;  // the module whose silence is being timed
+ProtoId watched = PROTO_NONE;   // the module whose silence is being timed
 uint32_t aliveMs = 0;           // when it last had a link, or was first seen
 uint32_t probeBytes = 0;
-
-// Listen-only is a property of each module that stays across protoActivate().
-void listenOnlyAll(bool on) {
-  for (ProtoId id : LISTEN_ORDER) {
-    if (AcProtocol *p = protoById(id)) p->setListenOnly(on);
-  }
-}
 
 // Run the module of id; false if there is none or its UART cannot be opened. Listen-only is set first, so that
 // nothing can go out between begin() and the first loop().
 bool activate(ProtoId id, bool listenOnly) {
-  AcProtocol *p = protoById(id);
-  if (!p) return false;
-  p->setListenOnly(listenOnly);
-  protoActivate(id);
-  return protoActive() == p;
+  if (!protoRegistered(id)) return false;
+  protoActivate(id, listenOnly);
+  return protoActive() != nullptr;
 }
 
 // Valid frames within one window that make a match. AUX and TCL frames carry a check over a fixed header; a Midea or
 // Haier frame has no start of that strength (Haier without CRC is an 8-bit sum), so line noise could pass once.
 uint32_t framesNeeded(ProtoId id) { return id == PROTO_MIDEA || id == PROTO_HAIER ? 2 : 1; }
 
-bool savedProtocol() { return cfg.proto_detected == 1 && protoById(static_cast<ProtoId>(cfg.protocol)); }
+bool savedProtocol() { return cfg.proto_detected == 1 && protoRegistered(static_cast<ProtoId>(cfg.protocol)); }
 
 void found(ProtoId id) {
   state = D_IDLE;
   result = id;
   probesOwed = false;
-  watched = nullptr;
-  listenOnlyAll(false);
+  watched = PROTO_NONE;
+  protoSetListenOnly(false);
   protoActivate(id);  // starts the module over, now allowed to transmit
   bool changed = cfg.protocol != id || cfg.proto_detected != 1;
   cfg.protocol = id;
@@ -82,8 +73,9 @@ void failed(Nothing how) {
     // over a bridge pause (registry.cpp). Probes a bridge client held back are not sent later.
     state = D_IDLE;
     probesOwed = false;
-    watched = nullptr;
-    listenOnlyAll(false);
+    watched = PROTO_NONE;
+    protoSetListenOnly(false);
+    since = millis();
     protoActivate(static_cast<ProtoId>(cfg.protocol));
     return;
   }
@@ -152,20 +144,27 @@ void detectStart(bool allowProbes) {
 }
 
 void detectStop() {
-  if (state != D_IDLE) listenOnlyAll(false);
+  if (state != D_IDLE) protoSetListenOnly(false);
   state = D_IDLE;
   probesOwed = false;
   nothing = N_NONE;
-  watched = nullptr;
+  watched = PROTO_NONE;
 }
 
 void detectLoop() {
   uint32_t now = millis();
   AcProtocol *p = protoActive();
   if (state == D_IDLE) {
-    if (!p) return;
-    if (p != watched) {
-      watched = p;
+    if (!p) {
+      // The saved protocol's module could not be allocated (registry.cpp, protoError): it is tried again.
+      if (protoError() && savedProtocol() && now - since >= RETRY_MS) {
+        since = now;
+        protoActivate(static_cast<ProtoId>(cfg.protocol));
+      }
+      return;
+    }
+    if (p->id() != watched) {
+      watched = p->id();
       aliveMs = now;
     }
     if (p->linkUp()) {
@@ -241,8 +240,10 @@ String detectStatus() {
       else snprintf(buf, sizeof(buf), "%s; listening, next sweep within 60 s", missed);
       break;
     default:
-      if (result != PROTO_NONE && protoById(result))
-        snprintf(buf, sizeof(buf), "detected %s", protoById(result)->name());
+      if (!p && protoError())
+        snprintf(buf, sizeof(buf), "%s", protoError());
+      else if (result != PROTO_NONE && protoRegistered(result))
+        snprintf(buf, sizeof(buf), "detected %s", protoName(result));
       else if (nothing != N_NONE)
         snprintf(buf, sizeof(buf), "%s; using the saved %s", missed, name);
       else

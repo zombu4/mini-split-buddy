@@ -1,7 +1,8 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // Host-side test of src/hal/esp8266/imagecheck.cpp: raw and gzip update images, whole, cut short and damaged, the header checks
-// and the read-back of a stored image from the flash stub. The images are written by make_images.py (which uses
-// tools/gzip_fw.py): test_imagecheck <raw> <gzip>. Build and run: sh test/native/run.sh
+// and the read-back of a stored image from the flash stub. The images carry no signature, so they are checked with
+// "Require signed firmware" off (signed files: test_signed_esp.cpp). The images are written by make_images.py (which
+// uses tools/gzip_fw.py): test_imagecheck <raw> <gzip>. Build and run: sh test/native/run.sh
 #include "imagecheck.h"
 #include <eboot_command.h>
 #include <cstdio>
@@ -28,12 +29,23 @@ static Bytes load(const char *path) {
   return b;
 }
 
-// Added in pieces of the upload buffer's kind, so that fields split across pieces are covered.
+// Added in pieces of the upload buffer's kind, so that fields split across pieces are covered. What passes is then
+// looked at in flash, as imageCheckStaged() does with the check off: of a raw image whose length field is not its
+// length, only the segments there tell.
 static const char *check(const Bytes &b, uint32_t start = 0x80000, size_t piece = 7) {
   ImageCheck c;
-  c.begin();
+  c.begin(false);
   for (size_t i = 0; i < b.size(); i += piece) c.add(b.data() + i, b.size() - i < piece ? b.size() - i : piece);
-  return c.finish(start);
+  if (const char *why = c.finish(start)) return why;
+  memcpy(fakeFlash.mem + start, b.data(), b.size());
+  return imageForeignError(start, b.size(), 4 * MB, 0);
+}
+
+static bool refusedWithCheckOn(const Bytes &b) {
+  ImageCheck c;
+  c.begin();
+  c.add(b.data(), b.size());
+  return c.finish(0x80000) != nullptr;
 }
 
 static void images(const Bytes &img, uint32_t inflated) {
@@ -74,7 +86,7 @@ static void headers(const Bytes &raw, const Bytes &gz) {
   expect(imageHeaderError(b.data(), b.size(), MB, 0) != nullptr, "another tool's gzip refused");
   b = gz;
   b[13] = '4';  // the file of a 4 MB build (tools/gzip_fw.py)
-  expect(imageHeaderError(b.data(), b.size(), 4 * MB, 0) != nullptr, "the regular firmware refuses a 4 MB build's file");
+  expect(!imageHeaderError(b.data(), b.size(), 4 * MB, 0), "a file named M4 is taken as one named MS is");
   b = raw;
   b[0] = 0x00;
   expect(imageHeaderError(b.data(), b.size(), MB, 0) != nullptr, "not an image");
@@ -89,16 +101,16 @@ static void stored(const Bytes &img, uint32_t start) {
   const uint32_t len = img.size();
   const bool gz = img[0] == 0x1f;
   expect(imageStagedIsGzip(start) == gz, "gzip magic");
-  expect(!imageCheckStaged(start, len, gz ? -1 : img[2], MB, 0), "stored image accepted");
+  expect(!imageCheckStaged(start, len, gz ? -1 : img[2], MB, 0, nullptr, false), "stored image accepted");
   if (!gz) {
     fakeFlash.mem[start + 2] = 0;  // Updater writes the chip's flash mode here
-    expect(!imageCheckStaged(start, len, img[2], MB, 0), "flash mode byte put back");
-    expect(imageCheckStaged(start, len, -1, MB, 0) != nullptr, "and it is part of the CRC");
+    expect(!imageCheckStaged(start, len, img[2], MB, 0, nullptr, false), "flash mode byte put back");
+    expect(imageCheckStaged(start, len, -1, MB, 0, nullptr, false) != nullptr, "and it is part of the CRC");
   }
   fakeFlash.mem[start + len / 2] ^= 1;
-  expect(imageCheckStaged(start, len, gz ? -1 : img[2], MB, 0) != nullptr, "a flash fault refused");
+  expect(imageCheckStaged(start, len, gz ? -1 : img[2], MB, 0, nullptr, false) != nullptr, "a flash fault refused");
   fakeFlash.readFailSector = start / 4096;
-  expect(imageCheckStaged(start, len, -1, MB, 0) != nullptr, "read failure refused");
+  expect(imageCheckStaged(start, len, -1, MB, 0, nullptr, false) != nullptr, "read failure refused");
   fakeFlash.readFailSector = -1;
 }
 
@@ -121,16 +133,16 @@ static void heldBack(const Bytes &img, uint32_t start) {
   eboot_command_write(&written);  // as Update.end() does (Updater.cpp:344-350)
   readsWithCommand = 0;
   fakeFlash.onRead = lookForCommand;
-  expect(!imageCheckHeldBack(start, len, mode, MB, 0), "held back: good image accepted");
+  expect(!imageCheckHeldBack(start, len, mode, MB, 0, false), "held back: good image accepted");
   eboot_command now;
   expect(eboot_command_read(&now) == 0 && now.action == ACTION_COPY_RAW && now.args[0] == start &&
              now.args[1] == 0 && now.args[2] == len, "the command is back");
   expect(readsWithCommand == 0, "no command during the read-back");
   fakeFlash.mem[start + len / 2] ^= 1;
-  expect(imageCheckHeldBack(start, len, mode, MB, 0) != nullptr, "held back: damaged image refused");
+  expect(imageCheckHeldBack(start, len, mode, MB, 0, false) != nullptr, "held back: damaged image refused");
   expect(eboot_command_read(&now) != 0, "and no command is left");
   fakeFlash.mem[start + len / 2] ^= 1;
-  expect(imageCheckHeldBack(start, len, mode, MB, 0) != nullptr && eboot_command_read(&now) != 0,
+  expect(imageCheckHeldBack(start, len, mode, MB, 0, false) != nullptr && eboot_command_read(&now) != 0,
          "without a command nothing is installed");
   fakeFlash.onRead = nullptr;
 }
@@ -140,13 +152,14 @@ int main(int argc, char **argv) {
   const Bytes raw = load(argv[1]), gz = load(argv[2]);
   images(raw, raw.size());
   images(gz, raw.size());
+  expect(refusedWithCheckOn(raw) && refusedWithCheckOn(gz), "with the check on, neither unsigned image passes");
   headers(raw, gz);
   stored(raw, 0x80000);
   stored(gz, 0x80000);
   heldBack(raw, 0x80000);
   heldBack(gz, 0x80000);
-  // FS_start of the stub is 0x402EB000: the upload of n bytes is stored below offset 0xEB000.
-  expect(imageStagingStart(1) == 0xEA000 && imageStagingStart(4096) == 0xEA000 && imageStagingStart(4097) == 0xE9000,
+  // FS_start of the stub is 0x40500000: the upload of n bytes is stored below offset 0x300000.
+  expect(imageStagingStart(1) == 0x2FF000 && imageStagingStart(4096) == 0x2FF000 && imageStagingStart(4097) == 0x2FE000,
          "staging address as Updater.begin");
   printf("imagecheck: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

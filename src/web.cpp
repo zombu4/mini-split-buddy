@@ -17,9 +17,10 @@
 #include "proto/registry.h"
 #include "settings.h"
 #include "version.h"
-#ifdef MSB_LAYOUT_4M
 #include "vault.h"
-#endif
+#include "online.h"
+#include "signing.h"
+#include "busyweb.h"
 #include "web_assets.h"  // generated from web/ by tools/web_embed.py
 #include "hal/http.h"
 #include "hal/station.h"
@@ -28,6 +29,12 @@
 #include "hal/wifi.h"
 #include <memory>
 #include <time.h>
+// Named here so that PlatformIO's library finder reaches the project's copy of the web server (lib/).
+#ifdef ARDUINO_ARCH_ESP8266
+#include <ESP8266WebServer.h>
+#else
+#include <MsbWebServer.h>
+#endif
 
 BootMode gBootMode = BOOT_NORMAL;
 static hal::http::Server server(80);
@@ -39,10 +46,28 @@ static bool originAllowed() {
   return apiOriginAllowed(server.header("Origin").c_str(), server.header("Host").c_str());
 }
 
+// Every request that changes something also needs a Host that names the dongle (apiHostAllowed): to the browser, a
+// page of another site whose own name is re-pointed at the dongle is not another origin, and where no login is set it
+// would need none.
+static String hostRefusal() {
+  return F("open this page by the dongle's IP address (or name.local)");
+}
+static bool hostAllowed() {
+  return apiHostAllowed(server.header("Host").c_str(), cfg.hostname);
+}
+
+// Pages and documents (GET) are served under any name.
 static bool originOk() {
-  if (server.method() != HTTP_POST || originAllowed()) return true;
-  server.send(403, F("application/json"), F("{\"error\":\"cross-origin request refused\"}"));
-  return false;
+  if (server.method() != HTTP_POST) return true;
+  if (!originAllowed()) {
+    server.send(403, F("application/json"), F("{\"error\":\"cross-origin request refused\"}"));
+    return false;
+  }
+  if (!hostAllowed()) {
+    server.send(403, F("application/json"), String(F("{\"error\":\"")) + hostRefusal() + "\"}");
+    return false;
+  }
+  return true;
 }
 
 static bool authOk() {
@@ -54,6 +79,14 @@ static bool authOk() {
 }
 
 bool webAuthOk() { return authOk(); }
+
+// While a download is installed, settings, restarts and a factory reset wait. True after answering 409.
+static bool onlineRefuses() {
+  if (!onlineActive()) return false;
+  server.send(409, F("application/json"), F("{\"ok\":false,\"error\":\"an online update is running\"}"));
+  return true;
+}
+static bool uploadBlocked = false;  // the request being received began while a download was installed
 
 static String jsonEsc(const char *s) {
   String o;
@@ -126,7 +159,7 @@ static void sendAsset(const uint8_t *data, size_t len, PGM_P type) {
     return;
   }
   server.sendHeader(F("Content-Encoding"), F("gzip"));
-  server.send_P(200, type, reinterpret_cast<PGM_P>(data), len);
+  hal::http::sendFlashBody(server, 200, type, data, len);
 }
 
 // A route for one of the files, behind the web login.
@@ -189,7 +222,35 @@ static void neutralLegacyKeys(String &j, const ClimateState &c) {
   addText(j, ",\"swing\":", apiSwingName(c.swing));
   if (!isnan(c.room)) addTenths(j, ",\"ambient\":", c.room);
   if (!isnan(c.outdoor)) addTenths(j, ",\"t_outdoor\":", c.outdoor);
+  if (!c.errorKnown) {
+    j += F(",\"error_byte\":null");
+    return;
+  }
   addCount(j, ",\"error_byte\":", c.error);
+}
+
+// The module's readings beyond the neutral state, under the names the AUX keys below use where the quantity is the
+// same; a reading it does not have is left out. Half degrees are kept.
+static void addReadings(String &j, const AcProtocol &p) {
+  UnitReadings r;
+  p.readings(r);
+  if (!isnan(r.coilIndoor)) addTenths(j, ",\"t_inbound\":", r.coilIndoor);
+  if (!isnan(r.coilOutdoor)) addTenths(j, ",\"t_outbound\":", r.coilOutdoor);
+  if (!isnan(r.discharge)) addTenths(j, ",\"t_discharge\":", r.discharge);
+  if (r.compressorHz >= 0) addInt(j, ",\"compressor_hz\":", r.compressorHz);
+  if (r.compressorTargetHz >= 0) addInt(j, ",\"compressor_target_hz\":", r.compressorTargetHz);
+  if (r.compressorAmps >= 0) addInt(j, ",\"compressor_amps\":", r.compressorAmps);
+  if (r.supplyVolts >= 0) addInt(j, ",\"supply_volts\":", r.supplyVolts);
+  if (r.outdoorFanRpm >= 0) addInt(j, ",\"outdoor_fan_rpm\":", r.outdoorFanRpm);
+  if (r.outdoorPowerW >= 0) addInt(j, ",\"outdoor_power_w\":", r.outdoorPowerW);
+  if (r.indoorFanTargetRpm >= 0) addInt(j, ",\"indoor_fan_target_rpm\":", r.indoorFanTargetRpm);
+  if (r.indoorFanRpm >= 0) addInt(j, ",\"indoor_fan_rpm\":", r.indoorFanRpm);
+  if (r.humidity >= 0) addInt(j, ",\"humidity\":", r.humidity);
+  if (r.defrost >= 0) addBool(j, ",\"defrost\":", r.defrost);
+  if (r.filterAlert >= 0) addBool(j, ",\"filter_alert\":", r.filterAlert);
+  if (r.targetHumidity >= 0) addInt(j, ",\"target_humidity\":", r.targetHumidity);
+  if (r.display >= 0) addBool(j, ",\"display\":", r.display);
+  if (r.followMe >= 0) addBool(j, ",\"follow_me\":", r.followMe);
 }
 
 String stateJson() {
@@ -217,6 +278,7 @@ String stateJson() {
   addText(j, ",\"prev_text\":", jsonEsc(diagPrevText().c_str()).c_str());
   addCount(j, ",\"wifi_disconnects\":", diagDisconnects());
   addCount(j, ",\"free_heap\":", hal::sys::freeHeap());
+  if (const uint32_t block = hal::sys::maxFreeBlock()) addCount(j, ",\"max_free_block\":", block);
   addText(j, ",\"wifi\":", jsonEsc(netStatusText().c_str()).c_str());
   addInt(j, ",\"rssi\":", hal::station::rssi());
   addText(j, ",\"ip\":", hal::station::localIpText().c_str());
@@ -234,7 +296,10 @@ String stateJson() {
   j += ",\"self_clean_schedule\":";
   j += cleanScheduler().json(cfg, t_now, p).c_str();
   addBool(j, ",\"link\":", p && p->linkUp());
-  if (p && !aux) neutralLegacyKeys(j, p->state());
+  if (p && !aux) {
+    neutralLegacyKeys(j, p->state());
+    addReadings(j, *p);
+  }
   addCount(j, ",\"last_ping_ago_ms\":", auxLastPingMs() ? now - auxLastPingMs() : 0);
   addBool(j, ",\"engine_paused\":", bridgeEnginePaused());
   addText(j, ",\"bridge_client\":", bridgeClientIp().c_str());
@@ -267,16 +332,24 @@ String stateJson() {
   addBool(j, ",\"big_valid\":", aux && s.big_valid);
   if (aux && s.big_valid) {
     addCount(j, ",\"big_age_s\":", (now - s.big_ms) / 1000);
-    addBool(j, ",\"inverter\":", s.inverter);
-    addTenths(j, ",\"ambient\":", s.ambient);
-    addInt(j, ",\"t_inbound\":", s.t_inbound);
-    addInt(j, ",\"t_outdoor\":", s.t_outdoor);
-    addInt(j, ",\"t_outbound\":", s.t_outbound);
-    addInt(j, ",\"t_compressor\":", s.t_compressor);
-    addCount(j, ",\"inverter_power\":", s.inverter_power);
-    addCount(j, ",\"real_fan\":", s.real_fan);
-    addBool(j, ",\"defrost\":", s.defrost);
-    addCount(j, ",\"error_byte\":", s.error_byte);
+    // What the big status carries is null, the error code too, once that status is old (auxBigFresh).
+    const bool fresh = auxBigFresh(s, now, cfg.poll_ms);
+    if (fresh) {
+      addBool(j, ",\"inverter\":", s.inverter);
+      addTenths(j, ",\"ambient\":", s.ambient);
+      addInt(j, ",\"t_inbound\":", s.t_inbound);
+      addInt(j, ",\"t_outdoor\":", s.t_outdoor);
+      addInt(j, ",\"t_outbound\":", s.t_outbound);
+      addInt(j, ",\"t_compressor\":", s.t_compressor);
+      addCount(j, ",\"inverter_power\":", s.inverter_power);
+      addCount(j, ",\"real_fan\":", s.real_fan);
+      addBool(j, ",\"defrost\":", s.defrost);
+      addCount(j, ",\"error_byte\":", s.error_byte);
+    }
+    else {
+      j += F(",\"inverter\":null,\"ambient\":null,\"t_inbound\":null,\"t_outdoor\":null,\"t_outbound\":null,"
+             "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null");
+    }
     addText(j, ",\"big_raw\":", hex(s.big_body, s.big_len).c_str());
   }
   addCount(j, ",\"stats\":{\"rx_frames\":", t.rx_frames);
@@ -456,21 +529,29 @@ static void settingsRecord(Config &c) {
   if (gBootMode != BOOT_SAFE_DEFAULTS || !configReadStored(c)) c = cfg;
 }
 
+// The stored record when its web login is the one in force: the compiled defaults of six crash resets are running (they
+// have no login) and the stored settings have one. Empty otherwise: the login of cfg is in force.
+static std::unique_ptr<Config> storedLogin() {
+  std::unique_ptr<Config> s;
+  if (gBootMode != BOOT_SAFE_DEFAULTS) return s;
+  s.reset(new Config);
+  if (!configReadStored(*s) || !s->web_user[0]) s.reset();
+  return s;
+}
+
 // The stored settings stay behind their own web login when the compiled defaults (no login) are running.
 static bool settingsAuthOk() {
   if (!originOk()) return false;
-  if (gBootMode == BOOT_SAFE_DEFAULTS) {
-    std::unique_ptr<Config> s(new Config);
-    if (configReadStored(*s) && s->web_user[0]) {
-      if (server.authenticate(s->web_user, s->web_pass)) return true;
-      // The third argument is the body of the 401 answer (ESP8266WebServer-impl.h:215-230); the browser shows it
-      // when the login prompt is cancelled.
-      server.requestAuthentication(BASIC_AUTH, nullptr,
-                                   String(F("<!DOCTYPE html><meta charset=\"utf-8\"><title>Login required</title>"
-                                            "<p>The stored web login is needed. If it is forgotten, a factory reset "
-                                            "erases all settings.</p>" FACTORY_FORM_HTML)));
-      return false;
-    }
+  const std::unique_ptr<Config> s = storedLogin();
+  if (s) {
+    if (server.authenticate(s->web_user, s->web_pass)) return true;
+    // The third argument is the body of the 401 answer (ESP8266WebServer-impl.h:215-230); the browser shows it
+    // when the login prompt is cancelled.
+    server.requestAuthentication(BASIC_AUTH, nullptr,
+                                 String(F("<!DOCTYPE html><meta charset=\"utf-8\"><title>Login required</title>"
+                                          "<p>The stored web login is needed. If it is forgotten, a factory reset "
+                                          "erases all settings.</p>" FACTORY_FORM_HTML)));
+    return false;
   }
   return authOk();
 }
@@ -508,6 +589,7 @@ static void sendSaveError(int status, const char *err) {
 // POST /api/config: form fields (the settings page posts the changed ones only), or the JSON object that
 // GET /api/config returns. Fields that are not sent stay as they are.
 static void saveFromRequest() {
+  if (onlineRefuses()) return;
   std::vector<JsonField> in;
   String body = server.arg(F("plain"));
   body.trim();
@@ -531,12 +613,10 @@ static void saveFromRequest() {
     sendSaveError(400, r.error.c_str());
     return;
   }
-#ifdef MSB_LAYOUT_4M
   if (vaultHeld()) {
     sendSaveError(409, "the stored settings cannot be read; nothing is saved until a factory reset");
     return;
   }
-#endif
   if (!configWrite(*n)) {
     sendSaveError(500, "flash write failed");
     return;
@@ -551,7 +631,7 @@ static void saveFromRequest() {
     if (gBootMode == BOOT_NORMAL && (r.apply & (SET_APPLY_UART | SET_APPLY_PINS))) {
       if (flashWriteActive()) applyError = F("an update is running");
       else if (acUartError()[0]) applyError = acUartError();
-      else if ((r.apply & SET_APPLY_UART) && cfg.proto_detected == 1 && protoById(static_cast<ProtoId>(cfg.protocol)) &&
+      else if ((r.apply & SET_APPLY_UART) && cfg.proto_detected == 1 && protoRegistered(static_cast<ProtoId>(cfg.protocol)) &&
                !protoActive())
         applyError = F("the protocol module is not running");
     }
@@ -573,8 +653,12 @@ static void handleApiConfigGet() {
 
 // ---------------------------------------------------------------- firmware update
 // The checks and the flash writes are in upload.cpp; here the request is checked.
+
 static void handleUpdateUpload() {
   hal::http::Upload &u = server.upload();
+  // Nothing of upload.cpp is called for this request: its calls would take the download's writer away.
+  if (u.status == UPLOAD_FILE_START) uploadBlocked = onlineActive();
+  if (uploadBlocked) return;
   if (u.status == UPLOAD_FILE_START) {
     uploadNew();
     // Both before anything is stopped or written.
@@ -582,15 +666,23 @@ static void handleUpdateUpload() {
       uploadDeny(F("cross-origin request refused"));
       return;
     }
-    if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
+    if (!hostAllowed()) {
+      uploadDeny(hostRefusal());
+      return;
+    }
+    const std::unique_ptr<Config> stored = storedLogin();
+    const Config &login = stored ? *stored : cfg;
+    if (login.web_user[0] && !server.authenticate(login.web_user, login.web_pass)) {
       uploadDeny(F("not authorized"));
       return;
     }
-#ifdef MSB_LAYOUT_4M
+    UploadSource from;
+    from.testbuild = server.arg(F("testbuild")) == "1";
+    uploadSource(from);
     uploadBegin(hal::http::requestLength(u), server.arg(F("vault")) == "skip");
-#else
-    uploadBegin(hal::http::requestLength(u), false);
-#endif
+    // Accepted: a slow link may take longer than a refused or silent sender is given. An upload that uploadBegin
+    // refused keeps the short limit: it may not have paused the stall watchdog.
+    if (!uploadError().length()) server.msbLongUpload();
   } else if (u.status == UPLOAD_FILE_WRITE) {
     uploadData(u.buf, u.currentSize);
   } else if (u.status == UPLOAD_FILE_END) {
@@ -610,11 +702,22 @@ static void sendResult(int status, bool ok, const char *key, const String &text)
 }
 
 static void handleUpdateDone() {
+  if (uploadBlocked || onlineActive()) {
+    uploadBlocked = false;
+    sendResult(409, false, "error", F("an online update is running"));
+    return;
+  }
   if (!originAllowed()) {
     sendResult(403, false, "error", F("cross-origin request refused"));
     return;
   }
-  if (cfg.web_user[0] && !server.authenticate(cfg.web_user, cfg.web_pass)) {
+  if (!hostAllowed()) {
+    sendResult(403, false, "error", hostRefusal());
+    return;
+  }
+  const std::unique_ptr<Config> stored = storedLogin();
+  const Config &login = stored ? *stored : cfg;
+  if (login.web_user[0] && !server.authenticate(login.web_user, login.web_pass)) {
     server.requestAuthentication();
     return;
   }
@@ -628,19 +731,86 @@ static void handleUpdateDone() {
     if (flashWriteActive()) scheduleReboot(2000);
     return;
   }
+  if (uploadNote()) {
+    sendResult(200, true, "detail", uploadNote());
+    scheduleReboot(1500);
+    return;
+  }
   sendResult(200, true, "", String());
   scheduleReboot(1500);
+}
+
+// ---------------------------------------------------------------- online update
+static void answerOnline(int status, const char *why) {
+  if (status == 200) sendResult(200, true, "", String());
+  else sendResult(status, false, "error", why);
+}
+
+// The requests of the online update and of the signature switch: a Host that names the dongle, then the login, if one is
+// set. False after answering.
+static bool onlineRequestOk() {
+  if (!hostAllowed()) {
+    sendResult(403, false, "error", hostRefusal());
+    return false;
+  }
+  return settingsAuthOk();
+}
+
+static void handleOnlineCheck() {
+  if (!onlineRequestOk()) return;
+  const char *why = nullptr;
+  const int status = onlineCheck(why);
+  answerOnline(status, why);
+}
+
+static void handleOnlineInstall() {
+  if (!onlineRequestOk()) return;
+  const char *why = nullptr;
+  const int status = onlineInstall(server.arg(F("version")).c_str(), why);
+  answerOnline(status, why);
+}
+
+static void handleOnlineOptions() {
+  if (!onlineRequestOk()) return;
+  int daily = -1, offerPre = -1;
+  if (server.hasArg(F("daily"))) daily = parseBool(server.arg(F("daily")));
+  if (server.hasArg(F("prerelease"))) offerPre = parseBool(server.arg(F("prerelease")));
+  if ((server.hasArg(F("daily")) && daily < 0) || (server.hasArg(F("prerelease")) && offerPre < 0)) {
+    answerOnline(400, "daily and prerelease take 0 or 1");
+    return;
+  }
+  const char *why = nullptr;
+  const int status = onlineOptions(daily, offerPre, why);
+  answerOnline(status, why);
+}
+
+// "Require signed firmware" (signing.h). Switching it off takes a power-on between the request and its confirmation.
+static void handleOnlineSigningStep(int (*step)(const char *&)) {
+  if (!onlineRequestOk() || onlineRefuses()) return;
+  const char *why = nullptr;
+  const int status = step(why);
+  answerOnline(status, why);
+}
+static void handleOnlineSigningOff() { handleOnlineSigningStep(signingRequestOff); }
+static void handleOnlineSigningConfirm() { handleOnlineSigningStep(signingConfirmOff); }
+static void handleOnlineSigningOn() {
+  if (!onlineRequestOk() || onlineRefuses()) return;
+  const char *why = nullptr;
+  const int status = signingRequireOn(why);
+  answerOnline(status, why);
 }
 
 // ---------------------------------------------------------------- maintenance
 static void handleReboot() {
   if (!authOk()) return;
+  if (onlineRefuses()) return;
   sendResult(200, true, "detail", F("restarting"));
   scheduleReboot(1000);
 }
 
 static void handleSafeMode() {
   if (!authOk()) return;
+  if (onlineRefuses()) return;
   safeModeForceNext();
   sendResult(200, true, "detail", F("restarting into safe mode"));
   scheduleReboot(1000);
@@ -648,6 +818,7 @@ static void handleSafeMode() {
 
 static void handleFactory() {
   if (!authOk()) return;
+  if (onlineRefuses()) return;
   const bool done = factoryReset();
   if (server.hasArg(F("page")))  // the form of FACTORY_FORM_HTML: a person reads the answer
     server.send(done ? 200 : 500, F("text/html; charset=utf-8"), done ? F(FACTORY_DONE_HTML) : F(FACTORY_FAILED_HTML));
@@ -683,6 +854,12 @@ void webBegin() {
   ASSET_ROUTE("/log", log_html, authOk);
   ASSET_ROUTE("/log.js", log_js, authOk);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+  server.on("/update/check", HTTP_POST, handleOnlineCheck);
+  server.on("/update/online", HTTP_POST, handleOnlineInstall);
+  server.on("/update/options", HTTP_POST, handleOnlineOptions);
+  server.on("/update/signing/off", HTTP_POST, handleOnlineSigningOff);
+  server.on("/update/signing/confirm", HTTP_POST, handleOnlineSigningConfirm);
+  server.on("/update/signing/on", HTTP_POST, handleOnlineSigningOn);
   server.on("/reboot", HTTP_POST, handleReboot);
   server.on("/safemode", HTTP_POST, handleSafeMode);
   server.on("/factory", HTTP_POST, handleFactory);
@@ -704,6 +881,7 @@ void webBegin() {
   server.on("/api/config", HTTP_POST, []() { if (settingsAuthOk()) saveFromRequest(); });
   server.on("/api/reboot", HTTP_POST, []() {
     if (!authOk()) return;
+    if (onlineRefuses()) return;
     server.send(200, F("application/json"), F("{\"reboot\":true}"));
     scheduleReboot(1000);
   });
@@ -711,4 +889,27 @@ void webBegin() {
   server.begin();
 }
 
-void webLoop() { server.handleClient(); }
+// One request while an online check or install runs (busyweb.h).
+template <class Client> static void answerBusy(Client &client) {
+  static const char PAGE[] PROGMEM = "/update", SCRIPT[] PROGMEM = "/update.js", COMMON[] PROGMEM = "/common.js",
+                    STYLE[] PROGMEM = "/app.css";
+  static const busyweb::Page PAGES[] = {
+      {PAGE, WEB_update_html_TYPE, WEB_update_html, sizeof(WEB_update_html)},
+      {SCRIPT, WEB_update_js_TYPE, WEB_update_js, sizeof(WEB_update_js)},
+      {COMMON, WEB_common_js_TYPE, WEB_common_js, sizeof(WEB_common_js)},
+      {STYLE, WEB_app_css_TYPE, WEB_app_css, sizeof(WEB_app_css)}};
+  const busyweb::Device device = {cfg.hostname, apiBuildId(), hal::sys::sketchSize(), hal::sys::flashChipSize(),
+                                  cfg.web_user, cfg.web_pass};
+  diagNoteHttp();
+  busyweb::answer(client, device, PAGES, sizeof(PAGES) / sizeof(PAGES[0]));
+}
+
+// A functor, so that answerBusy() is made only where the platform hands a connection over.
+struct BusyAnswer {
+  template <class Client> void operator()(Client &client) const { answerBusy(client); }
+};
+
+void webLoop() {
+  if (hal::http::serveBusy(server, onlineBusy(), BusyAnswer())) return;
+  server.handleClient();
+}

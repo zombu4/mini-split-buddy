@@ -14,7 +14,8 @@ struct ArduinoOtaStub {
   int command = 0;  // U_FLASH
   void setPort(uint16_t) {}
   void setHostname(const char *) {}
-  void setPassword(const char *) {}
+  std::string password;  // the last one set
+  void setPassword(const char *p) { password = p; }
   void setRebootOnSuccess(bool) {}
   void onStart(std::function<void()> f) { start = f; }
   void onProgress(std::function<void(unsigned int, unsigned int)> f) { progress = f; }

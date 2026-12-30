@@ -1,5 +1,5 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// What test_transition.cpp and test_layout4m.cpp share: a 4 MB chip in RAM with the settings sectors of both layouts
+// What the transition suite of release v2.1.0 (its own copy of this file) and test_layout4m.cpp share: a 4 MB chip in RAM with the settings sectors of both layouts
 // and the vault's sectors.
 #pragma once
 #include "build_defaults.h"

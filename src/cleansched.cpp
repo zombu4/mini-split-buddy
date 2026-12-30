@@ -208,7 +208,12 @@ void CleanScheduler::decide(int32_t night, uint8_t weekday, CleanResult why) {
   cleanRecordSeal(rec_);
   waitNight_ = 0;
   sendNight_ = 0;
-  if (run_.phase == RUN_IDLE) sender_ = nullptr;  // a run under way goes on with its module
+  if (run_.phase == RUN_IDLE) sender_ = PROTO_NONE;  // a run under way goes on with its module
+}
+
+void CleanScheduler::setSender(const AcProtocol &p) {
+  sender_ = p.id();
+  p.cleanDuration(cleanMinS_, cleanMaxS_);
 }
 
 void CleanScheduler::enter(CleanRunPhase phase) {
@@ -229,7 +234,7 @@ void CleanScheduler::finish(CleanRestore how) {
   run_.phase = RUN_IDLE;
   run_.flags = 0;
   resumed_ = false;
-  sender_ = nullptr;
+  sender_ = PROTO_NONE;
   runChanged_ = true;
   rec_.restore = how;
   cleanRecordSeal(rec_);
@@ -306,7 +311,7 @@ bool CleanScheduler::startRun(int32_t night, AcProtocol &p, CleanResult &why) {
   run.night = static_cast<uint16_t>(night);
   run.flags = RUN_F_NIGHT_OPEN | (offFirst ? RUN_F_POWERED_OFF : 0);
   run_ = run;
-  sender_ = &p;
+  setSender(p);
   resumed_ = false;
   irLast_ = -1;
   remoteUsed(p);  // the counter before anything of ours
@@ -346,7 +351,7 @@ bool CleanScheduler::runTick(Config &c, time_t utc, AcProtocol *p, bool blocked)
       return false;
     }
     resumed_ = false;
-    sender_ = p;
+    setSender(*p);
     // A start is not carried on over a restart: after the scheduler's own power off the unit is set back at once. One
     // that was queued may have gone out, so the unit is asked.
     if (run_.phase == RUN_POWER_OFF || run_.phase == RUN_SETTLE) {
@@ -360,12 +365,12 @@ bool CleanScheduler::runTick(Config &c, time_t utc, AcProtocol *p, bool blocked)
   }
   if (utc > CLEAN_TIME_VALID) run_.utc = static_cast<uint32_t>(utc);
 
-  if (p != sender_ && !blocked) {  // another protocol runs now, or none
+  if (!isSender(p) && !blocked) {  // another protocol runs now, or none
     closeNight(c, CLEAN_NO_LINK);
     finish(RESTORE_FAILED);
     return false;
   }
-  const bool here = p == sender_ && !blocked && p->linkUp();
+  const bool here = isSender(p) && !blocked && p->linkUp();
   // A status that arrived in this phase.
   const bool fresh = here && p->state().valid && static_cast<int32_t>(p->state().ms - phaseStartMs_) > 0;
   const ClMode mode = fresh ? p->state().mode : CL_OFF;
@@ -404,7 +409,7 @@ bool CleanScheduler::runTick(Config &c, time_t utc, AcProtocol *p, bool blocked)
     case RUN_SENDING: {
       // Until the frame is out the snapshot follows the unit, so that the latest settings are the ones restored.
       RestoreSnap latest = {};
-      CleanSend o = p == sender_ ? p->selfCleanOutcome() : CSEND_NO_LINK;
+      CleanSend o = isSender(p) ? p->selfCleanOutcome() : CSEND_NO_LINK;
       if (o == CSEND_PENDING) {
         if (run_.phase_ms < CLEAN_SEND_WAIT_MS) {
           if (!(run_.flags & RUN_F_POWERED_OFF) && here && p->restoreSnapshot(latest)) run_.snap = latest;
@@ -441,8 +446,7 @@ bool CleanScheduler::runTick(Config &c, time_t utc, AcProtocol *p, bool blocked)
       }
       break;
     case RUN_CLEANING: {
-      uint32_t minS = 0, maxS = 0;
-      sender_->cleanDuration(minS, maxS);
+      const uint32_t minS = cleanMinS_, maxS = cleanMaxS_;
       if (fresh && mode == CL_OFF) run_.flags |= RUN_F_SEEN_OFF;
       if (run_.clean_ms >= maxS * 1000) {
         finish(RESTORE_TIMED_OUT);
@@ -501,7 +505,7 @@ bool CleanScheduler::tick(Config &c, time_t utc, AcProtocol *p, bool blocked) {
   if (outside) return true;
   // A queued start decides its night when the module knows what became of it, whatever the settings say by then.
   if (sendNight_) {
-    const CleanSend o = p == sender_ ? p->selfCleanOutcome() : CSEND_NO_LINK;
+    const CleanSend o = isSender(p) ? p->selfCleanOutcome() : CSEND_NO_LINK;
     if (o == CSEND_PENDING) return false;
     decide(sendNight_, c.clean_weekday, resultOf(o));
     return true;
@@ -553,7 +557,7 @@ bool CleanScheduler::tick(Config &c, time_t utc, AcProtocol *p, bool blocked) {
     if (p->startSelfClean(err)) {
       waitNight_ = 0;
       sendNight_ = night;
-      sender_ = p;
+      setSender(*p);
       return changed;
     }
     why = CLEAN_REFUSED;

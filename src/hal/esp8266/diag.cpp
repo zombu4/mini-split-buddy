@@ -141,6 +141,11 @@ void diagLoop() {
   }
 }
 
+void diagHeapSample() {
+  sample();
+  store();
+}
+
 void diagSetPhase(DiagPhase p) { phaseNow = p; }
 void diagFeed() { passCount++; }
 void diagPause(bool p) { paused = p; }

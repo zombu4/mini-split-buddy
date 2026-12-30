@@ -10,12 +10,13 @@
 #include "proto/registry.h"
 #include "version.h"
 #include "web.h"
-#ifdef MSB_LAYOUT_4M
 #include "vault.h"
-#endif
+#include "online.h"
+#include "signing.h"
 #include "hal/net.h"
 #include "hal/rng.h"
 #include "hal/sys.h"
+#include "hal/tls.h"
 #include "hal/wallclock.h"
 
 // tools/build_id.py passes the git short hash with -DBUILD_ID; without it the compile date and time stand in.
@@ -35,8 +36,8 @@ FailedKeys failedSettings;  // "error_seq", and what stopped modules had failed
 // Takes note of what has failed by now; before every command is applied and on every pass of apiLoop().
 void observeFailures() {
   const AcProtocol *p = protoActive();
-  uint32_t droppedReplaced;
-  const uint32_t dropped = protoDroppedKeys(&droppedReplaced);
+  KeyMask droppedReplaced;
+  const KeyMask dropped = protoDroppedKeys(&droppedReplaced);
   failedSettings.observe(dropped, p ? p->failedKeys() : 0, commandSeq.done, droppedReplaced);
 }
 
@@ -65,9 +66,13 @@ struct EventClient {
 EventClient streams[SSE_MAX];
 uint32_t streamsOpened = 0;
 uint32_t sseMs = 0;
+bool held = false;  // apiHoldStreams() has held the streams and serveStreams() has not run since
 
-void dropStream(EventClient &s) {
-  hal::net::stopWithin(s.client, 1);  // waits at most 1 ms for unacknowledged data
+// freeing: before an update, the memory of the connection is wanted back: it is reset, so that no control block stays to
+// wait for the peer (tls_budget.h counts nothing for a stream). Else it is closed without waiting.
+void dropStream(EventClient &s, bool freeing = false) {
+  if (freeing) hal::net::abortFreeing(s.client);
+  else hal::net::stopWithin(s.client, 1);  // waits at most 1 ms for unacknowledged data
   s.client = hal::net::TcpClient();
   s.used = false;
   s.text = String();
@@ -85,9 +90,27 @@ void pumpStream(EventClient &s, uint32_t now) {
   if (s.off == s.text.length()) s.lastMs = now;
 }
 
+// The time a stream was held does not count against SSE_STALL_MS.
+void restartStreamClocks() {
+  const uint32_t now = millis();
+  for (EventClient &s : streams)
+    if (s.used) s.lastMs = now;
+}
+
+// While an online check runs: the streams stay open, and nothing is put together or written for them.
+void apiHoldStreams() {
+  held = true;
+  restartStreamClocks();
+}
+
 // Every pass: the rests. Every SSE_POLL_MS: a client that has no rest gets the state if it has changed, else the
 // keep-alive when it is due. A client that has not taken its text SSE_STALL_MS after lastMs is closed.
 void serveStreams() {
+  // Once more on the first pass behind a hold: the job's last step may have taken long.
+  if (held) {
+    held = false;
+    restartStreamClocks();
+  }
   const uint32_t now = millis();
   for (EventClient &s : streams) {
     if (!s.used) continue;
@@ -195,12 +218,12 @@ void handleInfo() {
   j += ",\"detect\":\"" + apiEscape(detectStatus().c_str()) + "\"";
   j += ",\"last_command_error\":\"" + apiEscape(lastError) + "\"";
   j += ",\"update_free\":" + std::to_string(updateRoom());  // what the upload check takes (upload.cpp)
+  onlineAppendInfo(j);
+  signingAppendInfo(j);
   // The running sketch and the real chip size (hal/sys.h).
   j += ",\"sketch_size\":" + std::to_string(hal::sys::sketchSize());
   j += ",\"flash_size\":" + std::to_string(hal::sys::flashChipSize());
-#ifdef MSB_LAYOUT_4M
   j += std::string(",\"flash_layout\":\"4m\",\"vault\":\"") + vaultStateName() + "\"";
-#endif
   j += ",\"self_clean_schedule\":" + cleanScheduler().json(cfg, hal::wallclock::now(), p) + "}";
   sendJson(200, j);
 }
@@ -243,7 +266,7 @@ void handleCommand() {
   }
   noteUserCommand(fields, status == 200 || applied.length());
   finish(status, err);
-  const uint32_t keys = apiKeysOf(fields);
+  const KeyMask keys = apiKeysOf(fields);
   if (status == 200) {
     const uint16_t n = commandSeq.take();
     p->numbered(n);
@@ -257,11 +280,18 @@ void handleCommand() {
   sendJson(status, j + "}");
 }
 
-// The connection is kept: the server lets go of its handle after the handler, this copy keeps it open. With every
+// The connection is kept: the slot takes a copy of the server's handle and the server's own is emptied, so that it drops
+// the request behind the handler. With its handle left it would wait for the close (up to HTTP_MAX_CLOSE_WAIT) on the
+// stream's connection, which an online job's first pass then closes (hal/esp8266/http_inl.h, serveBusy). With every
 // slot taken the oldest client makes room: a client that vanished without closing would else hold its slot until
 // the stall time is over.
 void handleEvents() {
   if (!webAuthOk()) return;
+  // A restart is pending: a stream would hold memory the update needs.
+  if (flashWriteActive()) {
+    web->send(503, F("application/json"), F("{\"ok\":false,\"error\":\"an update is running\"}"));
+    return;
+  }
   bool used[SSE_MAX];
   uint32_t opened[SSE_MAX];
   for (size_t i = 0; i < SSE_MAX; i++) {
@@ -272,6 +302,7 @@ void handleEvents() {
   EventClient &slot = streams[apiStreamSlot(used, opened, SSE_MAX)];
   if (slot.used) dropStream(slot);
   slot.client = web->client();
+  web->client() = hal::net::TcpClient();
   slot.client.setTimeout(SSE_WRITE_MS);
   hal::net::setNoDelay(slot.client, true);
   hal::net::setSync(slot.client, false);  // a write returns without waiting for the acknowledgement, and lwIP copies the bytes
@@ -297,13 +328,17 @@ String climateJson() {
   const AcProtocol *p = apiProtocol();
   // Also while a detection runs: what it dropped stays named.
   const AcProtocol *a = protoActive();
-  const uint32_t live = a ? a->failedKeys() : 0;
-  const uint32_t failed = failedSettings.carried | live;
+  const KeyMask live = a ? a->failedKeys() : 0;
+  const KeyMask failed = failedSettings.carried | live;
   String x;
   if (p) p->extrasJson(x);
+  UnitCodes codes{};
+  const bool hasCodes = p && p->unitCodes(codes);
   return String(apiClimateJson(p ? p->name() : nullptr, p && p->linkUp(), p ? &p->state() : nullptr, x.c_str(),
                                commandSeq.done, failed, failedSettings.seq,
-                               failedSettings.replaced(live, a ? a->replacedKeys() : 0)).c_str());
+                               failedSettings.replaced(live, a ? a->replacedKeys() : 0)
+                               , hasCodes ? &codes : nullptr
+                               ).c_str());
 }
 
 namespace {
@@ -361,10 +396,39 @@ void apiLoop() {
   }
   observeFailures();
   commandSeq.poll(apiProtocol());  // before the events, so that they carry it
+  // An event is put together with operator new, which restarts the dongle when it fails: while an online job runs none
+  // is, and a new stream is answered 503 (busyweb.h). An install closes the streams; a check holds the ones it kept
+  // (apiMakeRoom).
+  if (flashWriteActive() || onlineActive()) {
+    apiStop();
+    return;
+  }
+  if (hal::http::TAKES_BUSY_REQUESTS && onlineBusy()) {
+    apiHoldStreams();
+    return;
+  }
   serveStreams();
 }
 
 void apiStop() {
   for (EventClient &s : streams)
-    if (s.used) dropStream(s);
+    if (s.used) dropStream(s, true);
+}
+
+void apiMakeRoom() {
+  size_t open = 0;
+  for (EventClient &s : streams) {
+    if (!s.used) continue;
+    if (s.client.connected()) open++;
+    else dropStream(s, true);
+  }
+  // One at a time, the oldest first: each look sees the memory the reset before it has given back.
+  while (open && !hal::tls::streamsFit(open, bridgeClientConnected())) {
+    EventClient *oldest = nullptr;
+    for (EventClient &s : streams)
+      if (s.used && (!oldest || s.opened < oldest->opened)) oldest = &s;
+    dropStream(*oldest, true);
+    open--;
+  }
+  apiHoldStreams();  // the check may end before apiLoop() has seen it
 }

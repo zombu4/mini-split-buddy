@@ -4,26 +4,27 @@
 # The gzip header carries an extra field (RFC 1952 section 2.3.1.1) with the length and CRC of the compressed data
 # and the first 4 bytes of the image, which the firmware checks before it installs an upload; the layout is in
 # src/imagecheck.h. The result is an ordinary gzip file.
+# The image is packed with Zopfli (tools/requirements.txt): an ordinary DEFLATE stream, smaller than zlib's. The build
+# fails if the package is missing.
 # The script also checks that a later image of this size can still be installed over the network, and fails the build
-# if not: the gzip file has to fit the update room of this build, and the raw image has to unpack below the stored
-# upload (src/hal/esp8266/imagecheck.cpp). What a particular dongle has room for is shown by its own update page and checked by the
+# if not: the gzip file has to fit the update room of this build with MIN_SPARE left over, and the raw image has to
+# unpack below the stored upload (src/hal/esp8266/imagecheck.cpp). What a particular dongle has room for is shown by its own update page and checked by the
 # firmware it runs, which refuses a file that does not fit.
 import os
 import re
 import struct
 import zlib
 
+import zopfli.zlib
+
 SECTOR = 0x1000
+MIN_SPARE = SECTOR       # of the update room over a build: one flash sector, the step in which the room moves
 APP_START = 0x1000       # tools/sdk/include/spi_flash_geometry.h:11, APP_START_OFFSET
 FLASH_BASE = 0x40200000  # where the flash appears in the address space (cores/esp8266/Esp.cpp:628)
 UPLOAD_OVERHEAD = 1024   # allowance for the multipart boundary and part headers around the file in an upload
-# Flash size codes in the high nibble of image header byte 3 (cores/esp8266/Esp.cpp magicFlashChipSize).
-CODE_1M, CODE_4M = 2, 4
-# The transition firmware (env transition) may not be larger than this, and the 4 MB build's gzip file has to pass
-# the limits of a transition firmware of this size, which runs with eagle.flash.1m64.ld (_FS_start 0x402EB000).
-TRANSITION_MAX = 0x60000
-FS_START_1M = 0x402EB000
-# Where the 4 MB layout's parts begin and end (ld/eagle.flash.4m.vault.ld): staging below _FS_start, settings copy B
+# Flash size code of 4 MB in the high nibble of image header byte 3 (cores/esp8266/Esp.cpp magicFlashChipSize).
+CODE_4M = 4
+# Where the flash layout's parts begin and end (ld/eagle.flash.4m.vault.ld): staging below _FS_start, settings copy B
 # below _FS_end, the vault above it.
 LAYOUT_4M = {"_FS_start": 0x40500000, "_FS_end": 0x405F0000, "_EEPROM_start": 0x405FB000}
 
@@ -38,6 +39,11 @@ def crc8266(data):
     return crc
 
 
+def deflate(data):
+    """data as a raw DEFLATE stream: Zopfli's zlib container without its 2 byte header and 4 byte checksum."""
+    return zopfli.zlib.compress(bytes(data), numiterations=15)[2:-4]
+
+
 def pack(raw):
     """The gzip image of the raw firmware image."""
     if len(raw) < 4 or raw[0] != 0xE9:
@@ -46,12 +52,11 @@ def pack(raw):
     # which platformio.ini sets with board_build.flash_mode.
     if raw[2] != 3:
         raise ValueError("flash mode byte is %d, not 3 (dout)" % raw[2])
-    deflate = zlib.compressobj(9, zlib.DEFLATED, -15)
-    body = deflate.compress(raw) + deflate.flush()
+    body = deflate(raw)
     body += struct.pack("<II", zlib.crc32(raw), len(raw))
     covered = bytes(raw[:4]) + body
     # ID1 ID2 CM=deflate FLG=FEXTRA MTIME=0 XFL=2 (best) OS=255 (unknown) XLEN SI1 SI2 LEN
-    # "M4" for a 4 MB build: the regular 1 MB firmware refuses such a file (src/hal/esp8266/imagecheck.cpp).
+    # "M4" for a 4 MB build: the 1 MB firmware of the earlier releases refuses such a file.
     name = b"M4" if raw[3] >> 4 == CODE_4M else b"MS"
     head = struct.pack("<BBBBIBBH2sH", 0x1F, 0x8B, 8, 4, 0, 2, 255, 16, name, 12)
     return head + struct.pack("<II", len(body), crc8266(covered)) + covered
@@ -95,6 +100,8 @@ def check_room(gz_len, raw, fs_start):
     fails = []
     if gz_len > room:
         fails.append("the gzip image does not fit the update room over this build")
+    elif room - gz_len < MIN_SPARE:
+        fails.append("less than %d bytes of update room are left over this build" % MIN_SPARE)
     if len(raw) > limit:
         fails.append("the image is too large to unpack below the upload over this build")
     return lines, fails
@@ -114,29 +121,15 @@ def fs_start_of(ld_script):
     return ld_symbol(ld_script, "_FS_start")
 
 
-def check_layout(env_name, raw, gz_len, ld_script):
-    """(lines to print, reasons to fail) for what the layout change needs of this environment's build."""
-    lines, fails = [], []
-    four = env_name == "esp8266_4m"
-    if raw[3] >> 4 != (CODE_4M if four else CODE_1M):
+def check_layout(raw, ld_script):
+    """Reasons to fail for what the flash layout needs of a build."""
+    fails = []
+    if raw[3] >> 4 != CODE_4M:
         fails.append("the image header carries flash size code %d" % (raw[3] >> 4))
-    if four:
-        for name, value in LAYOUT_4M.items():
-            if ld_symbol(ld_script, name) != value:
-                fails.append("%s is not 0x%X: the vault's zone is not kept free" % (name, value))
-        room = update_room(TRANSITION_MAX, FS_START_1M)
-        limit = unpack_limit(gz_len, room, FS_START_1M)
-        lines.append("from the transition firmware: room %d, gzip image %d, spare %d; unpack limit %d, image %d, "
-                     "spare %d" % (room, gz_len, room - gz_len, limit, len(raw), limit - len(raw)))
-        if gz_len > room:
-            fails.append("the gzip image does not fit the update room of the transition firmware")
-        if len(raw) > limit:
-            fails.append("the image is too large to unpack below the upload in the transition firmware")
-    elif ld_symbol(ld_script, "_FS_end") > 0x402FB000:
-        fails.append("_FS_end is above 0x402FB000")
-    if env_name == "transition" and sketch_size(raw) > TRANSITION_MAX:
-        fails.append("the transition firmware is larger than %d bytes" % TRANSITION_MAX)
-    return lines, fails
+    for name, value in LAYOUT_4M.items():
+        if ld_symbol(ld_script, name) != value:
+            fails.append("%s is not 0x%X: the vault's zone is not kept free" % (name, value))
+    return fails
 
 
 def make_gzip(source, target, env):
@@ -145,11 +138,12 @@ def make_gzip(source, target, env):
     with open(bin_path, "rb") as src:
         raw = src.read()
     packed = pack(raw)
+    if zlib.decompress(packed, 31) != raw:  # eboot inflates this over the running image
+        print("error: the gzip image does not inflate to the firmware image")
+        return 1
     ld_script = env.GetActualLDScript()
     lines, fails = check_room(len(packed), raw, fs_start_of(ld_script))
-    more_lines, more_fails = check_layout(env.subst("$PIOENV"), raw, len(packed), ld_script)
-    lines += more_lines
-    fails += more_fails
+    fails += check_layout(raw, ld_script)
     for line in lines:
         print(line)
     if fails:

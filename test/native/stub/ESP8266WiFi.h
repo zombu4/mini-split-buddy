@@ -26,6 +26,7 @@ struct TcpPeer {
   bool waits = false;   // write() waits for acknowledgements and sends all, as the core does (ClientContext.h)
   std::vector<uint8_t> toDongle, fromDongle;
   unsigned long timeout = 5000;  // the longest a write waits (WiFiClient.cpp:80)
+  bool stuck = false, aborted = false;  // flush() times out; abort() was called
 };
 
 class WiFiClient {
@@ -36,6 +37,12 @@ class WiFiClient {
   void stop(unsigned = 0) {
     if (peer) peer->open = false;
     peer = nullptr;
+  }
+  // false: what was written has not been acknowledged in time (ClientContext.h, wait_until_acked).
+  bool flush(unsigned = 0) { return !peer || !peer->stuck; }
+  void abort() {
+    if (peer) peer->aborted = true;
+    stop();
   }
   void setNoDelay(bool) {}
   void setSync(bool) {}
@@ -58,7 +65,7 @@ class WiFiClient {
     peer->fromDongle.insert(peer->fromDongle.end(), buf, buf + size);
     return size;
   }
-  size_t print(const char *) { return 0; }
+  size_t print(const char *text) { return write(reinterpret_cast<const uint8_t *>(text), strlen(text)); }
   IPAddress remoteIP() { return IPAddress(); }
 };
 

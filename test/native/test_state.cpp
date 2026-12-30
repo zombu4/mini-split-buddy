@@ -26,6 +26,8 @@
 #include "safemode.h"
 #include "settings.h"
 #include "tzrule.h"
+#include "hal/tls.h"
+#include "tls_budget.h"
 
 uint32_t fake_ms = 100000;
 EspStub ESP;
@@ -57,6 +59,21 @@ String detectStatus() { return String("nothing heard while a TCP bridge client w
 static const char *ignoredPins = "led_pin";
 std::string settingsIgnoredPins(const Config &) { return ignoredPins; }
 bool bridgeEnginePaused() { return false; }
+static bool bridgeThere = false;
+bool bridgeClientConnected() { return bridgeThere; }
+// The main heap as apiMakeRoom() finds it: heapFree, plus STREAM_BACK for every stream of the case that has been reset.
+static const uint32_t STREAM_BACK = 264;  // the least a reset gives back: control block and context
+static uint32_t heapFree = 0, heapBlock = tlsbudget::KEPT_BLOCK;
+static int looks = 0;
+static std::vector<const TcpPeer *> heapPeers;
+namespace hal::tls {
+bool streamsFit(size_t streams, bool bridgeOpen) {
+  looks++;
+  uint32_t free = heapFree;
+  for (const TcpPeer *p : heapPeers) free += p->aborted ? STREAM_BACK : 0;
+  return tlsbudget::streamsFit(free, heapBlock, streams, bridgeOpen);
+}
+}
 String bridgeClientIp() { return String("255.255.255.255"); }
 uint32_t bridgeBytesToAc() { return 4294967295u; }
 uint32_t bridgeBytesFromAc() { return 4294967295u; }
@@ -68,7 +85,7 @@ CleanScheduler &cleanScheduler() { static CleanScheduler s; return s; }
 std::string CleanScheduler::json(const Config &, time_t, const AcProtocol *) const { return "{}"; }
 
 // The longest "climate": every setting failed, replaced and numbered, and the longest extras a module builds (their
-// buffers hold 384 characters).
+// longest buffer, Midea's, holds 512 characters).
 static const std::string &longestClimate() {
   static std::string j;
   if (j.empty()) {
@@ -79,11 +96,15 @@ static const std::string &longestClimate() {
     st.swing = CS_HORIZONTAL;
     st.target = st.room = st.outdoor = -100.5f;
     st.error = 255;
+    st.errorKnown = true;
     uint16_t seq[AK_COUNT];
     for (uint16_t &n : seq) n = 65535;
-    const std::string extras = "{\"last_error\":\"" + std::string(383 - 17, 'x') + "\"}";
-    const uint32_t all = 0xFFFFFFFFu >> (32 - AK_COUNT);
-    j = apiClimateJson("Haier", true, &st, extras, 65535, all, seq, all);
+    const std::string extras = "{\"last_error\":\"" + std::string(511 - 17, 'x') + "\"}";
+    const KeyMask all = ~static_cast<KeyMask>(0) >> (8 * sizeof(KeyMask) - AK_COUNT);
+    UnitCodes codes;  // every code a protocol could hold
+    codes.known = true;
+    memset(codes.bits, 0xFF, sizeof(codes.bits));
+    j = apiClimateJson("Haier", true, &st, extras, 65535, all, seq, all, &codes);
   }
   return j;
 }
@@ -94,6 +115,8 @@ String climateJson() { return String(currentClimate.c_str()); }
 struct Named : AcProtocol {
   ProtoId pid = PROTO_AUX;
   ClimateState neutral{};
+  UnitReadings sample;
+  void readings(UnitReadings &out) const override { out = sample; }
   ProtoId id() const override { return pid; }
   const char *name() const override { return "Haier"; }
   LineSettings line() const override { return LineSettings{4800, 8, 'E', 1}; }
@@ -104,7 +127,7 @@ struct Named : AcProtocol {
   bool busy() const override { return false; }
   void numbered(uint16_t) override {}
   uint16_t unfinished() const override { return 0; }
-  uint32_t failedKeys() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
   const ClimateState &state() const override { return neutral; }
   uint32_t caps() const override { return 0; }
   void targetRange(ClMode, float &, float &) const override {}
@@ -118,7 +141,30 @@ struct Named : AcProtocol {
   uint32_t trafficCount() const override { return 0; }
 };
 
-#include "msb_state.inc"  // jsonEsc(), hex(), stateJson() and its helpers; EventClient, pumpStream(), serveStreams()
+// What handleEvents() and apiLoop() reach outside the streams: the web server's client, the job in hand, the commands.
+struct FakeServer {
+  hal::net::TcpClient held;
+  int status = 0;
+  hal::net::TcpClient &client() { return held; }
+  template <class Type, class Body> void send(int code, const Type &, const Body &) { status = code; }
+};
+static FakeServer server;
+static FakeServer *web = &server;
+static bool flashing = false, installing = false, busy = false;
+static bool webAuthOk() { return true; }
+bool flashWriteActive() { return flashing; }
+bool onlineActive() { return installing; }
+bool onlineBusy() { return busy; }
+namespace hal::http { constexpr bool TAKES_BUSY_REQUESTS = true; }
+static void observeFailures() {}
+static struct { void poll(const AcProtocol *) {} } commandSeq;
+static int lastMode = -1;
+static ProtoId lastModeOf = PROTO_NONE;
+void apiStop();
+
+// jsonEsc(), hex(), stateJson() and its helpers; EventClient, pumpStream(), serveStreams(); handleEvents(), apiLoop(),
+// apiStop(), apiMakeRoom()
+#include "msb_state.inc"
 
 // Round 22 R22-1: events are handed to the send buffer as it has room, without a write that waits.
 static std::string got(const TcpPeer &peer) { return std::string(peer.fromDongle.begin(), peer.fromDongle.end()); }
@@ -195,6 +241,211 @@ static void testStreams() {
   expect(!s.used && !drip.open && !got(drip).empty() && got(drip).size() < longest.size(),
          "sse: 30 s for the whole event");
   dropStream(t);
+
+  // Before an update or an online check (apiStop) every stream is reset, so that no control block is left closing: one
+  // that has all its text and one whose peer takes nothing. A stream that ends by itself is closed, not reset.
+  expect(!peer.aborted && !drip.aborted && !other.aborted, "sse: a stalled or dropped stream is only closed");
+  TcpPeer ready, gone;
+  gone.stuck = true;
+  gone.room = 0;
+  connect(s, ready);
+  connect(t, gone);
+  passes(ready, 65536, 1);
+  apiStop();
+  expect(ready.aborted && gone.aborted && !ready.open && !gone.open && !s.used && !t.used && !s.client && !t.client,
+         "sse: apiStop resets every stream and lets go of it");
+}
+
+// Addendum 31: an online check resets event streams only where the memory is short. a is in slot 0 and b in slot 1,
+// each open if asked for; bFirst makes b the older one. Says which are left: "ab", "a", "b" or "".
+static_assert(SSE_MAX == 2, "tools/heap_budget.py prints the figure for one and for both streams");
+static std::string room(uint32_t free, bool a, bool b, bool bFirst = false, bool aGone = false) {
+  static TcpPeer peers[2];
+  apiStop();
+  peers[0] = TcpPeer();
+  peers[1] = TcpPeer();
+  heapPeers.clear();
+  const bool use[2] = {a, b};
+  for (int i = 0; i < 2; i++) {
+    if (!use[i]) continue;
+    connect(streams[i], peers[i]);
+    streams[i].opened = (i == 1) == bFirst ? 1 : 2;
+  }
+  if (aGone) peers[0].open = false;
+  else if (a) heapPeers.push_back(&peers[0]);
+  if (b) heapPeers.push_back(&peers[1]);
+  heapFree = free;
+  looks = 0;
+  apiMakeRoom();
+  return std::string(streams[0].used ? "a" : "") + (streams[1].used ? "b" : "");
+}
+
+static void testMakeRoom() {
+  expect(room(0, false, false) == "" && looks == 0, "room: no stream, no look");
+  expect(room(24824, true, false) == "a", "room: one stream at its need");
+  expect(room(24823, true, false) == "", "room: one stream, one byte under");
+  expect(room(26968, true, true) == "ab" && looks == 1, "room: two streams at their need");
+  expect(room(26967, true, true) == "b", "room: two, one byte under: the older is reset");
+  expect(room(26967, true, true, true) == "a", "room: the older one in the other slot");
+  expect(room(24824 - STREAM_BACK, true, true) == "b", "room: the reset's memory counts at the next look");
+  expect(room(24824 - STREAM_BACK - 1, true, true) == "" && looks == 2, "room: both reset");
+  bridgeThere = true;
+  expect(room(26704, true, true) == "ab", "room: a bridge client's memory is not asked for twice");
+  expect(room(26703, true, true) == "b", "room: with a bridge client, one byte under for two");
+  expect(room(24560, true, false) == "a" && room(24559, true, false) == "", "room: with a bridge client, one stream");
+  bridgeThere = false;
+  heapBlock = tlsbudget::KEPT_BLOCK - 1;
+  expect(room(100000, true, true) == "", "room: no block");
+  heapBlock = tlsbudget::KEPT_BLOCK;
+  expect(room(24824, true, true, false, true) == "b" && looks == 1, "room: a gone client is dropped and not counted");
+
+  // A kept stream is held: however long the check takes, it is not closed as stalled, and then gets the newest state.
+  TcpPeer peer;
+  apiStop();
+  heapPeers.clear();
+  currentClimate = "{}";
+  connect(streams[0], peer);
+  passes(peer, 65536, 60);
+  peer.fromDongle.clear();
+  heapFree = 100000;
+  apiMakeRoom();
+  for (int i = 0; i < 4; i++) {
+    fake_ms += SSE_STALL_MS - 1;
+    apiHoldStreams();
+  }
+  currentClimate = "{\"a\":1}";
+  expect(got(peer).empty(), "hold: nothing is written");
+  fake_ms += SSE_STALL_MS + 1000;  // a last step that blocks, with no further hold behind it
+  passes(peer, 65536, 60);
+  expect(streams[0].used && got(peer) == eventOf("{\"a\":1}"), "hold: kept, then the newest state");
+  // A check that ends before apiLoop() has seen it.
+  peer.fromDongle.clear();
+  apiMakeRoom();
+  fake_ms += SSE_STALL_MS + 1000;
+  passes(peer, 65536, 1);
+  expect(streams[0].used, "hold: from the look on");
+  apiStop();
+}
+
+// A pass of loop() while a job runs: a check keeps the streams and writes nothing, an install and an upload reset them.
+static void testLoop() {
+  active = nullptr;
+  struct Job { bool flashing, installing, busy, kept, written; const char *what; };
+  for (const Job &j : {Job{false, false, false, true, true, "loop: without a job the stream is served"},
+                       Job{false, false, true, true, false, "loop: a check keeps the stream and writes nothing"},
+                       Job{false, true, true, false, false, "loop: an install resets the stream"},
+                       Job{true, false, false, false, false, "loop: an upload resets the stream"}}) {
+    TcpPeer peer;
+    peer.room = 65536;
+    apiStop();
+    currentClimate = "{}";
+    connect(streams[0], peer);
+    flashing = j.flashing;
+    installing = j.installing;
+    busy = j.busy;
+    fake_ms += SSE_POLL_MS;
+    apiLoop();
+    expect(streams[0].used == j.kept && peer.open == j.kept && peer.aborted == !j.kept &&
+               got(peer) == (j.written ? eventOf("{}") : std::string()),
+           j.what);
+    flashing = installing = busy = false;
+    apiStop();
+  }
+  // Held over a check of more than SSE_STALL_MS, then served.
+  TcpPeer peer;
+  peer.room = 65536;
+  connect(streams[0], peer);
+  busy = true;
+  for (int i = 0; i < 4; i++) {
+    fake_ms += SSE_STALL_MS - 1;
+    apiLoop();
+  }
+  busy = false;
+  fake_ms += SSE_POLL_MS;
+  apiLoop();
+  expect(streams[0].used && got(peer) == eventOf("{}"), "loop: kept through a long check, then the state");
+  apiStop();
+}
+
+// A new stream: the web server's handle is emptied, so that what the busy pass does with the server's client
+// (hal/esp8266/http_inl.h, serveBusy: flush, then stop) leaves the stream alone.
+static void testEvents() {
+  apiStop();
+  TcpPeer peer;
+  peer.room = 65536;
+  server.held.peer = &peer;
+  handleEvents();
+  expect(!server.held && streams[0].used && streams[0].client.peer == &peer, "events: the server lets go");
+  if (server.held.flush(500)) server.held.stop();
+  expect(peer.open && !peer.aborted && got(peer).compare(0, 17, "HTTP/1.1 200 OK\r\n") == 0,
+         "events: the stream outlives the server's client");
+  apiStop();
+  TcpPeer refused;
+  server.held.peer = &refused;
+  flashing = true;
+  handleEvents();
+  flashing = false;
+  expect(server.status == 503 && server.held.peer == &refused && !streams[0].used && !streams[1].used,
+         "events: refused during an update, the server answers");
+  server.held = hal::net::TcpClient();
+}
+
+// No fake telemetry (midea-props-design.md, Addendum 22): an unknown error code is null, a reading a module does not
+// have is left out, and so are the AUX readings of an old big status.
+static void testReadings() {
+  Named module;
+  module.pid = PROTO_MIDEA;
+  module.neutral.valid = true;
+  active = &module;
+  currentClimate = "{}";
+  auto in = [](const char *part) { return stateJson().s.find(part) != std::string::npos; };
+
+  expect(in("\"error_byte\":null"), "state: error code not known");
+  module.neutral.errorKnown = true;
+  expect(in("\"error_byte\":0,"), "state: error code 0 once read");
+  for (const char *key : {"t_inbound", "t_outbound", "t_discharge", "compressor_", "supply_volts", "outdoor_",
+                          "indoor_fan", "humidity", "defrost", "filter_alert", "target_humidity", "display", "follow_me"})
+    expect(!in((std::string("\"") + key).c_str()), "state: no reading, no key");
+  UnitReadings &r = module.sample;
+  r.coilIndoor = 28.5f;
+  r.coilOutdoor = -5.0f;
+  r.discharge = 39.0f;
+  r.compressorHz = 56;
+  r.compressorTargetHz = 0;
+  r.compressorAmps = 7;
+  r.supplyVolts = 251;
+  r.outdoorFanRpm = 824;
+  r.outdoorPowerW = 65535;
+  expect(in(",\"t_inbound\":28.5,\"t_outbound\":-5.0,\"t_discharge\":39.0,\"compressor_hz\":56,"
+            "\"compressor_target_hz\":0,\"compressor_amps\":7,\"supply_volts\":251,\"outdoor_fan_rpm\":824,"
+            "\"outdoor_power_w\":65535,"),
+         "state: the readings, half degrees kept");
+  r.indoorFanTargetRpm = 840;
+  r.indoorFanRpm = 832;
+  r.humidity = 47;
+  r.defrost = 0;
+  r.filterAlert = 1;
+  r.targetHumidity = 50;
+  r.display = 1;
+  r.followMe = 0;
+  expect(in(",\"indoor_fan_target_rpm\":840,\"indoor_fan_rpm\":832,\"humidity\":47,\"defrost\":false,"
+            "\"filter_alert\":true,\"target_humidity\":50,\"display\":true,\"follow_me\":false,"),
+         "state: indoor fan, humidity, defrost and the status fields");
+
+  module.pid = PROTO_AUX;
+  const uint32_t poll = cfg.poll_ms;
+  cfg.poll_ms = 7000;
+  state.big_valid = true;
+  state.big_ms = fake_ms - 21000;
+  expect(in("\"inverter\":") && in("\"t_inbound\":") && in("\"t_compressor\":") && in("\"defrost\":"),
+         "state: AUX readings three polls old");
+  state.big_ms = fake_ms - 21001;
+  expect(in("\"inverter\":null,\"ambient\":null,\"t_inbound\":null,\"t_outdoor\":null,\"t_outbound\":null,"
+            "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null,"),
+         "state: older ones are null");
+  expect(in("\"big_age_s\":21,") && !in("\"compressor_hz\":"), "state: the age stays");
+  cfg.poll_ms = poll;
+  active = nullptr;
 }
 
 // stateJson() with and without a module, AUX and another, with and without its status, in normal and safe mode.
@@ -204,6 +455,11 @@ static void dumpStates() {
   snprintf(cfg.hostname, sizeof(cfg.hostname), "a\"b");
   memset(&stats, 0x5A, sizeof(stats));
   currentClimate = longestClimate();
+  cfg.poll_ms = 7000;
+  state.big_ms = fake_ms;
+  module.sample.coilIndoor = -5.5f;
+  module.sample.compressorHz = 56;
+  module.sample.outdoorPowerW = 65535;
   for (int v = 0; v < 64; v++) {
     active = v & 1 ? nullptr : &module;
     module.pid = v & 2 ? PROTO_AUX : PROTO_HAIER;
@@ -224,6 +480,7 @@ static void dumpStates() {
     n.room = v & 8 ? NAN : 19.0f;
     n.outdoor = v & 2 ? NAN : -4.0f;
     n.error = 3;
+    n.errorKnown = v & 8;
     gBootMode = v & 32 ? BOOT_SAFE : BOOT_NORMAL;
     ignoredPins = v & 32 ? "" : "led_pin";
     puts(stateJson().c_str());
@@ -240,6 +497,8 @@ int main(int argc, char **argv) {
   state.setpoint = state.ambient = -100.5f;
   state.t_inbound = state.t_outdoor = state.t_outbound = state.t_compressor = -128;
   state.big_len = 25;
+  cfg.poll_ms = 7000;
+  state.big_ms = fake_ms;  // a fresh big status: every key of it is in the document
   memset(&stats, 0xFF, sizeof(stats));
   snprintf(cfg.hostname, sizeof(cfg.hostname), "%s", std::string(sizeof(cfg.hostname) - 1, 'h').c_str());
 
@@ -251,12 +510,17 @@ int main(int argc, char **argv) {
   expect(doc.s.find(climate) != std::string::npos, "state: the longest climate document is whole");
   expect(doc.s.size() > 2 && doc.s.compare(doc.s.size() - 2, 2, "}}") == 0, "state: ends with the statistics");
   expect(longestClimate().find("\"replaced_keys\":[\"target\",") != std::string::npos, "state: replaced_keys is in it");
+  expect(longestClimate().find(",86,87],") != std::string::npos, "state: every unit code is in it");
   if (argc > 1) {
     FILE *f = fopen(argv[1], "w");
     expect(f && fputs(doc.c_str(), f) >= 0 && !fclose(f), "state: written for the parser");
   }
 
   testStreams();
+  testMakeRoom();
+  testLoop();
+  testEvents();
+  testReadings();
   const String event = String("event: state\ndata: ") + String(longestClimate().c_str()) + "\n\n";
 
   printf("state: %u byte /api/state, %u byte event: %d checks, %d failed\n", static_cast<unsigned>(doc.length()),

@@ -4,6 +4,7 @@
 // Build and run: sh test/native/run.sh
 #include "api_core.h"
 #include "autoname.h"
+#include <cctype>
 #include <map>
 #include "acuart.h"
 #include "settings.h"
@@ -249,8 +250,16 @@ static void swapped_uart_ignores_stored_pins() {
 
 static void only_the_changed_part_restarts() {
   Config c = base(), n;
+  // With no update password ArduinoOTA asks for the web password, which takes a restart.
   SettingsResult r = apply(c, n, {{"web_user", "u"}, {"web_pass", "p"}});
-  expect(r.error.empty() && r.apply == 0 && !r.reboot, "web login restarts nothing");
+  expect(r.error.empty() && r.reboot, "web login without an update password: a restart");
+  Config own = c;
+  strcpy(own.ota_pass, "pw-ota");
+  r = apply(own, n, {{"web_user", "u"}, {"web_pass", "p"}});
+  expect(r.error.empty() && !r.reboot && r.apply == SET_APPLY_BRIDGE, "with one: the bridge drops its client");
+  own = n;
+  r = apply(own, n, {{"web_pass", "p2"}});
+  expect(r.error.empty() && !r.reboot && r.apply == SET_APPLY_BRIDGE, "the password alone too");
   expect(apply(c, n, {{"mqtt_port", "1884"}}).apply == SET_APPLY_MQTT, "MQTT only");
   expect(apply(c, n, {{"bridge_port", "4000"}}).apply == SET_APPLY_BRIDGE, "bridge only");
   expect(apply(c, n, {{"protocol", "AUX"}}).apply == SET_APPLY_UART, "protocol");
@@ -375,7 +384,9 @@ static const char *const FORM_FIELDS[] = {
     "wifi_ssid", "wifi_pass", "hostname", "static_ip", "ip", "gateway", "netmask", "dns", "ap_ssid", "ap_pass",
     "ap_always", "ntp_server", "time_zone", "web_user", "web_pass", "ota_pass", "uart_mode", "rx_pin", "tx_pin",
     "invert", "protocol", "haier_variant", "aux_enabled", "ping_reply", "poll_ms", "reply_timeout_ms",
-    "packet_timeout_ms", "display_inverted", "hlouver_off_value", "bridge_enabled", "bridge_port",
+    "packet_timeout_ms", "display_inverted", "hlouver_off_value",
+    "aux_auto_own",  // newer than that form
+    "bridge_enabled", "bridge_port",
     "bridge_pause_engine", "mqtt_enabled", "mqtt_host", "mqtt_port", "mqtt_user", "mqtt_pass", "mqtt_prefix",
     "mqtt_discovery", "mqtt_disc_prefix", "clean_enabled", "clean_weekday", "clean_hour", "clean_minute", "led_pin",
     "led_inverted", "button_pin"};
@@ -549,10 +560,10 @@ static void auto_name() {
   }
   // A compiled or typed name is the user's.
   Config own = base();
-  strcpy(own.hostname, "living-room-unit");
+  strcpy(own.hostname, "my-ac-unit");
   own.protocol = PROTO_AUX;
   own.proto_detected = 1;
-  expect(!autoNameApply(own) && !strcmp(own.hostname, "living-room-unit") && !own.mqtt_prefix[0], "own name kept");
+  expect(!autoNameApply(own) && !strcmp(own.hostname, "my-ac-unit") && !own.mqtt_prefix[0], "own name kept");
   Config foreign = own;
   strcpy(foreign.hostname, "midea-ABCDEF");  // another chip's
   expect(!autoNameApply(foreign), "another chip's name kept");
@@ -566,7 +577,78 @@ static void auto_name() {
   expect(!autoNameApply(undetected), "no protocol, no rename");
 }
 
+// "Unit holds its own temperature in AUTO", which the builds with telemetry have.
+static void aux_auto_setting() {
+  const Config c = base();
+  Config n;
+  const SettingsField *field = nullptr;
+  size_t at = 0;
+  for (size_t i = 0; i < SETTINGS_NFIELDS; i++)
+    if (!strcmp(SETTINGS_FIELDS[i].name, "aux_auto_own")) { field = &SETTINGS_FIELDS[i]; at = i; }
+  expect(field != nullptr, "auto: the field");
+  if (!field) return;
+  expect(has(settingsDescribeField(at), "\"group\":\"aux\"") && has(settingsDescribeField(at), "\"type\":\"bool\"") &&
+             has(settingsDescribeField(at), "\"label\":\"Unit holds its own temperature in AUTO\""),
+         "auto: described as a switch of the AUX section");
+  expect(auxAutoOwn(c) && has(settingsConfigDocument(c), "\"aux_auto_own\":1"), "auto: on by default");
+  for (const char *off : {"0", "off", "false", "no"}) {
+    const SettingsResult r = apply(c, n, {{"aux_auto_own", off}});
+    expect(r.error.empty() && !r.reboot && r.apply == 0 && !auxAutoOwn(n) &&
+               !memcmp(n.aux_auto_mark, AUX_AUTO_SEND, 3),
+           off);
+  }
+  Config want = c;
+  memcpy(want.aux_auto_mark, AUX_AUTO_SEND, 3);
+  expect(!memcmp(&n, &want, sizeof(n)) && has(settingsConfigDocument(n), "\"aux_auto_own\":0"),
+         "auto: off changes nothing else and is shown");
+  const Config off = n;
+  for (const char *on : {"1", "on", "true", "yes"}) {
+    const SettingsResult r = apply(off, n, {{"aux_auto_own", on}});
+    expect(r.error.empty() && !r.reboot && r.apply == 0 && !memcmp(&n, &c, sizeof(n)), on);
+  }
+  expect(!apply(c, n, {{"aux_auto_own", "2"}}).error.empty() && !apply(c, n, {{"aux_auto_own", ""}}).error.empty(),
+         "auto: another word is refused");
+  // A request that lacks the key leaves the stored value, the form's too: an older form cannot know the field.
+  for (const Config &before : {c, off})
+    for (bool form : {false, true}) {
+      const SettingsResult r = apply(before, n, {{"poll_ms", "4000"}}, form);
+      expect(r.error.empty() && auxAutoOwn(n) == auxAutoOwn(before), "auto: unsent stays");
+    }
+}
+
+// The web server takes a body of at most MSB_MAX_BODY bytes (lib/MsbWebServer): the longest
+// configuration, as the document that is restored and as the page's form, has to fit it.
+static void longest_settings_fit_a_request_body() {
+  const size_t MAX_BODY = 4096;  // MSB_MAX_BODY
+  Config c = base();
+  for (size_t i = 0; i < SETTINGS_NFIELDS; i++) {
+    const SettingsField &f = SETTINGS_FIELDS[i];
+    if (f.type != F_STR && f.type != F_PASS && f.type != F_TZ) continue;
+    char *text = reinterpret_cast<char *>(&c) + f.off;
+    memset(text, '"', f.size - 1);  // two bytes in JSON, three in a URL-encoded form
+    text[f.size - 1] = 0;
+  }
+  expect(settingsConfigDocument(c).size() <= MAX_BODY, "the longest configuration document fits a request body");
+  auto encoded = [](const std::string &s) {
+    size_t n = 0;
+    for (const char ch : s) n += isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == ' ' ? 1 : 3;
+    return n;
+  };
+  size_t body = 0;
+  Pairs p = page(c);
+  p.push_back({"protocol_was", "4"});
+  for (size_t i = 0; i < SETTINGS_NFIELDS; i++) {
+    const SettingsField &f = SETTINGS_FIELDS[i];
+    if (f.type == F_PASS) p.push_back({std::string(f.name) + "_clear", "1"});
+    // A password is never shown, so page() has none; a typed one is as long as the field.
+    if (f.type == F_PASS) change(p, f.name, std::string(f.size - 1, '"'));
+  }
+  for (const auto &x : p) body += encoded(x.first) + 1 + encoded(x.second) + 1;
+  expect(body <= MAX_BODY, "the longest form fits a request body");
+}
+
 int main(int argc, char **argv) {
+  longest_settings_fit_a_request_body();
   auto_name();
   if (argc > 1) write_description(argv[1]);
   if (argc > 2) {
@@ -599,6 +681,7 @@ int main(int argc, char **argv) {
   mqtt_names_follow();
   mqtt_wildcards_refused();
   self_clean_fields();
+  aux_auto_setting();
   raw_request();
   printf("%d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

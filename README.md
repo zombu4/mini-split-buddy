@@ -1,8 +1,9 @@
 # Mini Split Buddy
 
-Firmware (`minisplit-buddy`) for the ESP8266 WiFi dongle of a mini split air conditioner. It speaks the unit's UART
-protocol natively (AUX, Midea, Haier or TCL) and works on your own network without a cloud: a web UI, a versioned
-local API, MQTT with Home Assistant discovery, a raw 1:1 TCP bridge and two independent over-the-air update paths.
+Firmware (`minisplit-buddy`) for a DIY ESP8266 WiFi dongle with 4 MB of flash on a mini split air conditioner. It
+speaks the unit's UART protocol natively (AUX, Midea, Haier or TCL) and works on your own network without a cloud: a
+web UI, a versioned local API, MQTT with Home Assistant discovery, a raw 1:1 TCP bridge and two independent
+over-the-air update paths. It has been run on DIY dongles only, not on the dongles that air conditioner makers ship.
 
 It is source-available, not open source. Personal, non-commercial use only; see [License](#license).
 
@@ -31,6 +32,16 @@ A Midea unit that reports them in its capability reply also gets these settings;
 | Keep air off people | aims the louvers so the air does not blow straight at people; on / off, in cool, dry and fan only |
 | Ionizer | on / off |
 | Vertical and horizontal swing angle | 1, 25, 50, 75 or 100 %; the unit reports 0 when no angle is set, shown as "Default" |
+| Fresh air | untested; off, low, medium, high or boost |
+| Jet cool | untested; on / off |
+| Quiet outdoor unit | untested; on / off |
+| iECO | untested; on / off, not switched on in cool or heat unless the unit names that mode |
+| Gear | untested; power limit level: off, 75 or 50 on some units, off, 80, 60, 40, 20 or 1 on others |
+
+**Untested:** fresh air, jet cool, quiet outdoor unit, iECO and gear have not been tried on any unit. They were written
+from the protocol as others published it. A control appears only when the unit's capability reply announces the
+function and a read has named its value, and none is taken while the unit is off. The MRCOOL unit named below announces
+none of them.
 
 Tried on a MRCOOL unit (2026-12-27/28): the self clean start and its end, "Keep air off people" (the key
 `breeze_away`) on and off, the ionizer on and off, and both swing angles at 1, 25, 50, 75 and 100. The unit refuses an
@@ -74,6 +85,26 @@ Measured on a Della (AUX protocol) unit on 2026-12-26:
   `BB 00 06 80 00 00 02 00 21 01 1B 7E` returns a 35-byte status frame.
 - Frames sent at 8N1 got no reply.
 
+Measured on the same unit on 2026-12-29: in mode auto it acknowledged set frames for 21 °C and 20 °C and held 25 °C. The
+firmware therefore takes no set temperature for an AUX unit in auto (the page's controls are disabled
+there, and a command is refused) while **Unit holds its own temperature in AUTO** is on, in the AUX section of the
+settings page; it is on by default. For an AUX unit that takes a set temperature in auto, switch it off: the temperature
+is then sent as in any mode.
+
+## Unit codes (TCL and Haier smartAir2)
+
+The firmware shows code numbers that a TCL or a Haier smartAir2 unit sends, as `unit code N`: in a
+Readings row of the control page, as `unit_codes` in the state, and as a Home Assistant sensor named **Unit code**.
+**Untested:** neither protocol has been tried on a unit, and no nonzero smartAir2 report from a unit was found.
+
+- A code is not an error. What a TCL code means is not known, and the names published for the smartAir2 ones are not
+  confirmed on such a unit. `error` stays `null`, and there is no banner, alarm or problem sensor.
+- TCL: the codes are flags in the status, read as one author's reading of one version of the original Wi-Fi module's
+  firmware gives them. Recordings of a unit with no recorded fault show codes 42 and 49 for about 45 seconds in heat
+  mode. Codes 81 and 82 are in a byte that no accepted status length carries.
+- Haier smartAir2: the codes are those of the last alarm report the unit sent, which the dongle does not confirm. How
+  often a unit sends one, and whether it sends an empty one when a code goes away, is not known.
+
 Frame layout, checksum, field decoding and the command encoding are in `reference/AUX_SPEC.md`. That spec is
 taken from GrKoR's [esphome_aux_ac_component](https://github.com/GrKoR/esphome_aux_ac_component) and
 [AUX_HVAC_Protocol](https://github.com/GrKoR/AUX_HVAC_Protocol), with line citations.
@@ -82,6 +113,7 @@ taken from GrKoR's [esphome_aux_ac_component](https://github.com/GrKoR/esphome_a
 
 ```sh
 pip install platformio
+pip install --require-hashes -r tools/requirements.txt   # into the Python that runs PlatformIO
 pio run
 ```
 
@@ -102,20 +134,15 @@ opens its setup access point and the network is entered on the Settings page. `<
 hexadecimal digits. Once the protocol is known the host name follows it (see [Network](#network)). The default time
 zone is UTC (`UTC0`).
 
-The build writes `.pio/build/esp8266/firmware.bin` and `firmware.bin.gz`, the file for updating a dongle that
-runs 2.0.0 or later (see [Flash](#flash)). It targets a 1 MB flash layout
-(`eagle.flash.1m64.ld`) with flash mode DOUT; a 1 MB image boots on larger chips too. The version is `FW_VERSION` in `platformio.ini`; the
-build id in `GET /api/v1/info` is the git short hash of the source, with `-dirty` added for uncommitted changes
-(`tools/build_id.py`; without a git checkout it is the compile date and time).
+The build writes `.pio/build/esp8266_4m/firmware.bin` and `firmware.bin.gz` (see [Flash](#flash)). It targets a
+4 MB flash layout (`ld/eagle.flash.4m.vault.ld`) with flash mode DOUT and needs a flash chip of 4 MB. The version is
+`FW_VERSION` in `platformio.ini`; the build id in `GET /api/v1/info` is the git short hash of the source, with `-dirty`
+added for uncommitted changes (`tools/build_id.py`; without a git checkout it is the compile date and time).
 
-The settings are kept in two copies (flash `0xFB000`, where earlier versions keep them, and `0xFA000`). A save
-overwrites the older copy and reads it back, so a power loss during a save leaves the previous settings. `0xFA000` is
-in the filesystem area of the layout: the firmware has no filesystem and refuses a filesystem upload over the network.
-Do not run `pio run -t uploadfs`: over a cable it overwrites the second settings copy.
-
-**Downgrade to 1.0.2.** 1.0.2 reads only `0xFB000`. This version's first save leaves that sector as it was, so 1.0.2
-then starts with the settings from before the update. After a second save (or a factory reset) in this version, 1.0.2
-finds no record it can read there and starts with its defaults. On a later update, what 1.0.2 saved is taken over. This includes what 1.0.2 saves by itself: after it finds the AC wiring it stores its current settings, which after such a downgrade are its defaults. One exception: if what 1.0.2 left in `0xFB000` is identical to the record that was there when this version last wrote `0xFA000`, it counts as unchanged and the settings in `0xFA000` are used.
+The settings are kept in two copies (flash `0x3FB000` and `0x3EF000`). A save overwrites the older copy and reads it
+back, so a power loss during a save leaves the previous settings. `0x3EF000` is in the filesystem area of the layout:
+the firmware has no filesystem and refuses a filesystem upload over the network. Do not run `pio run -t uploadfs`:
+over a cable it overwrites a settings copy.
 
 Host-side tests (no hardware): `sh test/native/run.sh`. They need a C++17 compiler and run the protocol modules,
 detection, settings storage, the API documents, the self clean scheduler and the update image checks against stubs.
@@ -127,105 +154,41 @@ style rules, documents and pictures, in Chromium and, on macOS, in WebKit (needs
 
 ## Flash
 
-- **Converting a dongle that still has the vendor firmware:** if you may want that firmware back, save the whole flash
-  over a serial cable first: `esptool.py --port <port> read_flash 0 0x100000 backup.bin` (1 MB; `esptool.py --port
-  <port> flash_id` shows the chip's size, use that for a larger one). This firmware erases sector `0xFA000` at its
-  first save.
-- **Over the existing ESPHome firmware:** upload `firmware.bin` to its web OTA endpoint:
-  `curl -F "update=@.pio/build/esp8266/firmware.bin" http://<ip>/update`. Use the raw `.bin` for this first step.
-  Whether the bootloader already on the device can inflate gzip images depends on the core version it was built
-  with.
-- **From 1.0.2 to 2.0.0:** upload the raw `firmware.bin` on 1.0.2's **Update** page. 1.0.2 takes a raw image up to
-  the free space above itself less 4 KB; the 1.0.2 build measured at 398,608 bytes has 557,056 bytes for it.
-  - **Safer for this first step: ArduinoOTA**, which 1.0.2 has on port 8266:
-    `espota.py -i <ip> -p 8266 -f firmware.bin` (add `-a <password>` if an OTA password is set). ArduinoOTA checks
-    the MD5 of what it stored before it installs it; 1.0.2's web page checks no CRC or MD5.
-  - **Keep the power on through the first gzip update after this step** (one time). 1.0.2 was built with flash mode
-    QIO, and the update to 2.0.0 keeps the chip's mode in the image header. A gzip image carries DOUT, so the first
-    one makes the bootloader rewrite flash sector 0, the sector it starts from itself (it skips that sector when
-    nothing in it changed, core `eboot.c`, `copy_raw`). Power lost while that sector is erased leaves a dongle that
-    only a serial cable can flash.
-- **Later updates, from 2.0.0 on:** use `firmware.bin.gz`. The raw image of this firmware is larger than the free
-  space above the running one.
+- **A new dongle** (a DIY ESP8266 board, whatever firmware is on it): flash it over a serial cable; the chip must be
+  4 MB. If you may want its firmware back, save the whole flash first: `esptool.py --port <port> read_flash 0 0x400000 backup.bin`
+  (`esptool.py --port <port> flash_id` shows the chip's size). Then
+  `pio run -e esp8266_4m -t upload --upload-port <serial port>`.
+- **Updates** of a dongle that runs this firmware use the signed release file `minisplit-buddy-4m.bin.gz`:
   - web UI, page **Update**
-  - `curl -F "firmware=@firmware.bin.gz" http://<ip>/update`
-  - ArduinoOTA on port 8266: `espota.py -i <ip> -p 8266 -f firmware.bin.gz` (add `-a <password>` if an OTA password
-    is set). `espota.py` is in the `tools` folder of the Arduino core package.
-  - PlatformIO's upload over the network sends the raw `firmware.bin`, which does not fit beside a running 2.0.0.
-    Use PlatformIO's upload only over a serial cable.
+  - `curl -F "firmware=@minisplit-buddy-4m.bin.gz" http://<ip>/update`
+  - ArduinoOTA on port 8266: `espota.py -i <ip> -p 8266 -f minisplit-buddy-4m.bin.gz` (add `-a <password>` if an update
+    (OTA) password is set, or `-a <web password>` if none is set and a web login is; without both ArduinoOTA is open).
+    `espota.py` is in the `tools` folder of the Arduino core package.
+  - PlatformIO's upload over the network sends the raw `firmware.bin`, which is refused as unsigned. Use PlatformIO's
+    upload only over a serial cable.
 
-  The dongle checks an upload before the bootloader is told to install it: the header (an ESP8266 image that fits the
-  flash chip), the length and a CRC. A raw image carries its CRC from the Arduino core's build; a gzip image must be
-  one written by this project's build (`tools/gzip_fw.py`), and it must unpack to less than the flash below the
-  stored upload. A gzip file made with another tool is refused.
+  The dongle checks an upload before the bootloader is told to install it: the release signature (see
+  [Online updates and signed files](#online-updates-and-signed-files)), the header (an ESP8266 image that fits the
+  flash chip), the length and a CRC. A gzip image must be one written by this project's build (`tools/gzip_fw.py`),
+  and it must unpack to less than the flash below the stored upload. A gzip file made with another tool is refused.
 
 Do not power off the device during an update or during the reboot that follows: the bootloader copies the new
 image into place during that reboot. This holds for every update: power lost at any point of that copy can leave a
 dongle that only a serial cable can flash.
 
-### Dongles with 4 MB of flash: the 4 MB build
+### Flash layout and settings
 
-The regular build uses the first 1 MB of any chip. A dongle whose `flash_size` in `GET /api/v1/info` is `4194304` can
-move to the 4 MB build, which has the same features and far more room for updates. It takes two uploads, because the
-settings and the radio calibration data have to be put where a change of layout cannot lose them.
+The firmware uses 4 MB of flash: `flash_size` in `GET /api/v1/info` is `4194304` and `flash_layout` is `"4m"`.
 
-| Build | Command | File to upload | Release asset |
-|---|---|---|---|
-| regular, 1 MB layout | `pio run` | `.pio/build/esp8266/firmware.bin.gz` | `minisplit-buddy-1m.bin.gz` (and `.bin`) |
-| transition, 1 MB layout | `pio run -e transition` | `.pio/build/transition/firmware.bin.gz` | `minisplit-buddy-transition.bin.gz` |
-| 4 MB layout | `pio run -e esp8266_4m` | `.pio/build/esp8266_4m/firmware.bin.gz` | `minisplit-buddy-4m.bin.gz` |
+**Never upload the 4 MB build to 1.0.2 or to other firmware, and do not flash it over a cable onto a chip smaller than
+4 MB.**
 
-**Never upload the 4 MB build to anything but the transition firmware or the 4 MB build.** The regular firmware of
-this version refuses its `.bin.gz`; do not give its raw `.bin` to 1.0.2 or to other firmware, and do not flash it over
-a cable onto a chip smaller than 4 MB.
+**A dongle still on the 1 MB layout.** Releases from 2.4.1 on carry no 1 MB and no transition file; flash such a dongle,
+if its chip is 4 MB, over a serial cable. Without an erase the 4 MB build reads the settings it had. Without a cable, a
+4 MB chip can still be moved by the transition file and then the 4 MB file of release v2.1.0, by the steps of that
+release's README; from 2.1.0 the dongle updates as usual.
 
-1. The dongle has to run the regular 2.x firmware and have its settings saved (save the Settings page once if they
-   never were). If you want a backup of them that holds the passwords, set a web login now.
-2. Upload the transition `.bin.gz` on the **Update** page. It does not control the indoor unit and does not use MQTT;
-   the unit keeps running on its own. It joins the network with the stored settings, or opens the fallback access
-   point.
-3. Open `http://<dongle>/`. **Settings vault** must read `verified`: the settings and the four flash sectors of the
-   ESP8266 SDK have been written above 1 MB and read back. Anything else keeps the 4 MB file refused:
-   - `none`: there are no stored settings. Upload the regular `.bin.gz`, save the Settings page once, start again.
-   - `failed` or `unsupported`: this dongle cannot be moved. Upload the regular `.bin.gz` again.
-   - `unreadable`: the vault is damaged with no stored settings to write it from, or was written by a newer version.
-     It is left as it is. Upload the regular `.bin.gz`; if the vault is damaged, save the settings there and start
-     again, otherwise use the newer version's transition firmware.
-   - `choose`: see **Moving again** below.
-   - `unchecked`: the transition firmware runs in safe mode after crashes and has checked and written nothing. Press
-     **Restart and check again**.
-
-   **Download the settings** saves a copy of them. The file holds the passwords only if a web login is set; without one
-   they are left blank in it.
-4. Upload the 4 MB `.bin.gz` on the same page and keep the power on. Until the vault is verified the transition
-   firmware refuses it.
-5. The dongle comes back with the settings the page named. `GET /api/v1/info` shows `"flash_layout":"4m"` and
-   `"vault":"verified"`.
-
-**Moving again** (after going back to the regular firmware). The transition firmware always runs with the settings of
-the 1 MB layout, so that it is on the network the regular firmware was on. Where the 4 MB build had saved others, the
-page names the Wi-Fi network and device name of both and offers the other ones for download:
-
-- The 1 MB settings were not saved since: the 4 MB build starts with the settings it had saved, not with those in use
-  in the transition firmware.
-- Both were saved since (the regular firmware also saves by itself, for instance after a weekly self clean): the vault
-  reads `choose`, and you pick the settings the 4 MB build starts with. The same happens if the vault was lost and the
-  4 MB copies hold other settings than the 1 MB ones.
-- After a factory reset in the 4 MB build there is nothing to choose: settings saved afterwards in the regular firmware
-  are taken. What the 4 MB build saves by itself after the reset (the detected protocol and the name it gives, the self
-  clean's dates) does not count. Settings you save there do, and then the rules above apply again.
-
-After a rollback, go back to the 4 MB build only through the transition firmware. A 4 MB image put on over a serial
-cable without erasing the flash asks nothing: if the regular firmware saved changed settings after the rollback, the
-4 MB build takes those over the ones in the vault; if it saved none, it takes the ones the 4 MB build saved last.
-
-**Going back.** Upload the regular `firmware.bin.gz`: the transition firmware always takes it, and so does the 4 MB
-build. The regular firmware reads the settings from where it had them before the move, so it starts with the settings
-of that time, not with changes made in the 4 MB build (after a factory reset there, with defaults). The vault still
-holds the newer ones for a later move (above). Going back from the 4 MB build makes the bootloader copy from above
-1 MB while it rewrites the first sector; a reset during that copy may leave a dongle that needs a serial cable.
-
-**How the 4 MB build treats the settings.** It keeps them in two copies (`0x3FB000`, `0x3EF000`) and writes every
+**How the firmware treats the settings.** It keeps them in two copies (`0x3FB000`, `0x3EF000`) and writes every
 save into the vault (`0x3F6000`, `0x3F7000`) as well. If the vault cannot be brought up to date, a firmware upload is
 refused; `POST /update?vault=skip` uploads all the same. If no copy can be read and the vault is damaged or was written
 by a newer version, the dongle does not run on defaults: it opens its access point with the web pages and updates
@@ -234,6 +197,79 @@ chip that is not 4 MB it writes no settings at all.
 `pio run -t uploadfs` must not be used here either: it overwrites a settings copy.
 
 Over a serial cable, back up the whole chip first: `esptool.py --port <port> read_flash 0 0x400000 backup.bin`.
+
+### Online updates and signed files
+
+The firmware (2.4.0 on) can update itself from this repository's GitHub releases, and
+it installs only files that carry a release signature: on the **Update** page, over ArduinoOTA and from GitHub. An
+unsigned or raw image is refused, and so is a release older than the running one. For files you upload yourself (the Update page and ArduinoOTA) the refusals can
+be switched off at the dongle (below); a download from GitHub always has to be a signed release newer than the running
+one.
+
+- **Check for updates** on the **Update** page asks GitHub for the newest release. It reports only; it never installs.
+  **Check once a day** does the same by itself. It is off unless switched on.
+- **Open the page by address or name.** Every change, not only an update, is taken only from a page opened by the
+  dongle's IP address or `name.local`, not through another DNS name such as a router's `name.lan` or a proxy's. With a
+  stored host name that holds a dot, only the IP address works.
+- **There is no rollback.** An installed update replaces the running firmware. After three crashes in a row the
+  dongle starts in safe mode without the AC link, MQTT and bridge, but safe mode starts the same network and web code:
+  a release that faults there can only be replaced over a serial cable.
+- **Without a web login** any device on your network can install a newer signed release, upload a signed file (a signed
+  test build too) and ask for the signature check to be switched off (below). Set a web login to prevent this.
+- **Install** downloads the file and verifies it before anything is switched over. It needs a release newer than the
+  running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
+  uploads wait; the factory-reset button still works.
+- **Offer pre-releases** (off unless switched on) includes versions such as `2.4.1-rc1`. A dongle on a pre-release
+  with the switch off stays on it until a newer full release appears.
+- **What is verified:** the signature of the file, its board, and its version. The connection to GitHub is encrypted,
+  but the server's certificate is not checked: what GitHub or anyone in between reports as the newest version is not
+  trusted until the file's signature has been verified.
+- **Testing:** a test build (a version such as `2.4.1-neverkeeps`) is taken only by hand, on
+  `/update?testbuild=1`.
+
+**Installing something else: switching the signature check off.** The dongle is yours. **Require signed firmware** is
+on by default; with it off, the Update page and ArduinoOTA also take unsigned files and older versions, and the page
+says "Signature checking is off". The online install is not affected: the server's certificate is not checked, so the
+signature is what tells a download from GitHub apart from one that someone on the way made. Switching it off takes a
+power cycle at the unit. Without a web login a device on your network can keep a request waiting, so that any power cut
+counts as that power cycle, and can then switch the check off and install unsigned firmware. Set a web login to
+prevent this. The steps:
+
+1. On the **Update** page press **Switch signature checking off**.
+2. Within 10 minutes, pull the dongle's plug and put it back. A restart from the page, a crash or a reset does not
+   count and drops the request.
+3. Within 10 minutes after that, press **Confirm: checking off** on the Update page.
+
+While a request is pending, and while the check is off, every page says so, a page already open within half a minute.
+Asking again while a request is pending changes nothing. A restart drops it, so if you did
+not make it, restart the dongle from the Control or Settings page and set or change the web password: until that restart
+or the next power cycle the request stands.
+
+**Require signed firmware** on the same page switches it on again at once, and so does a factory reset. A serial cable
+works whatever the setting is. With the check off, a file still has to be a firmware for this chip that fits:
+
+- a raw image (`.bin`) with a valid ESP8266 image header for a flash chip no larger than this one. An image with the
+  Arduino core's length and CRC has to match them; one without has to hold all the segments its header names;
+- a plain `.bin.gz` of any project (one gzip member), if it unpacks to such a header. It is built for DOUT flash
+  mode, or for the mode the dongle runs in, because the mode inside a gzip file cannot be changed. Before anything is
+  installed the dongle unpacks all of it and refuses it unless the result has the CRC32 and length the file ends with;
+  the Update page, in a browser that can unpack gzip, checks the same before sending it;
+- a `.bin.gz` of this repository's build, checked as before.
+
+Other firmware does not roll back by itself: if it does not start or cannot be reached, only the serial cable recovers
+the dongle. The Update page asks before it installs a file that is not Mini Split Buddy firmware.
+
+**Keys and releases** (for the copyright holders). `python3 tools/make_release_keys.py <release key> <backup key>`
+makes the release key and the offline backup key, written outside the repository and encrypted with the passphrase
+typed at the prompt (any length; Enter alone writes the key unencrypted, protected only by where it is kept), and puts the public keys into `src/release_key.h`; commit that file. Until then the environment `esp8266_4m` does not
+build, because the file holds test keys; `esp8266_4m_testkeys` builds with them, for tests only. A release is
+built, then signed with `python3 tools/sign_release.py --version <x.y.z> --key <release key> --out <directory>
+--archives <directory of the source archives> --notes <release notes>`. It writes every asset of the release: the
+signed file, `licenses.zip`, copies of the source archives, and `SHA256SUMS.txt`. Publish them under the tag `v<x.y.z>`, as a pre-release for `-rcN`. It takes only the release key; test
+builds are signed with it too, and the host tests use test keys.
+
+Keep the backup key off the working machine. It signs nothing: the tool takes it only with `--release-key-lost`. Losing
+both private keys means that later files can only be installed over a serial cable.
 
 ## Network
 
@@ -264,10 +300,15 @@ Over a serial cable, back up the whole chip first: `esptool.py --port <port> rea
 
 ## Recovery
 
+**Checked by host tests only:** what the firmware does after a broken-off download or upload, with too little memory
+during an install, after power is lost during a save, and after repeated crashes (safe mode, the compiled default
+settings). These failure and fallback paths are checked against stubs on a computer, not on a dongle.
+
 - **Safe mode:**
   - It counts consecutive crash resets (watchdog, exception) in RTC memory.
-  - After 3 in a row it boots into safe mode: WiFi, web UI, settings, update and ArduinoOTA only. The AC link,
-    bridge and MQTT stay off.
+  - After 3 in a row it boots into safe mode: WiFi, web UI, settings, update and ArduinoOTA only. The
+    AC link, bridge and MQTT stay off. ArduinoOTA asks for its password there too; without a web login and without an
+    update password it is open.
   - After 6 in a row it uses the compiled default settings. The stored ones stay in flash: the settings page shows and
     changes those, behind their own web login.
   - A forgotten login in that state: the control page has **Reset all settings** (and the page left after cancelling
@@ -278,9 +319,9 @@ Over a serial cable, back up the whole chip first: `esptool.py --port <port> rea
   - The counter clears after 60 s of uptime. Power-on resets it; deliberate reboots leave it unchanged.
   - The web UI also has **Restart in safe mode**.
 - **WiFi cannot be joined:** use the fallback access point (above).
-- **Factory reset:** use the web UI button, or hold the button GPIO (if configured) for 10 s. On a 4 MB dongle it
-  also removes the copies of the settings that the 4 MB layout left above 1 MB (below). "Done" is shown only if every
-  one of them was written or erased.
+- **Factory reset:** use the web UI button, or hold the button GPIO (if configured) for 10 s. It also removes the copies
+  of the settings that the 1 MB layout left (flash `0xFA000`, `0xFB000`). "Done" is shown only if every copy was written
+  or erased.
 - **No network access to the dongle at all:** flash it over a serial cable
   (`pio run -t upload --upload-port <serial port>`).
 
@@ -303,14 +344,17 @@ bridge. **Settings > Board pins** changes the pin and polarity or turns it off.
 
 Example: `curl -d mode=cool -d target=24 -d fan=auto http://<ip>/api/v1/command`
 
-A `POST` that carries an `Origin` header differing from its `Host` header is refused with 403, so that a page of
-another site cannot send commands through a browser on your network.
+A `POST` is refused with 403 when its `Origin` differs from its `Host`, or when `Host` is not the dongle's IP address,
+`name` or `name.local`; so a page of another site cannot send commands through a browser on your network, also not with
+a DNS name re-pointed at the dongle. With a web login set, a client of the [raw TCP bridge](#raw-tcp-bridge) logs in
+too, and ArduinoOTA asks for the update password or, without one, the web password.
 
 The full list with requests and responses is in [docs/api.md](docs/api.md). Without a web user set, the web UI and API
 ask for no login.
 
 The pages are the files of `web/`. The build gzips them into the firmware (`tools/web_embed.py`) and stops if they
-take more than 32 KB; they load nothing from the internet.
+take more than 36 KB; they load nothing
+from the internet.
 
 ## Time zone
 
@@ -344,7 +388,8 @@ unit that was on is set back to what it was doing when the clean has ended (see 
   left to it.
 - **A running unit** (AUX, Midea) is cleaned too, and set back afterwards:
   - The dongle notes the settings. Midea: mode, set point, fan, swing, preset, ionizer, Fahrenheit display, "Keep air
-    off people" and swing angles. AUX: mode, set point, fan, turbo, quiet, sleep, health, mildew, display, Fahrenheit
+    off people", swing angles and, where the unit has them, fresh air, jet cool, quiet outdoor unit, iECO and gear
+    (untested). AUX: mode, set point, fan, turbo, quiet, sleep, health, mildew, display, Fahrenheit
     display, louvers and power limit.
   - Midea takes the start while on and switches itself off. An AUX unit is switched off first, and the start follows
     20 s later, when the lid has closed. Home Assistant and openHAB show the unit as off.
@@ -425,7 +470,33 @@ that lasts until a unit is heard (see [Protocol detection](#protocol-detection))
 buffer. Bytes that cannot be passed on (a full buffer, a sweep, a receive-only wiring) are counted on the status
 page.
 
+Without a web login the bridge is open to every device on your network. With one, a client first sends the line
+`AUTH <user>:<password>`, ended by a line feed (a carriage return before it is allowed); the password crosses the network
+in clear text, as with the web pages' login. The dongle answers `OK` and passes bytes from then on. A wrong line is
+answered with `ERR auth` at its line feed, a line without one after 10 seconds, and the connection is closed; for 2
+seconds behind that every client is answered `ERR busy`. Before the `OK` nothing passes in either direction and the
+module keeps working.
+
+Before a firmware update is written (web upload, online install, ArduinoOTA) the dongle gives the bridge client's memory
+to the update: what the client has sent goes to the unit until the client is quiet for 300 ms (at most 1 s), the client
+gets `ERR update`, and the connection is closed. A client that sends without such a gap, or that had sent only part of a
+frame, leaves a cut frame on the line, as its own disconnect does. A check for updates leaves the client connected,
+and the live pages too, unless memory is short.
+
 ## Release notes
+
+### 2.4
+
+- **RTL8720CF dongles are no longer supported:** releases from 2.4.1 on carry no file for them.
+- **1 MB dongles and the transition firmware are no longer supported.** A 1 MB dongle refuses the 4 MB file ("not a
+  gzip image written by the build"); that is expected.
+- **Address the dongle by its IP address or `name.local`.** Every `POST` under another name is refused with 403: scripts,
+  Home Assistant and openHAB rules that use a router's `name.lan`, a DDNS name or a proxy's name need the IP address or
+  `name.local`.
+- **With a web login set, the TCP bridge asks for it:** a bridge client sends `AUTH <user>:<password>` first (see
+  [Raw TCP bridge](#raw-tcp-bridge)).
+- **ArduinoOTA asks for the web password** when a web login is set and no update password is: `espota.py` needs
+  `-a <web password>`.
 
 ### 2.0.0
 
@@ -443,9 +514,9 @@ page.
   Automations that read the old keys need the new ones. As command names `powlim`, `powlim_value`, `vlouver` and
   `hswing` (now `horizontal_swing`) are still accepted with an AUX unit.
 - **Rolling back:** once this version has saved settings, an older firmware does not get them: it starts with the
-  settings from before the update or with its own defaults (details under **Downgrade to 1.0.2** above).
-- **Do not run `pio run -t uploadfs`**: it overwrites the second settings copy.
-- **Updates from this version on use `firmware.bin.gz`** (details under **Flash** above).
+  settings from before the update or with its own defaults.
+- **Do not run `pio run -t uploadfs`**: it overwrites a settings copy.
+- **Updates from this version on use a `.bin.gz`** (details under **Flash** above).
 - **MQTT discovery entity changes:**
   - The device's manufacturer is `Mini Split Buddy`; its model names the active protocol.
   - The climate entity reads the `climate` object of the state and offers only the modes, fan speeds, swing values and
@@ -463,44 +534,66 @@ page.
 
 ## Releases
 
-A binary release is a `firmware.bin` or `firmware.bin.gz` handed out by the copyright holders or an authorized
-distributor, under the asset names of the table in [Flash](#dongles-with-4-mb-of-flash-the-4-mb-build). The image contains libraries under the LGPL 2.1, so whoever publishes a release does the following
-(section 6 of [the license text](licenses/LGPL-2.1.txt), the way of its item a):
+A binary release is one or more firmware files handed out by the copyright holders or an authorized distributor,
+such as `minisplit-buddy-4m.bin.gz`. The images contain
+libraries under the LGPL 2.1, so whoever
+publishes a release does the following (section 6 of [the license text](licenses/LGPL-2.1.txt), the way of its item a).
 
-- Build the image without `src/secrets.h`: the values in that file, the WiFi password among them, are compiled into the
-  image.
-- Say in the release notes: "This firmware uses the ESP8266 Arduino core and EspSoftwareSerial. Both are covered by the
-  GNU Lesser General Public License 2.1; a copy is attached."
-- Attach to the same release, next to the image:
-  - `LICENSE`, `THIRD-PARTY.md` and the `licenses/` folder, which holds the LGPL 2.1 text;
-  - the source of the linked LGPL libraries as installed for the build: the PlatformIO package
-    `framework-arduinoespressif8266` 3.30102.0, which holds the ESP8266 Arduino core 3.1.2 and SoftwareSerial
-    (EspSoftwareSerial 8.0.1);
-  - this project's source at the release's tag, and the PubSubClient 2.8 source that the build used, so that the image
-    can be linked again with a changed library.
+The LGPL parts of each image, and where their source is:
 
-The archives are made by hand after the build, from the project folder; publishing is not automated:
+| Image | LGPL part | Source: package and version, as `platformio.ini` pins them | Upstream |
+|---|---|---|---|
+| ESP8266 | ESP8266 Arduino core 3.1.2 and its libraries `ESP8266WiFi`, `ESP8266mDNS`, `ArduinoOTA`, `Ticker` | `framework-arduinoespressif8266` 3.30102.0 (`platform_packages`) | <https://github.com/esp8266/Arduino> |
+| ESP8266 | `ESP8266WebServer`, a changed copy of the core's library | `lib/MsbWebServer` of this project, in `minisplit-buddy-source.tar.gz` | <https://github.com/esp8266/Arduino> |
+| ESP8266 | SoftwareSerial (EspSoftwareSerial 8.0.1) | in the same package | <https://github.com/plerup/espsoftwareserial> |
+
+PubSubClient 2.8 (MIT, <https://github.com/knolleary/pubsubclient>) is in every image; its
+source is attached too, so that an image can be linked again. [THIRD-PARTY.md](THIRD-PARTY.md) lists every other part.
+
+- Build the images without `src/secrets.h`: the values in that file, the WiFi password among them, are compiled into an
+  ESP8266 image.
+- Say in the release notes: "This firmware uses the ESP8266 Arduino core and EspSoftwareSerial. Parts of them are
+  covered by the GNU Lesser General Public License 2.1; a copy is attached."
+- Publish every version as a pre-release first. Mark that same release as the latest only after its ESP8266 file has
+  booted on both ESP8266 test dongles.
+- Attach to the same release, next to the images:
+
+| Asset | What it holds |
+|---|---|
+| `licenses.zip` | `LICENSE`, `THIRD-PARTY.md` and `licenses/`, with the LGPL 2.1 text; written by `tools/sign_release.py` |
+| `SHA256SUMS.txt` | written by `tools/sign_release.py` |
+| `minisplit-buddy-source.tar.gz` | this project's source at the release's tag |
+| `framework-arduinoespressif8266-3.30102.0.tar.gz` | ESP8266 core and SoftwareSerial |
+| `PubSubClient-2.8.tar.gz` | the MQTT client |
+
+`tools/sign_release.py` writes the first two and copies the archives beside the signed file. The source archives are made by hand after the build, from the project folder, into the directory given
+to `--archives`; archives to be attached to a release by hand are checked first with
+`python3 tools/sign_release.py --check-archives <directory>`,
+which writes nothing. Publishing is not automated. The commands are those of the `tar` of macOS; the options keep your user name out of the archives (GNU tar:
+`--owner=0 --group=0 --numeric-owner`):
 
 ```sh
 grep '"version"' ~/.platformio/packages/framework-arduinoespressif8266/package.json
-tar -czf framework-arduinoespressif8266-3.30102.0.tar.gz -C ~/.platformio/packages framework-arduinoespressif8266
-tar -czf PubSubClient-2.8.tar.gz -C .pio/libdeps/esp8266 PubSubClient
+pack() { COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root --exclude .git --exclude __pycache__ "$@"; }
+pack -czf framework-arduinoespressif8266-3.30102.0.tar.gz -C ~/.platformio/packages framework-arduinoespressif8266
+pack -czf PubSubClient-2.8.tar.gz -C .pio/libdeps/esp8266_4m PubSubClient
 git archive --format=tar.gz --prefix=minisplit-buddy/ -o minisplit-buddy-source.tar.gz <release tag>
-tar -czf licenses.tar.gz LICENSE THIRD-PARTY.md licenses
 ```
 
-`~/.platformio` is PlatformIO's default folder. `platformio.ini` pins the platform to `espressif8266@4.2.1` and, with
-`platform_packages`, the framework package to 3.30102.0. The first command shows the version installed in that folder.
-Before you make the archives, check that it shows 3.30102.0; if it shows another version, do not archive that folder.
+`~/.platformio` is PlatformIO's default folder. The first command shows the version installed there. Before you make the
+archives, check that it shows 3.30102.0; if it shows another version, do not archive that folder.
 
-The firmware itself shows a notice naming these libraries and their license, on the update page and in
+The ESP8266 firmware itself shows a notice naming its libraries and their license, on the update page and in
 `/api/v1/info` (`library_notice`).
 
-To link the image again with a changed library, unpack the three source archives:
-`minisplit-buddy-source.tar.gz` (this project), `framework-arduinoespressif8266-3.30102.0.tar.gz` (the Arduino core
-and SoftwareSerial) and `PubSubClient-2.8.tar.gz` (the MQTT client). Change the framework package in
-`~/.platformio/packages/` and run `pio run` in the project folder. What a recipient may do with the result is in
-[LICENSE](LICENSE), term 6.
+To link an image again with a changed library, unpack `minisplit-buddy-source.tar.gz` (this project) and the archives
+of the libraries for that image. Put a changed `framework-arduinoespressif8266` in
+`~/.platformio/packages/` and run `pio run -e <environment>` in
+the project folder, here `esp8266_4m`. The build needs the packages of
+`tools/requirements.txt` in the Python that runs PlatformIO (`pip install --require-hashes -r tools/requirements.txt`,
+again after PlatformIO is reinstalled). A dongle takes an image you built
+yourself over a serial cable, or on the Update page with the signature check switched off (above). What a recipient may
+do with the result is in [LICENSE](LICENSE), term 6.
 
 ## Layout
 
@@ -527,17 +620,25 @@ src/mqtt.*        MQTT and Home Assistant discovery
 src/web.*         web UI and the other JSON endpoints
 src/imagecheck.h  checks of an uploaded firmware image
 src/upload.h      what decides whether an uploaded file is installed (web and ArduinoOTA)
-src/boot.*        the stored settings at boot and at a factory reset (regular and 4 MB builds)
-src/vault.*       copy of the settings and SDK sectors above 1 MB (transition and 4 MB builds)
+src/relsig.h      release versions and the signature a release file carries
+src/release_key.h the public keys those signatures are checked with
+src/online.*      update check and download from the GitHub releases
+src/onlineprefs.* the two switches of the online update
+third_party/      BearSSL, for the host tests
+lib/              changed copy of the web server library (LGPL 2.1 or later, not under LICENSE)
+src/boot.*        the stored settings at boot and at a factory reset
+src/vault.*       copy of the settings above 1 MB
 src/flashwide.h   flash access above the size the running image's header names
-src/transition/*  the transition firmware
-ld/               linker script of the 4 MB build
+ld/               linker script
 src/version.h     compiled-in copyright and library notice strings
 web/              the web pages (HTML, CSS, JavaScript); the build packs only their code and licence comment
 reference/        the extracted AUX protocol spec (AUX_SPEC.md), citing the upstream sources by git blob
 docs/             API and openHAB documentation
 test/native/      host-side tests
-tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py (writes firmware.bin.gz)
+tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py (writes firmware.bin.gz),
+                  make_release_keys.py and sign_release.py (keys and signed release files), release_key_guard.py
+                  (no release build with test keys), web_online.py (the update page's signed-update parts),
+                  requirements.txt (Python packages of the build and the tests)
 hardware/case/    printable case
 ```
 

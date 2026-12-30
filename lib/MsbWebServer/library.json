@@ -1,0 +1,8 @@
+{
+  "name": "MsbWebServer",
+  "version": "3.30102.0+msb.1",
+  "description": "ESP8266WebServer of framework-arduinoespressif8266 3.30102.0 with a bounded request parser",
+  "license": "LGPL-2.1-or-later",
+  "frameworks": "arduino",
+  "platforms": "espressif8266"
+}

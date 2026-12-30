@@ -1,8 +1,8 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Host-side test of the 4 MB build's settings: config.cpp and vault.cpp with MSB_LAYOUT_4M.
-// Use: test_layout4m <flash image written by test_transition> <out: flash after saves here>
+// Host-side test of the settings on the flash of a dongle moved from the 1 MB layout: config.cpp and vault.cpp.
+// Use: test_layout4m <flash image written by the transition suite of release v2.1.0> <out: flash after saves here>
 //                    <out: flash after a factory reset and the firmware's own saves> <out: and a save of the user>
-//      test_layout4m --chosen <flash image of test_transition --back> <network the chosen settings name>
+//      test_layout4m --chosen <flash image of that suite's --back> <network the chosen settings name>
 // The boot is main.cpp's: bootSettings() of boot.cpp.
 #include "acaux.h"
 #include "acuart.h"
@@ -16,9 +16,28 @@
 #include "proto/registry.h"
 #include "vault_test.h"
 #include <ESP8266WiFi.h>
+#include <umm_malloc/umm_heap_select.h>
+#include <cstdlib>
+#include <new>
+
+// The frame log's allocation (acaux.cpp): the one array of its size, and the heap selected for it.
+static int logAllocations = 0;
+static bool logInIram = false;
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept {
+  if (size == AUX_LOG_ENTRIES * sizeof(AuxLogEntry)) {
+    logAllocations++;
+    logInIram = fakeIramSelected > 0;
+  }
+  return std::malloc(size);
+}
+void operator delete[](void *block) noexcept { std::free(block); }
+void operator delete[](void *block, std::size_t) noexcept { std::free(block); }
 
 uint32_t fake_ms = 1000;
 EspStub ESP;
+void diagFeed() {}
+bool flashWriteActive() { return false; }  // no update runs here (web.h)
+void delay(uint32_t ms) { fake_ms += ms; }
 WiFiStub WiFi;
 
 // ---- stubs: the UART, as a byte queue from the unit.
@@ -138,10 +157,18 @@ int main(int argc, char **argv) {
     return fails ? 1 : 0;
   }
   if (argc != 5) return 2;
-  protoRegister(mideaProtocol());  // as main.cpp does; detection passes over the ones not registered
-  protoRegister(auxProtocol());
-  protoRegister(haierProtocol());
-  protoRegister(tclProtocol());
+  auxLogBegin();
+  expect(logAllocations == 1 && logInIram && !fakeIramSelected, "the frame log is in the second heap, deselected after");
+  const uint8_t frame[3] = {0xBB, 0x00, 0x7E};
+  auxLogRaw('R', frame, sizeof(frame));
+  const AuxLogEntry kept = auxLogAt(0);
+  expect(auxLogCount() == 1 && kept.dir == 'R' && kept.len == 3 && !memcmp(kept.data, frame, 3) && kept.ms == fake_ms,
+         "an entry comes back as it was written");
+  auxLogRelease();
+  protoRegister(mideaModule);  // as main.cpp does; detection passes over the ones not registered
+  protoRegister(auxModule);
+  protoRegister(haierModule);
+  protoRegister(tclModule);
   resetThenOwnSaves(argv[1], argv[3], argv[4]);
 
   // First boot after the transition.
@@ -317,6 +344,18 @@ int main(int argc, char **argv) {
          "a factory reset writes it again");
   boot();
   expect(mode == BOOT_NORMAL && saveSsid("again") && vaultHas("again"), "and normal work after it");
+
+  // "Unit holds its own temperature in AUTO" switched off is in the vault and stays after a boot. A later save by the
+  // 1 MB build, whose record never held the mark, is taken as a whole: on.
+  migrated("auto");
+  expect(auxAutoOwn(cfg), "auto: on after the move");
+  memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+  Config held;
+  expect(configSave() && vaultReadRecord(held) && !auxAutoOwn(held), "auto: off reaches the vault");
+  expect(boot() && !auxAutoOwn(cfg), "auto: still off after a boot");
+  put(OLD_B, settings("back1m"), 2);
+  expect(boot() && !strcmp(cfg.wifi_ssid, "back1m") && auxAutoOwn(cfg) && vaultReadRecord(held) && auxAutoOwn(held),
+         "auto: the 1 MB build's later save is on");
 
   printf("layout 4m: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

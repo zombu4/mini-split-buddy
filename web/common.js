@@ -19,7 +19,7 @@ function req(path,opt,read){
 
 function get(path){
   return req(path,{cache:"no-store"},function(r){
-    if(!r.ok)throw new Error("The dongle answered "+r.status+".");
+    if(!r.ok){var e=new Error("The dongle answered "+r.status+".");e.status=r.status;throw e}
     return r.json();
   });
 }

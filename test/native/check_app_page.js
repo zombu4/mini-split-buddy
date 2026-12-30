@@ -68,7 +68,8 @@ const AUX_LOUVER = choice("vertical_louver", [0, 1, 2, 3, 4, 5, 7],
 
 // One control page. dongle.refuse: the reason the next commands are refused with; dongle.hold keeps their answers until
 // answer() gives them; dongle.down fails the state reads, which dongle.reads counts. dongle.lose fails a POST on the
-// network; dongle.stall leaves every request unanswered until the page aborts it, counted in dongle.aborted. An
+// network; dongle.stall leaves every request unanswered until the page aborts it, counted in dongle.aborted.
+// dongle.busy answers as while an online check runs (src/busyweb.h): 503 to everything but the short /api/v1/info. An
 // accepted command is answered with a number as the dongle gives it (src/apiv1.cpp), dongle.seq the last one; a state
 // carries "cmd_seq" only where a check sets it.
 async function open(protocol, extras, values, caps) {
@@ -76,6 +77,8 @@ async function open(protocol, extras, values, caps) {
   const body = new Element("body");
   for (const m of web("index.html").matchAll(/ id="([^"]+)"/g)) (fixed[m[1]] = new Element("div")).id = m[1];
   const ops = new Element("section");
+  // The line about a mode without a set temperature goes beside this one, under the readout.
+  fixed.sending.parentNode = new Element("div");
   const document = {
     body, hidden: false, activeElement: null,
     getElementById: (id) => fixed[id],
@@ -84,7 +87,7 @@ async function open(protocol, extras, values, caps) {
     addEventListener: (_, f) => { document.listener = f; }
   };
   const dongle = { refuse: "", posts: [], hold: false, held: [], down: false, reads: 0, lose: false, stall: false,
-    aborted: 0, seq: 0 };
+    aborted: 0, seq: 0, busy: false, fail: 0 };
   const state = { protocol, link: true, valid: true, mode: "cool", target: 23, room: 24,
     extras: Object.assign({}, values) };
   const replies = {
@@ -105,6 +108,9 @@ async function open(protocol, extras, values, caps) {
       if (dongle.down) return Promise.reject(new Error("unreachable"));
     }
     if (dongle.stall && !(options && options.method === "POST")) return silent();
+    if (dongle.fail && url === "/api/state") return Promise.resolve(respond(dongle.fail, {}));
+    if (dongle.busy && url !== "/api/v1/info")
+      return Promise.resolve(respond(503, { ok: false, error: "busy with an online update" }));
     if (options && options.method === "POST") {
       dongle.posts.push(options.body);
       if (dongle.lose) return Promise.reject(new Error("connection lost"));
@@ -124,16 +130,24 @@ async function open(protocol, extras, values, caps) {
   const timers = new Map();
   const setTimeout = (f, ms) => { timers.set(++ids, { f, at: time + ms }); return ids; };
   const clearTimeout = (id) => { timers.delete(id); };
-  let event = null;
-  function EventSource() { this.readyState = 1; this.addEventListener = (_, f) => { event = f; }; this.close = () => {}; }
+  let event = null, source = null;
+  function EventSource() {
+    source = this;
+    this.readyState = 1; this.addEventListener = (_, f) => { event = f; }; this.close = () => {};
+  }
+  // The page's own refreshes, by their interval: the checks run them by hand.
+  const every = {};
   const window = { EventSource };
   const context = vm.createContext({ document, window, EventSource, fetch, setTimeout, clearTimeout,
-    setInterval: () => 0, AbortController });
+    setInterval: (f, ms) => { every[ms] = f; }, AbortController });
   for (const s of scripts) vm.runInContext(s, context);
   await settle();
   const row = (key) => fixed.extras.querySelector('[data-k="' + key + '"]');
   const page = {
     document, dongle, row, state, replies,
+    async refresh(ms) { every[ms](); await settle(); },
+    // The stream breaks, as when the dongle closes it.
+    broken() { source.onerror(); },
     box: (key) => row(key).querySelector("input"),
     // The switch is activated: "click" first, and only if that is not prevented the box is flipped and "change" comes.
     async tap(key) {
@@ -1537,6 +1551,172 @@ async function aux() {
   expect(sent(page) === '{"vertical_louver":0}', "only Swing goes out");
 }
 
+// A mode in which the dongle sends no set temperature (capabilities "target"."fixed_modes"): the value is shown,
+// nothing sets it, and a set point still pending goes without a word.
+async function fixedMode() {
+  const caps = { target: { min: 16, max: 32, step: 0.5, modes: {}, fixed_modes: ["auto"] } };
+  const page = await open("AUX", [], {}, caps);
+  const $ = page.fixed;
+  const note = () => $.sending.parentNode.children.find((e) => e.textContent ===
+    "No set temperature is sent in Auto.");
+  const off = () => $.dn.disabled && $.up.disabled && $.spin.disabled && $.scale.attrs["aria-disabled"] === "true";
+  const on = () => !$.dn.disabled && !$.up.disabled && !$.spin.disabled && $.scale.attrs["aria-disabled"] === "false";
+  expect(on() && note().hidden === true, "fixed: cool sets as before");
+
+  // Still held back when the mode turns: never sent.
+  $.up.onclick();
+  expect($.sp.textContent === "23.5", "fixed: a set point is pending");
+  await page.report({}, { mode: "auto", target: 25 });
+  expect(off() && note().hidden === false && $.sp.textContent === "25", "fixed: auto shows the unit's value");
+  await page.pass(2000);
+  expect(sent(page) === "" && page.heading() === "", "fixed: the held set point is dropped without a message");
+  $.up.onclick();
+  $.dn.onclick();
+  $.scale.onkeydown({ key: "ArrowUp", preventDefault: () => {} });
+  $.spin.value = "20";
+  $.spin.onchange();
+  $.spin.onblur();
+  await page.pass(2000);
+  expect(sent(page) === "" && off() && $.sp.textContent === "25", "fixed: no input sends a set point");
+
+  // Sent and not answered by the state when the mode turns: no message, also after its 10 s.
+  await page.report({}, { mode: "cool", target: 23 });
+  expect(on() && note().hidden === true, "fixed: back in cool");
+  $.up.onclick();
+  await page.pass(800);
+  expect(sent(page) === '{"target":23.5}', "fixed: sent in cool");
+  await page.report({}, { mode: "auto", target: 25 });
+  await page.pass(11000);
+  expect(page.heading() === "" && $.sp.textContent === "25", "fixed: the sent set point ends without a message");
+
+  // Off keeps the controls, and the dongle's refusal is shown as it comes.
+  await page.report({}, { mode: "off" });
+  expect(on() && note().hidden === true, "fixed: off keeps the controls");
+  page.dongle.refuse = "no set temperature while the stored mode is auto: name another mode";
+  $.up.onclick();
+  await page.pass(800);
+  expect(page.heading() === page.dongle.refuse, "fixed: the refusal of an off unit is shown");
+}
+
+// Code numbers of the unit (state "unit_codes"): a Readings row, no row while not known, and nothing on the banner.
+async function unitCodes() {
+  const page = await open("TCL", [], {});
+  const row = () => {
+    const cells = page.fixed.readings.children, i = cells.findIndex((c) => c.textContent === "Unit code");
+    return i < 0 ? null : cells[i + 1].textContent;
+  };
+  expect(row() === null, "unit codes: no row without the key");
+  await page.report({}, { error: null, unit_codes: null });
+  expect(row() === null, "unit codes: no row while not read");
+  await page.report({}, { unit_codes: [] });
+  expect(row() === "none", "unit codes: none");
+  await page.report({}, { unit_codes: [42, 49] });
+  expect(row() === "unit code 42, unit code 49", "unit codes: each number named");
+  expect(page.fixed.banner.textContent.indexOf("code") < 0 && page.fixed.banner.textContent.indexOf("error") < 0,
+    "unit codes: no banner line");
+}
+
+// The 15 s and 5 s refreshes while an online check runs: the dongle refuses them with 503, which is an answer.
+async function busyCheck() {
+  const flag = { key: "turbo", type: "bool", writable: true, kind: "bool", available: true };
+  const page = await open("Midea", [flag], { turbo: false });
+  const $ = page.fixed;
+  const quiet = () => $.linkpill.textContent === "Unit answering" && $.banner.hidden === true && !$.up.disabled &&
+    !page.box("turbo").disabled;
+  const lost = () => $.linkpill.textContent === "Dongle not answering" &&
+    $.banner.textContent === "The dongle is not answering. Showing the last values.";
+  await page.report({});
+  expect(quiet(), "check: before it the page is in order");
+  page.replies["/api/v1/info"] = { name: "AC", online: { state: "checking" } };
+  page.dongle.busy = true;
+  await page.refresh(15000);
+  expect(quiet(), "check: the 15 s refresh during a check is not a silent dongle, with the stream open");
+  page.broken();
+  const reads = page.dongle.reads;
+  await page.refresh(5000);
+  expect(page.dongle.reads === reads + 1 && quiet(), "check: nor is the 5 s state read once the stream is closed");
+  page.dongle.busy = false;
+  page.dongle.down = true;
+  await page.refresh(5000);
+  expect(lost(), "check: a request without an answer is still told");
+  page.dongle.down = false;
+  page.dongle.busy = true;
+  await page.refresh(15000);
+  expect(quiet(), "check: a 503 after that shows the dongle answers again");
+  // Any other refusal of a read is reported as before.
+  page.dongle.busy = false;
+  page.dongle.fail = 500;
+  await page.refresh(15000);
+  expect(lost(), "check: another error status is still told");
+}
+
+// The same refreshes while an online install runs: the 503 is followed by the short /api/v1/info, whose online.state
+// tells the install. The dongle has ended the link to the unit: the page says so and the controls are off.
+async function busyInstall() {
+  const flag = { key: "turbo", type: "bool", writable: true, kind: "bool", available: true };
+  const banner = "The dongle is installing an update and is not talking to the air conditioner. " +
+    "The controls are off until it has restarted.";
+  for (const state of ["downloading", "restarting"]) {
+    const page = await open("Midea", [flag], { turbo: false });
+    const $ = page.fixed;
+    const told = () => $.linkpill.textContent === "Installing an update" && $.banner.hidden === false &&
+      $.banner.textContent === banner;
+    const off = () => $.up.disabled && $.dn.disabled && $.power.disabled && $.spin.disabled &&
+      page.box("turbo").disabled && $.scale.attrs["aria-disabled"] === "true";
+    const usual = () => $.linkpill.textContent === "Unit answering" && $.banner.hidden === true && !$.up.disabled &&
+      !$.power.disabled && !page.box("turbo").disabled;
+    await page.report({});
+    page.replies["/api/v1/info"] = { name: "AC", online: { state } };
+    page.dongle.busy = true;
+    page.broken();
+    await page.refresh(5000);
+    expect(told() && off(), state + ": the state read says that an install runs, with the controls off");
+    await page.refresh(15000);
+    expect(told() && off(), state + ": so does the 15 s refresh");
+    page.dongle.down = true;
+    await page.refresh(5000);
+    expect($.linkpill.textContent === "Dongle not answering" && $.banner.textContent.indexOf("installing") < 0,
+      state + ": without an answer the dongle is silent, not installing");
+    page.dongle.down = false;
+    await page.refresh(5000);
+    expect(told() && off(), state + ": the next 503 tells the install again");
+    page.dongle.busy = false;
+    await page.refresh(15000);
+    expect(usual(), state + ": answered reads turn the controls on again");
+    // A check right after: quiet, as ever.
+    page.replies["/api/v1/info"] = { name: "AC", online: { state: "checking" } };
+    page.dongle.busy = true;
+    await page.refresh(15000);
+    expect(usual(), state + ": then a check is quiet");
+  }
+  // A failed install: until the restart the dongle answers again, without a protocol.
+  const page = await open("Midea", [flag], { turbo: false });
+  const $ = page.fixed;
+  const again = () => $.linkpill.textContent === "Restarting after an update" && $.banner.hidden === false &&
+    $.banner.textContent === "The update was not installed. The dongle is restarting and is not talking to the air " +
+    "conditioner. The controls are back when it has restarted." && $.hero.hidden === true;
+  await page.report({});
+  page.replies["/api/v1/info"] = { name: "AC", online: { state: "downloading", install_failed: false } };
+  page.dongle.busy = true;
+  page.broken();
+  await page.refresh(5000);
+  page.dongle.busy = false;
+  page.replies["/api/v1/info"] = { name: "AC", online: { state: "error", install_failed: true } };
+  Object.assign(page.state, { protocol: null, link: false, valid: false });
+  await page.refresh(5000);
+  expect(again(), "failed install: the state read says that the dongle restarts, not that no unit was found");
+  await page.refresh(15000);
+  expect(again(), "failed install: so does the 15 s refresh");
+  page.replies["/api/v1/info"] = { name: "AC", online: { state: "idle", install_failed: false } };
+  Object.assign(page.state, { protocol: "Midea", link: true, valid: true });
+  await page.refresh(5000);
+  expect($.linkpill.textContent === "Unit answering" && $.banner.hidden === true && $.hero.hidden === false &&
+    !$.power.disabled, "failed install: after the restart the page is as usual");
+  Object.assign(page.state, { protocol: null, link: false, valid: false });
+  await page.refresh(5000);
+  expect($.linkpill.textContent === "No unit found yet", "no protocol without a failed install: no unit found");
+}
+
 async function others() {
   const haier = choice("vertical_louver", [1, 2, 4, 6, 8, 10, 3], ["a", "b", "c", "d", "e", "f", "g"]);
   const tcl = choice("vertical_louver", [0, 1, 2, 3, 4, 5], ["last", "b", "c", "d", "e", "f"]);
@@ -1545,6 +1725,22 @@ async function others() {
     expect(!page.range("vertical_louver") && page.select("vertical_louver").value === "1", name + ": louver is a select");
     expect(!!page.select("fan_step"), name + ": other choices are selects");
   }
+}
+
+// The further Midea controls (midea-props-design.md 25.3): their names in the page, switches and lists.
+async function further() {
+  const flag = (key) => ({ key, type: "bool", writable: true });
+  const extras = [choice("fresh_air", [0, 40, 60, 80, 100], ["Off", "Low", "Medium", "High", "Boost"]), flag("jet_cool"),
+    flag("outdoor_silent"), flag("ieco"), choice("gear", [100, 75, 50], ["Off", "75", "50"])];
+  const page = await open("Midea", extras, { fresh_air: 0, jet_cool: false, outdoor_silent: false, ieco: false, gear: 100 });
+  const names = { fresh_air: "Fresh air", jet_cool: "Jet cool", outdoor_silent: "Quiet outdoor unit", ieco: "iECO",
+    gear: "Gear" };
+  const texts = page.fixed.extras.all().map((e) => e.textContent);
+  for (const key of Object.keys(names))
+    expect(!!page.row(key) && texts.indexOf(names[key]) >= 0, key + " is named " + names[key]);
+  expect(!!page.select("fresh_air") && !!page.select("gear"), "speed and level are lists");
+  await page.tap("jet_cool");
+  expect(sent(page) === '{"jet_cool":true}', "jet cool is a switch");
 }
 
 async function main() {
@@ -1569,6 +1765,11 @@ async function main() {
   await flags();
   await replacedKeys();
   await errorSeq();
+  await fixedMode();
+  await unitCodes();
+  await further();
+  await busyCheck();
+  await busyInstall();
   await others();
   for (const what of fails) console.log("FAIL: " + what);
   console.log("control page: " + checks + " checks, " + fails.length + " failed");

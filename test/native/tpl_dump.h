@@ -29,6 +29,8 @@ inline void tplDumpModule(const AcProtocol &p) {
   d.caps = p.caps();
   apiTargetSpan(p, d.targetMin, d.targetMax);
   d.auxSensors = false;
+  UnitCodes codes;
+  d.unitCodes = p.unitCodes(codes);
   d.extras = apiExtras(x.c_str());
   for (const JsonField &f : d.extras) {
     if (p.extraReadOnly(f.key.c_str())) d.readOnly.push_back(f.key);

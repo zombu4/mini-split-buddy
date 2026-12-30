@@ -56,6 +56,7 @@ const SettingsField SETTINGS_FIELDS[] = {
     NUM("packet_timeout_ms", F_U16, packet_timeout_ms, false, 0, G_AUX, PACKET_MIN, PACKET_MAX),
     FLD("display_inverted", F_BOOL, display_inverted, false, 0, G_AUX),
     FLD("hlouver_off_value", F_HLOFF, hlouver_off_value, false, 0, G_AUX),
+    FLD("aux_auto_own", F_AUTOOWN, aux_auto_mark, false, 0, G_AUX),
     FLD("mqtt_enabled", F_BOOL, mqtt_enabled, false, SET_APPLY_MQTT, G_MQTT),
     FLD("mqtt_host", F_STR, mqtt_host, false, SET_APPLY_MQTT, G_MQTT),
     NUM("mqtt_port", F_U16, mqtt_port, false, SET_APPLY_MQTT, G_MQTT, PORT_MIN, PORT_MAX),
@@ -73,8 +74,9 @@ const SettingsField SETTINGS_FIELDS[] = {
     NUM("clean_minute", F_U8, clean_minute, false, 0, G_CLEAN, 0, MINUTE_MAX),
     FLD("ntp_server", F_STR, ntp_server, true, 0, G_TIME),
     FLD("time_zone", F_TZ, time_zone, false, SET_APPLY_TIME, G_TIME),
-    FLD("web_user", F_STR, web_user, false, 0, G_SEC),
-    FLD("web_pass", F_PASS, web_pass, false, 0, G_SEC),
+    // The bridge asks for the web login, so a change drops its client; ArduinoOTA's password: see settingsApply().
+    FLD("web_user", F_STR, web_user, false, SET_APPLY_BRIDGE, G_SEC),
+    FLD("web_pass", F_PASS, web_pass, false, SET_APPLY_BRIDGE, G_SEC),
     FLD("ota_pass", F_PASS, ota_pass, true, 0, G_SEC),
     FLD("led_pin", F_I8PIN, led_pin, false, SET_APPLY_PINS, G_PINS),
     FLD("led_inverted", F_BOOL, led_inverted, false, SET_APPLY_PINS, G_PINS),
@@ -127,6 +129,8 @@ static const FieldText TEXTS[] PROGMEM = {
     {"packet_timeout_ms", "Frame timeout", "ms", ""},
     {"display_inverted", "Display bit inverted", "", "For units that report the display switch the other way round."},
     {"hlouver_off_value", "Left-right louver off value", "", ""},
+    {"aux_auto_own", "Unit holds its own temperature in AUTO", "",
+     "On: no set temperature is sent in Auto. Off: it is sent; a unit may take it or keep its own."},
     {"mqtt_enabled", "Use MQTT", "", ""},
     {"mqtt_host", "Broker", "", ""},
     {"mqtt_port", "Port", "", ""},
@@ -135,7 +139,7 @@ static const FieldText TEXTS[] PROGMEM = {
     {"mqtt_prefix", "Base topic", "", "Empty: the device name."},
     {"mqtt_discovery", "Announce to Home Assistant / openHAB", "", ""},
     {"mqtt_disc_prefix", "Discovery prefix", "", "Empty: homeassistant."},
-    {"bridge_enabled", "Raw TCP bridge", "", ""},
+    {"bridge_enabled", "Raw TCP bridge", "", "With a web login set, a client sends AUTH user:password first."},
     {"bridge_port", "Port", "", ""},
     {"bridge_pause_engine", "Stay quiet while a client is connected", "",
      "The dongle sends nothing to the unit while a bridge client is connected."},
@@ -146,7 +150,8 @@ static const FieldText TEXTS[] PROGMEM = {
     {"clean_minute", "Minute", "", ""},
     {"ntp_server", "Time server", "", ""},
     {"time_zone", "Time zone", "", "Daylight saving time follows the zone's rules."},
-    {"web_user", "Web page user", "", "Empty: no login."},
+    {"web_user", "Web page user", "",
+     "Empty: no login. Also guards the TCP bridge and, with no update password, ArduinoOTA."},
     {"web_pass", "Web page password", "", ""},
     {"ota_pass", "Over-the-air update password", "", ""},
     {"led_pin", "Status LED", "", ""},
@@ -242,6 +247,7 @@ std::string settingsValue(const Config &c, const SettingsField &f) {
     case F_U16: { uint16_t v; memcpy(&v, p, 2); return std::to_string(v); }
     case F_U32: { uint32_t v; memcpy(&v, p, 4); return std::to_string(v); }
     case F_IP: return c.static_ip ? settingsAddress(p) : std::string();
+    case F_AUTOOWN: return auxAutoOwn(c) ? "1" : "0";
   }
   return std::string();
 }
@@ -395,6 +401,14 @@ static std::string readField(Config &n, const SettingsField &f, const std::strin
       break;
     case F_IP:
       break;
+    case F_AUTOOWN: {
+      // Not an F_BOOL: a request without it changes nothing, also one that says it is the form.
+      const int b = readBool(v);
+      if (b < 0) return bad;
+      if (b) memset(p, 0, f.size);
+      else memcpy(p, AUX_AUTO_SEND, sizeof(AUX_AUTO_SEND));
+      break;
+    }
   }
   return std::string();
 }
@@ -604,6 +618,9 @@ SettingsResult settingsApply(const Config &before, Config &n, const std::vector<
     if (f.reboot) r.reboot = true;
     r.apply |= f.apply;
   }
+  // With no update password ArduinoOTA asks for the web password (configOtaPassword), and it takes a password only
+  // before it starts. A board without ArduinoOTA needs no restart for that.
+  if (hal::board::HAS_ARDUINO_OTA && !n.ota_pass[0] && (strcmp(n.web_user, before.web_user) || strcmp(n.web_pass, before.web_pass))) r.reboot = true;
   // A protocol chosen by hand names the dongle as a detected one does, unless this save names it itself. After the
   // loop above: this rename is applied live (main.cpp) and asks for no restart.
   if ((n.protocol != before.protocol || n.proto_detected != before.proto_detected) &&
@@ -670,6 +687,7 @@ std::string settingsDescribeField(size_t i) {
   const bool number = f.type == F_U8 || f.type == F_U16 || f.type == F_U32;
   const char *type = f.type == F_STR ? "text" : f.type == F_PASS ? "password" : f.type == F_BOOL ? "bool"
                      : f.type == F_IP ? "ip" : f.type == F_TZ ? "zone" : number ? "number" : "choice";
+  if (f.type == F_AUTOOWN) type = "bool";
   std::string j = "{\"name\":" + quoted(f.name) + ",\"group\":" + quoted(groupOf(f.group).id) +
                   ",\"label\":" + quoted(t.label) + ",\"type\":\"" + type + "\",\"reboot\":" +
                   (f.reboot ? "true" : "false");

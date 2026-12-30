@@ -183,7 +183,12 @@ class CleanScheduler {
   int32_t waitNight_ = 0;  // a night inside its window that could not be used yet
   CleanResult waitWhy_ = CLEAN_NONE;
   int32_t sendNight_ = 0;  // a night whose start is queued in sender_ and not yet on the wire
-  const AcProtocol *sender_ = nullptr;
+  // The module a run or a queued start belongs to, and the time its clean takes. Named by id: only the running module
+  // exists (proto/registry.h).
+  void setSender(const AcProtocol &p);
+  bool isSender(const AcProtocol *p) const { return p && p->id() == sender_; }
+  ProtoId sender_ = PROTO_NONE;
+  uint32_t cleanMinS_ = 0, cleanMaxS_ = 0;
   bool storeFailed_ = false;
   uint32_t writesAtFailure_ = 0;  // configWriteCount() when noteStored() was last called
 };

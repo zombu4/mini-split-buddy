@@ -34,13 +34,20 @@ var d=$("drop");
 d.addEventListener("drop",function(e){pick(e.dataTransfer.files[0])});
 $("file").onchange=function(){pick(this.files[0])};
 $("install").onclick=install;
-get("/api/v1/info").then(function(i){
-  info=i;
+// The About box, filled anew whenever the version changes (also by the online card of the signed builds). The size for
+// pick() and the line under the file field are set only from a status that names the free space; the short one during an
+// online check or install does not.
+MSB.about=function(i){
   var rows=[["Version",i.firmware],["Build",i.build_id],["Device",i.name],
     ["Sketch size",i.sketch_size?kb(i.sketch_size):""],["Flash chip",i.flash_size?kb(i.flash_size):""]];
-  var dl=$("about");rows.forEach(function(r){var t=document.createElement("dt"),v=document.createElement("dd");t.textContent=r[0];v.textContent=r[1]||"";dl.appendChild(t);dl.appendChild(v)});
+  var dl=$("about");dl.textContent="";
+  rows.forEach(function(r){var t=document.createElement("dt"),v=document.createElement("dd");t.textContent=r[0];v.textContent=r[1]||"";dl.appendChild(t);dl.appendChild(v)});
   $("copy").textContent=i.copyright||"";$("lib").textContent=i.library_notice||"";
-  $("space").textContent=i.update_free?"Room for "+kb(i.update_free)+".":"";
+  if(i.update_free){info=i;
+    $("space").textContent="Room for "+kb(i.update_free)+".";}
+};
+get("/api/v1/info").then(function(i){
+  MSB.about(i);
 }).catch(function(){
   infoError="The dongle's details could not be read, so the file size is not checked here. The dongle still checks the file.";
   say(infoError,true);

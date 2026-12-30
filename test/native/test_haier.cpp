@@ -16,6 +16,12 @@
 #include "tpl_dump.h"
 #include <vector>
 
+// The registry creates one module at a time; this file tests one and keeps it.
+static AcProtocol &haierProtocol() {
+  static AcProtocol *module = haierModule.create();
+  return *module;
+}
+
 uint32_t fake_ms = 1000;
 EspStub ESP;
 Config cfg;
@@ -1471,10 +1477,110 @@ static void testPairs() {
   haierProtocol().end();
 }
 
+// A hOn unit's error code is known only while the link to it is up.
+static void testErrorKnownWithTheLink() {
+  AcProtocol &p = haierProtocol();
+  startHon();
+  expect(p.linkUp() && p.state().errorKnown, "hOn status: error code known");
+  later(16000);
+  expect(!p.linkUp() && !p.state().errorKnown, "link lost: error code unknown");
+  p.end();
+  startHon();
+  expect(p.state().errorKnown, "known again with the next status");
+  p.end();
+  expect(!p.state().errorKnown, "end(): unknown");
+}
+
+// An alarm report with this bitmap, as the unit sends it.
+static void report(const std::vector<uint8_t> &bitmap) {
+  std::vector<uint8_t> data = {0x0F, 0x5A};
+  data.insert(data.end(), bitmap.begin(), bitmap.end());
+  uint8_t out[HAIER_WIRE_MAX];
+  const size_t n = haierBuild(HAIER_T_ALARM, data.data(), data.size(), false, out);
+  fromAc.insert(fromAc.end(), out, out + n);
+  run();
+}
+
+// The code numbers the module holds, as "0,9"; "?" while not known.
+static std::string codes() {
+  UnitCodes u{};
+  if (!haierProtocol().unitCodes(u)) return "no codes";
+  if (!u.known) return "?";
+  std::string out;
+  for (int n = 0; n < 88; n++)
+    if (u.bits[n / 8] >> (n % 8) & 1) out += (out.empty() ? "" : ",") + std::to_string(n);
+  return out;
+}
+
+// smartAir2: the unit codes are the bitmap of its alarm report, which is not confirmed.
+static void testUnitCodes() {
+  AcProtocol &p = haierProtocol();
+  cfg.haier_variant = 0;
+  fake_ms += 1000;
+  fromAc.clear();
+  p.begin();
+  run();
+  answer(INVALID);
+  later(2000);
+  answer(SA_STATUS);
+  sent.clear();
+  expect(codes() == "?", "codes: not known before a report");
+  // The test fixture of seromenho/omarchy-aircon, tests/conftest.py:9: six zero bytes.
+  answer("FF FF 10 00 00 00 00 00 01 04 0F 5A 00 00 00 00 00 00 7E");
+  expect(codes() == "", "codes: a zero bitmap is none");
+  report({0, 0, 0, 0, 0, 0x01});
+  expect(codes() == "0", "codes: code 0 is bit 0 of the last byte");
+  report({0x80, 0, 0, 0, 0x02, 0x30});
+  expect(codes() == "4,5,9,47", "codes: one big-endian number");
+  expect(sent.empty(), "codes: no confirm for smartAir2");
+  expect(!p.state().errorKnown && p.state().error == 0, "codes: never an error code");
+  report({});
+  expect(codes() == "4,5,9,47", "codes: a report without a bitmap is ignored");
+  uint8_t out[HAIER_WIRE_MAX];
+  const uint8_t shortData[] = {0x0F};
+  for (size_t len = 0; len < 2; len++) {
+    const size_t n = haierBuild(HAIER_T_ALARM, shortData, len, false, out);
+    fromAc.insert(fromAc.end(), out, out + n);
+    run();
+    expect(codes() == "4,5,9,47", "codes: data of length 0 and 1 is ignored");
+  }
+  std::vector<uint8_t> wide(13, 0);
+  wide[12] = 0x01;
+  report(wide);
+  expect(codes() == "0", "codes: more than 11 bytes, all set bits below 88");
+  wide[1] = 0x01;  // code 88
+  report(wide);
+  expect(codes() == "?", "codes: a code that cannot be held makes them unknown");
+  report({0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  expect(codes() == "87", "codes: the highest one held");
+  later(16000);
+  expect(!p.linkUp() && codes() == "?", "codes: unknown with the link lost");
+
+  p.setListenOnly(true);
+  report({0x02});
+  expect(codes() == "1", "codes: read while listening only");
+  p.setListenOnly(false);
+  tplDumpModule(p);
+
+  // A change of the command set runs begin() again.
+  p.end();
+  startHon();
+  expect(codes() == "no codes", "codes: hOn has none");
+  answer(ALARM);
+  expect(sentIs(CONFIRM_CRC), "codes: hOn still confirms its alarm report");
+  p.end();
+  cfg.haier_variant = 0;
+  p.begin();
+  expect(codes() == "?", "codes: cleared by a change of the command set");
+  p.end();
+}
+
 int main() {
   testFrames();
   testSmartair2();
   testHon();
+  testErrorKnownWithTheLink();
+  testUnitCodes();
   testSelfClean();
   testSendRules();
   testSmartair2Display();

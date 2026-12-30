@@ -7,6 +7,7 @@
 #include "vault.h"
 #include <memory>
 #include "flashwide.h"
+#include "hal/esp8266/tls_budget.h"
 #include <spi_flash_geometry.h>  // SPI_FLASH_SEC_SIZE
 
 namespace {
@@ -27,13 +28,14 @@ struct Record {
   uint32_t generation;
   uint32_t last_1m;
   uint32_t last_4m;
-  uint32_t rf_crc[4];  // CRC32 of the four sectors 0xFC000-0xFFFFF as copied
+  uint32_t rf_crc[4];  // not set by this firmware: what the transition firmware of release v2.1.0 stored, carried along
   Config config;
   uint32_t crc;        // CRC32 of everything before it
 };
 static_assert(sizeof(Record) % 4 == 0 && sizeof(Record) <= SPI_FLASH_SEC_SIZE, "vault record");
 // A record of another CONFIG_VERSION needs a conversion here.
 static_assert(CONFIG_VERSION == 5, "convert a version-5 vault record");
+static_assert(sizeof(Record) == tlsbudget::VAULT_RECORD, "vault record size: tls_budget.h");
 
 enum { SLOT_NONE = -1, SLOT_NEWER = -2, SLOT_DAMAGED = -3 };
 
@@ -44,15 +46,9 @@ bool rd(uint32_t at, void *to, size_t n) {
   return ESP.flashRead(at, static_cast<uint32_t *>(to), n);
 }
 
-// Every write of this file goes through these two: the reserved zone, and in the transition firmware the four
-// sectors of the 4 MB layout's SDK area. Nothing below 0x3F0000 can be erased or written here.
-bool mayWrite(uint32_t at, size_t n) {
-  if (at >= ZONE && at + n <= ZONE_END) return true;
-#ifdef MSB_TRANSITION
-  if (at >= 0x3FC000 && at + n <= CHIP_4M) return true;
-#endif
-  return false;
-}
+// Every write of this file goes through these two, and only to the reserved zone: nothing below 0x3F0000 can be
+// erased or written here.
+bool mayWrite(uint32_t at, size_t n) { return at >= ZONE && at + n <= ZONE_END; }
 
 bool wr(uint32_t at, const void *from, size_t n) {
   if (!mayWrite(at, n)) return false;
@@ -60,8 +56,8 @@ bool wr(uint32_t at, const void *from, size_t n) {
   return ESP.flashWrite(at, static_cast<const uint32_t *>(from), n);
 }
 
-// Up to nine sectors are written in one go; between them the SDK gets the processor and the watchdogs are fed. The
-// chip size is the running image's again by then.
+// After an erase the SDK gets the processor and the watchdogs are fed. The chip size is the running image's again by
+// then.
 bool er(uint32_t at) {
   if (!mayWrite(at, SEC)) return false;
   bool ok;
@@ -146,53 +142,14 @@ bool put(Record &n, const Record &cur, int slot, bool reset) {
   return writeSlot(target, n) && (!reset || writeSlot(1 - target, n));
 }
 
-#ifdef MSB_TRANSITION
-const uint32_t SDK_1M = 0xFC000;   // eagle.flash.1m64.ld: rfcal 0x402FC000, wifi 0x402FD000
-const uint32_t SDK_4M = 0x3FC000;  // ld/eagle.flash.4m.vault.ld: rfcal 0x405FC000, wifi 0x405FD000
-const uint32_t RF_KEPT = ZONE;
-
-// Erase, write and read back one sector from another, unless it already holds the same.
-bool copySector(uint32_t from, uint32_t to) {
-  bool ok = true;
-  if (same(from, to, ok)) return true;
-  if (!ok || !er(to)) return false;
-  uint32_t x[32];
-  for (uint32_t off = 0; off < SEC; off += sizeof(x))
-    if (!rd(from + off, x, sizeof(x)) || !wr(to + off, x, sizeof(x))) return false;
-  return same(from, to, ok);
-}
-
-bool sectorCrc(uint32_t at, uint32_t &crc) {
-  std::unique_ptr<uint32_t[]> b(new uint32_t[SEC / 4]);
-  if (!rd(at, b.get(), SEC)) return false;
-  crc = configCrcBytes(reinterpret_cast<const uint8_t *>(b.get()), SEC);
-  return true;
-}
-
-// The kept copy and the 4 MB layout's sectors, both as the running SDK's sectors are now.
-bool copyRadio(uint32_t crcs[4]) {
-  for (int i = 0; i < 4; i++) {
-    const uint32_t src = SDK_1M + i * SEC;
-    yield();
-    if (!copySector(src, RF_KEPT + i * SEC) || !copySector(src, SDK_4M + i * SEC) || !sectorCrc(src, crcs[i]))
-      return false;
-  }
-  return true;
-}
-bool differs = false;
-#endif
-
-#ifdef MSB_LAYOUT_4M
 bool held = false;
-#endif
 
 }  // namespace
 
 VaultState vaultState() { return state; }
 
 const char *vaultStateName() {
-  static const char *const NAMES[] = {"unsupported", "none",       "verified", "behind",
-                                      "failed",      "unreadable", "choose",   "unchecked"};
+  static const char *const NAMES[] = {"unsupported", "none", "verified", "behind", "failed", "unreadable"};
   return NAMES[state];
 }
 
@@ -203,81 +160,6 @@ bool vaultReadRecord(Config &out) {
   return true;
 }
 
-#ifdef MSB_TRANSITION
-bool vaultDiffers() { return differs; }
-
-void vaultInspect() {
-  std::unique_ptr<Record> r(new Record);
-  if (!usable()) {
-    state = VAULT_UNSUPPORTED;
-    return;
-  }
-  const int slot = newest(*r);
-  state = slot >= 0 ? VAULT_UNCHECKED : slot == SLOT_NONE ? VAULT_NONE : VAULT_UNREADABLE;
-}
-
-bool vaultRefresh(Config &out, VaultChoice choice) {
-  // p: the record of the 1 MB layout. q: the record of the 4 MB layout's copies, left there by an earlier stay.
-  std::unique_ptr<Config> p(new Config), q(new Config);
-  const bool have = configReadStored(*p);
-  if (have) memcpy(&out, p.get(), sizeof(Config));
-  differs = false;
-  if (!usable()) {
-    state = VAULT_UNSUPPORTED;
-    return have;
-  }
-  bool have4;
-  {
-    Wide w;  // configReadNew() does not yield
-    have4 = configReadNew(*q);
-  }
-  std::unique_ptr<Record> cur(new Record), n(new Record);
-  memset(cur.get(), 0, sizeof(Record));
-  const int slot = newest(*cur);
-  // Defaults and unreadable states never reach the vault: without an intact record there is nothing to put there.
-  if (slot == SLOT_NEWER || (slot == SLOT_DAMAGED && !have)) {
-    state = VAULT_UNREADABLE;
-    return have;
-  }
-  const bool known = slot >= 0;
-  if (!have && !known && !have4) {
-    state = VAULT_NONE;
-    return false;
-  }
-  if (known)
-    memcpy(n.get(), cur.get(), sizeof(Record));
-  else
-    memset(n.get(), 0, sizeof(Record));
-  // The 4 MB build's side, by the rule of vaultChoose(): its copies if saved since the vault last saw them, else the
-  // vault. With no intact vault record the copies may be old ones, so they count as that side and not as seen.
-  const bool newer4 = have4 && (!known || q->crc != cur->last_4m);
-  if (newer4) {
-    memcpy(&n->config, q.get(), sizeof(Config));
-    n->flags = 0;
-    n->last_4m = q->crc;
-  }
-  const bool new1 = have && (!known || p->crc != cur->last_1m);
-  const bool new4 = (newer4 || known) && !(n->flags & FLAG_RESET) && n->config.crc != n->last_1m;
-  // Both sides saved other settings since they last agreed: the user says which of them the 4 MB build gets.
-  bool conflict = new1 && new4 && n->config.crc != p->crc;
-  if (new1 && (!conflict || choice == CHOOSE_1M)) {
-    memcpy(&n->config, p.get(), sizeof(Config));
-    n->flags = 0;
-    n->last_1m = p->crc;
-    if (have4) n->last_4m = q->crc;
-    conflict = false;
-  } else if (conflict && choice == CHOOSE_4M) {
-    n->last_1m = p->crc;
-    conflict = false;
-  }
-  if (!have) memcpy(&out, &n->config, sizeof(Config));
-  differs = have && n->config.crc != p->crc;
-  state = copyRadio(n->rf_crc) && put(*n, *cur, slot, false) ? (conflict ? VAULT_CHOOSE : VAULT_OK) : VAULT_FAILED;
-  return true;
-}
-#endif
-
-#ifdef MSB_LAYOUT_4M
 bool vaultChipOk() { return ESP.getFlashChipRealSize() >= CHIP_4M && ESP.getFlashChipSize() == CHIP_4M; }
 
 bool vaultHeld() { return held; }
@@ -342,4 +224,3 @@ bool vaultBeforeUpdate() {
   vaultStored(*c, false);
   return state == VAULT_OK;
 }
-#endif

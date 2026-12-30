@@ -5,7 +5,9 @@
 //                                        /update.js /log.js
 //   POST /update                         (multipart, field "firmware"; see imagecheck.h) answers JSON
 //   POST /reboot  /safemode  /factory    answer JSON
-// A POST with an Origin header that does not match Host is answered with 403.
+//   POST /update/check  /update/online?version=  /update/options?daily=&prerelease=   signed builds (online.h)
+// A POST with an Origin header that does not match Host is answered with 403; on the signed builds so is one of
+// /update... whose Host does not name the dongle (apiHostAllowed, api_core.h).
 //   GET  /api/state        JSON state            POST /api/cmd   key=value pairs (see apiKeyCommand in apiv1.h)
 //   GET  /api/config       JSON settings, passwords omitted;  POST /api/config  the changed fields
 //   GET  /api/v1/settings  description of the settings (settings.h)
@@ -38,6 +40,9 @@ void scheduleReboot(uint32_t delayMs);
 void applySettings(uint8_t changed);
 void prepareForFlashWrite();   // stop UART, AUX, bridge, MQTT before an OTA write
 bool flashWriteActive();       // true from the start of an OTA or HTTP upload until the reboot
+// Before the vault is saved for an update: event streams and TCP bridge clients hold memory the save and the update need.
+void closeConnections();
+void freeForOnlineJob();       // signed builds: an online check is about to connect; closes event streams if memory is short
 
 // implemented in upload.cpp
 void discardUpdate();          // give up a running or stored update, so that eboot installs nothing

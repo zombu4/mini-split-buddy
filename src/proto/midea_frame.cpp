@@ -29,7 +29,7 @@ const uint8_t B21_FREEZE = 0x80;        // byte 21: freeze protection
 
 // A status reply must hold data bytes 0..10 (a set frame starts from bytes 1..10, StatusData.h:75) and after them the
 // check byte that ends the data (include/Frame/FrameData.h:28).
-const size_t STATUS_MIN_DATA = 12;
+const size_t STATUS_MIN_DATA = 13;
 
 // Capability reply data: B5, record count, the records, check byte. A record is its id (low byte first), the number
 // of value bytes and the values (src/Appliance/AirConditioner/Capabilities.cpp:36-49). The source reads nothing from
@@ -41,6 +41,10 @@ const size_t CAPS_RECORD_HEADER = 3;
 // All five were reported with value 1 in the MRCOOL capture 2026-12-27.
 const uint16_t CAPS_ID_TEMPERATURES = 0x0225;  // Capabilities.cpp:32
 const size_t CAPS_TEMPERATURES_SIZE = 6;       // values needed (:251)
+// Filter reminder and humidity (msmart-ng command.py, CapabilityId FILTER_REMIND and HUMIDITY). The MRCOOL lists the
+// humidity record with value 0 (measured on an MRCOOL unit, 2026-12-28, and test_midea.cpp CAP_B5_1): no such function.
+const uint16_t CAPS_ID_FILTER_REMIND = 0x0217;
+const uint16_t CAPS_ID_HUMIDITY = 0x021F;
 
 // A temperature byte counts half degrees from -25 C (byte 50 = 0 C); tenths is the unit's extra decimal digit
 // (StatusData.cpp:28-37). Worked in tenths of a degree on the magnitude, the sign is put back at the end:
@@ -83,6 +87,29 @@ void encodePreset(uint8_t *d, uint8_t preset) {
   d[10] = static_cast<uint8_t>((d[10] & ~(B10_SLEEP | B10_TURBO)) | (preset == MP_SLEEP ? B10_SLEEP : 0) |
                                (turbo ? B10_TURBO : 0));
   d[21] = static_cast<uint8_t>((d[21] & ~B21_FREEZE) | (preset == MP_FREEZE_PROTECTION ? B21_FREEZE : 0));
+}
+
+bool groupServed(uint8_t group) {
+  for (uint8_t g : MIDEA_GROUPS)
+    if (g == group) return true;
+  return false;
+}
+
+// The last data byte of a group reply: a CRC-8 over the bytes before it, or their 2's-complement sum (msmart-ng
+// command.py, Response.validate: "some devices use a CRC, others a 2nd checksum").
+bool groupCheckValid(const uint8_t *d, size_t dn) {
+  uint8_t sum = 0;
+  for (size_t i = 0; i + 1 < dn; i++) sum += d[i];
+  return d[dn - 1] == mideaCrc8(d, dn - 1) || d[dn - 1] == static_cast<uint8_t>(~sum + 1);
+}
+
+// A temperature byte of group 1 that carries no reading: 0xFF, as in the status (temperature() above), and 0, what a
+// reply filled with zeros holds where the unit has no sensor behind the byte.
+bool noGroupReading(uint8_t raw) { return raw == 0 || raw == 0xFF; }
+
+// A coil temperature byte of group 1: half degrees above zero (msmart-ng command.py, group 1).
+float groupTemperature(uint8_t raw, int zero) {
+  return noGroupReading(raw) ? NAN : (static_cast<int>(raw) - zero) / 2.0f;
 }
 
 }  // namespace
@@ -178,6 +205,24 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
       caps.swingAngleV = v[0] == 1;
     } else if (id == MIDEA_PROP_SWING_ANGLE_H && size >= 1) {
       caps.swingAngleH = v[0] == 1;
+    } else if (id == CAPS_ID_FILTER_REMIND && size >= 1) {
+      caps.filterReminder = v[0] == 1 || v[0] == 2 || v[0] == 4;  // msmart-ng command.py, "filter_notice"
+    } else if (id == CAPS_ID_HUMIDITY && size >= 1) {
+      caps.targetHumidity = v[0] == 2 || v[0] == 3;  // msmart-ng command.py, "humidity_manual_set"
+    } else if (id == MIDEA_PROP_FRESH_AIR && size >= 1) {
+      caps.freshAir = v[0] == 1;
+    } else if (id == MIDEA_PROP_JET_COOL && size >= 1) {
+      caps.jetCool = v[0] >= 1 && v[0] <= 4;
+    } else if (id == MIDEA_PROP_OUTDOOR_SILENT && size >= 1) {
+      caps.outdoorSilent = v[0] >= 1 && v[0] <= 3 ? v[0] : 0;
+    } else if (id == MIDEA_PROP_GEAR && size >= 1) {
+      caps.gear = v[0] >= 1 && v[0] <= 3 ? v[0] : 0;
+    } else if (id == MIDEA_PROP_IECO && size >= 1) {
+      // Start and end value (msmart-ng command.py, ieco_cool and ieco_heat; a missing end counts as 0).
+      const uint8_t start = v[0], last = size >= 2 ? v[1] : 0;
+      caps.iecoCool = start == 1 || start == 3 || start == 8 || last == 1 || last == 2 || last == 8;
+      caps.iecoHeat = start == 3 || start == 4 || start == 8 || last == 2 || last == 3 || last == 8;
+      caps.ieco = caps.iecoCool || caps.iecoHeat;
     } else if (id == CAPS_ID_TEMPERATURES && size >= CAPS_TEMPERATURES_SIZE) {
       // Half degrees: min and max for cool, then auto, then heat (Capabilities.cpp:250-257).
       caps.cool = MideaRange{v[0] * 0.5f, v[1] * 0.5f};
@@ -193,15 +238,21 @@ bool mideaParseCapabilities(const uint8_t *f, size_t n, MideaCaps &caps, bool &m
 
 // Requests have no result byte: id, length, value (msmart-ng command.py:455-500).
 size_t mideaBuildPropertySet(uint8_t *out, uint8_t msgId, uint8_t proto, const MideaProp *p, size_t n) {
-  uint8_t d[24] = {MIDEA_ID_PROP_SET};
-  if (2 + 4 * n + 2 > sizeof(d)) return 0;
+  uint8_t d[MIDEA_PROP_DATA_MAX] = {MIDEA_ID_PROP_SET};
+  size_t need = 2 + 2;  // the id and the count, then the message id and the CRC-8
+  for (size_t i = 0; i < n; i++) {
+    if (p[i].len > MIDEA_PROP_VALUE_MAX) return 0;
+    need += 3 + p[i].len;
+    if (need > sizeof(d)) return 0;
+  }
   d[1] = static_cast<uint8_t>(n);
   size_t at = 2;
   for (size_t i = 0; i < n; i++) {
     d[at++] = static_cast<uint8_t>(p[i].id & 0xFF);
     d[at++] = static_cast<uint8_t>(p[i].id >> 8);
-    d[at++] = 1;
-    d[at++] = p[i].value;
+    d[at++] = p[i].len;
+    memcpy(d + at, p[i].value, p[i].len);
+    at += p[i].len;
   }
   d[at++] = msgId;
   d[at] = mideaCrc8(d, at);
@@ -212,6 +263,43 @@ size_t mideaBuildPropertyQuery(uint8_t *out, uint8_t msgId, uint8_t proto, uint1
   uint8_t d[6] = {MIDEA_ID_PROP_QUERY, 0x01, static_cast<uint8_t>(id & 0xFF), static_cast<uint8_t>(id >> 8), msgId};
   d[5] = mideaCrc8(d, 5);
   return mideaBuildFrame(out, MIDEA_T_QUERY, proto, d, sizeof(d));
+}
+
+size_t mideaBuildGroupQuery(uint8_t *out, uint8_t msgId, uint8_t proto, uint8_t group) {
+  if (!groupServed(group)) return 0;
+  uint8_t d[22] = {0x41, 0x21, 0x01, static_cast<uint8_t>(0x40 | group)};  // bytes 4..19 stay 00
+  d[20] = msgId;
+  d[21] = mideaCrc8(d, 21);
+  return mideaBuildFrame(out, MIDEA_T_QUERY, proto, d, sizeof(d));
+}
+
+bool mideaParseGroupReply(const uint8_t *f, size_t n, uint8_t group, MideaGroupData &out) {
+  if (!groupServed(group) || !mideaFrameValid(f, n) || f[MIDEA_OFS_TYPE] != MIDEA_T_QUERY) return false;
+  const uint8_t *d = f + MIDEA_OFS_DATA;
+  const size_t dn = f[MIDEA_OFS_LENGTH] - MIDEA_OFS_DATA;
+  // The last data byte that is read in each group; the message id and the check byte come after it.
+  const size_t last = group == 1 ? 14 : group == 2 ? 5 : group == 5 ? 10 : 11;
+  if (dn < last + 3 || d[0] != MIDEA_ID_GROUP || (d[3] & 0x0F) != group || !groupCheckValid(d, dn)) return false;
+  // Offsets and scales: reference/MIDEA_GROUPS.md.
+  if (group == 1) {
+    out.compressorHz = d[4];
+    out.compressorTargetHz = d[5];
+    out.compressorAmps = d[7];
+    out.supplyVolts = d[8];
+    out.coilIndoor = groupTemperature(d[11], 30);
+    out.coilOutdoor = groupTemperature(d[12], 50);
+    out.discharge = noGroupReading(d[14]) ? NAN : static_cast<float>(d[14]);
+  } else if (group == 2) {
+    out.indoorFanTargetRpm = static_cast<uint16_t>(d[4] * 8);
+    out.indoorFanRpm = static_cast<uint16_t>(d[5] * 8);
+  } else if (group == 5) {
+    out.humidity = d[4];
+    out.defrost = d[10] != 0;
+    out.outdoorFanRpm = static_cast<uint16_t>(d[8] * 8);
+  } else {
+    out.outdoorPowerW = static_cast<uint16_t>(d[10] | (d[11] << 8));
+  }
+  return true;
 }
 
 bool mideaParsePropertyReply(const uint8_t *f, size_t n, MideaPropEntry *out, size_t max, size_t &count,
@@ -229,7 +317,9 @@ bool mideaParsePropertyReply(const uint8_t *f, size_t n, MideaPropEntry *out, si
     const size_t size = d[at + 3];
     if (size > end - at - 4) break;
     out[count++] = MideaPropEntry{static_cast<uint16_t>(d[at] | (d[at + 1] << 8)), d[at + 2],
-                                  static_cast<uint8_t>(size), static_cast<uint8_t>(size ? d[at + 4] : 0)};
+                                  static_cast<uint8_t>(size), static_cast<uint8_t>(size ? d[at + 4] : 0)
+                                  , static_cast<uint8_t>(size >= 2 ? d[at + 5] : 0)
+    };
     at += 4 + size;
   }
   return true;
@@ -280,15 +370,15 @@ uint8_t mideaSignalLevel(int32_t dbm) {
   return level;
 }
 
-// Data byte 0 is C0. The data length is the length byte minus 10 (include/Frame/Frame.h:17); its last byte is the
-// check byte, so a field exists only at an index below that. A reply without bytes 0..10 is not a status; the later
-// fields are read only where the reply has them, a temperature it does not have is NAN.
+// Data byte 0 is C0. The data length is the length byte minus 10 (include/Frame/Frame.h:17); its last two bytes are
+// the message id and the check byte, so a field exists only at an index below those. A reply without bytes 0..10 is not
+// a status; the later fields are read only where the reply has them, a temperature it does not have is NAN.
 bool mideaParseStatus(const uint8_t *f, size_t n, MideaStatus &s) {
   if (!mideaFrameValid(f, n)) return false;
   const uint8_t *d = f + MIDEA_OFS_DATA;
   size_t dn = f[MIDEA_OFS_LENGTH] - MIDEA_OFS_DATA;
   if (d[0] != MIDEA_ID_STATUS || dn < STATUS_MIN_DATA) return false;  // FrameData.h:21
-  size_t fields = dn - 1;
+  size_t fields = dn - 2;
 
   s.power = (d[1] & B1_POWER) != 0;
   s.mode = static_cast<uint8_t>(d[2] >> B2_MODE_SHIFT);
@@ -316,6 +406,14 @@ bool mideaParseStatus(const uint8_t *f, size_t n, MideaStatus &s) {
   else s.preset = MP_NONE;
 
   memcpy(s.raw, d + 1, sizeof(s.raw));
+  // msmart-ng command.py, StateResponse: error code payload[16], filter alert payload[13] & 0x20, display on
+  // payload[14] != 0x70, Follow-Me payload[8] & 0x80, target humidity payload[19] & 0x7F. The MRCOOL's captured status
+  // (measured on an MRCOOL unit, 2026-12-28) has d[8]=00, d[13]=0C, d[14]=00, d[16]=00, d[19]=00.
+  s.error = fields > 16 ? d[16] : -1;
+  s.filterAlert = fields > 13 ? (d[13] & 0x20) != 0 : -1;
+  s.display = fields > 14 ? d[14] != 0x70 : -1;
+  s.followMe = (d[8] & 0x80) != 0;  // within the bytes every status holds (STATUS_MIN_DATA)
+  s.targetHumidity = fields > 19 ? d[19] & 0x7F : -1;
   return true;
 }
 
@@ -357,7 +455,8 @@ bool mideaDecodeStatus(const uint8_t *f, size_t n, ClimateState &st, uint8_t *un
   st.target = s.target;
   st.room = s.indoor;
   st.outdoor = s.outdoor;
-  st.error = 0;  // the status data of the source carries no error code
+  st.errorKnown = s.error >= 0;  // a status that ends before d[16] carries no error code
+  st.error = st.errorKnown ? static_cast<uint8_t>(s.error) : 0;
   if (unknown) *unknown = skipped;
   return true;
 }

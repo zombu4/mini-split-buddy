@@ -6,8 +6,8 @@ extern "C" {
 #include <spi_flash.h>  // flashchip (tools/sdk/include/spi_flash.h:49)
 }
 
-// The header of a 1 MB image gives a chip size of 1 MB, and the ROM's flash routines take their bound from
-// flashchip->chip_size. It is raised to 4 MB while one of these lives; nothing may yield in between.
+// The ROM's flash routines take their bound from flashchip->chip_size, which is the size the running image's header
+// gives. It is set to 4 MB while one of these lives; nothing may yield in between.
 struct Wide {
   uint32_t was;
   Wide() : was(flashchip->chip_size) { flashchip->chip_size = 0x400000; }

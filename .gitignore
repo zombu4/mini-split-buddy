@@ -10,3 +10,13 @@ reference/auxhw.md
 .DS_Store
 .vscode/
 __pycache__/
+# the rendering check's playwright-core (test/native/render)
+test/native/render/node_modules/
+# signing keys never enter the repository (tools/make_release_keys.py); the two TEST keys are public throwaways
+*.pem
+*.key
+*.der
+*.p8
+*.p12
+!test/native/test_keys/TEST-ONLY-release.pem
+!test/native/test_keys/TEST-ONLY-backup.pem

@@ -1,9 +1,11 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Host-side test of src/config.cpp: defaults, save/load, the two flash copies and the migration of older records.
+// Host-side test of src/config.cpp: defaults, save/load, the two flash copies and the migration of older records, with
+// src/vault.cpp linked as in the firmware.
 // Built with NO_SITE_SECRETS so the site values of src/secrets.h do not take part.
 // Build and run: sh test/native/run.sh
 #include "build_defaults.h"
 #include "config.h"
+#include "vault.h"
 
 uint32_t fake_ms = 1000;
 EspStub ESP;  // chip id 0x123456
@@ -12,14 +14,19 @@ static int fails = 0, checks = 0;
 static void expect(bool ok, const char *what) { checks++; if (!ok) { fails++; printf("FAIL: %s\n", what); } }
 static bool eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 
-// The two settings sectors in the fake flash: copy A at the EEPROM sector, copy B below it.
-static const uint32_t SECTOR_A = 0xFB, SECTOR_B = 0xFA;
+// The two settings sectors in the fake flash: copy A at the EEPROM sector, copy B the last one below _FS_end; the
+// vault's two slots; and the two copies of the 1 MB layout, which are only read and erased.
+static const uint32_t SECTOR_A = 0x3FB, SECTOR_B = 0x3EF, SLOT_A = 0x3F6, SLOT_B = 0x3F7;
 static uint8_t *copyA() { return fakeFlash.mem + SECTOR_A * 4096; }
 static uint8_t *copyB() { return fakeFlash.mem + SECTOR_B * 4096; }
+static uint8_t *oldA() { return fakeFlash.mem + 0xFB * 4096; }
+static uint8_t *oldB() { return fakeFlash.mem + 0xFA * 4096; }
 
 // An erased chip that works, with the operation counts at zero.
 static void blankFlash() {
   memset(fakeFlash.mem, 0xFF, sizeof(fakeFlash.mem));
+  // Sector 0 holds the bootloader on a dongle and is never blank; the address check compares it (vault.cpp).
+  for (int i = 0; i < 4096; i++) fakeFlash.mem[i] = static_cast<uint8_t>(i * 7);
   fakeFlash.erases = fakeFlash.writes = 0;
   fakeFlash.readFailSector = -1;
   fakeFlash.eraseFails = fakeFlash.writeFails = false;
@@ -205,20 +212,23 @@ static void defaults_use_device_name() {
   expect(c.uart_mode == UART_HW0 && c.tx_pin == 1 && c.rx_pin == 3, "default wiring");
 }
 
-static void load_migrates_without_writing() {
+static void load_migrates_without_writing(bool fromOld) {
   ConfigV2 o = makeV2();
   blankFlash();
-  memcpy(copyA(), &o, sizeof(o));
+  uint8_t *const at = fromOld ? oldA() : copyA();
+  uint8_t *const first = fromOld ? copyA() : copyB();  // where the first save goes
+  memcpy(at, &o, sizeof(o));
   expect(configLoad(), "v2 sector loads");
   expect(cfg.version == CONFIG_VERSION && eq(cfg.wifi_ssid, "net") && eq(cfg.mqtt_host, "m"), "loaded settings");
-  expect(fakeFlash.writes == 0 && fakeFlash.erases == 0 && !memcmp(copyA(), &o, sizeof(o)),
+  expect(fakeFlash.writes == 0 && fakeFlash.erases == 0 && !memcmp(at, &o, sizeof(o)),
          "flash untouched by load");
 
   cfg.protocol = 2;
   cfg.proto_detected = 1;
   cfg.haier_variant = 1;
   expect(configSave(), "save");
-  expect(!memcmp(copyA(), &o, sizeof(o)) && seqOf(copyB()) == 1, "first save goes to B, the old record stays");
+  expect(!memcmp(at, &o, sizeof(o)) && seqOf(first) == 1 && vaultState() == VAULT_OK,
+         "first save goes to the other sector, the old record stays");
   memset(&cfg, 0, sizeof(cfg));
   expect(configLoad(), "saved sector loads");
   expect(cfg.protocol == 2 && cfg.proto_detected == 1 && cfg.haier_variant == 1 && eq(cfg.wifi_ssid, "net"),
@@ -260,7 +270,7 @@ static ConfigV4 makeV4(const Config &c) {
 
 // A version-4 record, sealed with its trailer as that version stores it: every setting is carried over, the self clean
 // ones included, and the fixed offset becomes the rule of that offset.
-static void migrate_v4_keeps_every_setting() {
+static void migrate_v4_keeps_every_setting(bool fromOld) {
   static_assert(sizeof(ConfigV4) == 772 && offsetof(ConfigV4, crc) == 768, "version-4 layout");
   ConfigV2 v2 = makeV2();
   Config from;
@@ -279,8 +289,9 @@ static void migrate_v4_keeps_every_setting() {
   blankFlash();
   ConfigTrailer t = {CONFIG_TRAILER_MAGIC, 7, o.crc, 0, 0};
   t.crc = configCrcBytes(reinterpret_cast<const uint8_t *>(&t), offsetof(ConfigTrailer, crc));
-  memcpy(copyB(), &o, sizeof(o));
-  memcpy(copyB() + sizeof(o), &t, sizeof(t));
+  uint8_t *const at = fromOld ? oldB() : copyB();
+  memcpy(at, &o, sizeof(o));
+  memcpy(at + sizeof(o), &t, sizeof(t));
   Config c;
   expect(configReadStored(c), "v4 sector loads");
   expect(fakeFlash.writes == 0 && fakeFlash.erases == 0, "flash untouched by load");
@@ -290,10 +301,11 @@ static void migrate_v4_keeps_every_setting() {
   expect(!memcmp(&c, &from, sizeof(c)), "every setting kept");
 
   uint8_t before[4096];
-  memcpy(before, copyB(), sizeof(before));
+  memcpy(before, at, sizeof(before));
   Config again;
-  expect(configWrite(c) && configReadStored(again) && !memcmp(&again, &from, sizeof(again)) && seqOf(copyA()) == 8 &&
-             !memcmp(copyB(), before, sizeof(before)),
+  // From the other layout's copy, the save is the first one here.
+  expect(configWrite(c) && configReadStored(again) && !memcmp(&again, &from, sizeof(again)) &&
+             seqOf(copyA()) == (fromOld ? 1 : 8) && !memcmp(at, before, sizeof(before)),
          "saved as the current version into the other copy, the version-4 record left");
 
   // A stored offset of 0 is UTC, whatever zone a build has as its default; so is an offset out of range.
@@ -312,7 +324,7 @@ static void migrate_v4_keeps_every_setting() {
 }
 
 // A version-3 record: every field the two versions share is carried over, the self clean fields get their defaults.
-static void migrate_v3_keeps_every_setting() {
+static void migrate_v3_keeps_every_setting(bool fromOld) {
   ConfigV2 v2 = makeV2();
   Config from;
   expect(configMigrate(bytes(v2), sizeof(v2), from), "source settings");
@@ -331,7 +343,9 @@ static void migrate_v3_keeps_every_setting() {
   o.crc = configCrcBytes(reinterpret_cast<const uint8_t *>(&o), offsetof(ConfigV3, crc));
 
   blankFlash();
-  memcpy(copyA(), &o, sizeof(o));
+  uint8_t *const at = fromOld ? oldA() : copyA();
+  uint8_t *const first = fromOld ? copyA() : copyB();
+  memcpy(at, &o, sizeof(o));
   Config c;
   expect(configReadStored(c), "v3 sector loads");
   expect(fakeFlash.writes == 0 && fakeFlash.erases == 0, "flash untouched by load");
@@ -344,9 +358,9 @@ static void migrate_v3_keeps_every_setting() {
   expect(c.clean_armed_since == 0, "schedule not yet in force");
 
   Config again;
-  expect(configWrite(c) && configReadStored(again) && !memcmp(&again, &from, sizeof(again)) && seqOf(copyB()) == 1 &&
-             !memcmp(copyA(), &o, sizeof(o)),
-         "saved as the current version into B, every setting kept, A left");
+  expect(configWrite(c) && configReadStored(again) && !memcmp(&again, &from, sizeof(again)) && seqOf(first) == 1 &&
+             !memcmp(at, &o, sizeof(o)),
+         "saved as the current version into the other sector, every setting kept, the old record left");
 
   o.wifi_ssid[0] ^= 1;
   expect(!configMigrate(reinterpret_cast<const uint8_t *>(&o), sizeof(o), c), "damaged v3 record rejected");
@@ -360,9 +374,10 @@ static void blank_sector_gives_defaults() {
 
 // Safe mode with compiled defaults reads and writes the stored record beside cfg.
 static void stored_record_beside_cfg() {
+  blankFlash();
   configDefaults(cfg);
   strcpy(cfg.wifi_ssid, "home");
-  expect(configSave(), "save");
+  expect(configSave() && vaultState() == VAULT_OK, "save, in the vault too");
   configDefaults(cfg);  // what BOOT_SAFE_DEFAULTS does
   Config s;
   expect(configReadStored(s) && eq(s.wifi_ssid, "home"), "stored record read");
@@ -386,13 +401,14 @@ static void clean_sent_day_stored() {
   strcpy(cfg.hostname, "unsaved");  // a change in RAM only must not reach flash with the date
   fakeFlash.writes = 0;
   expect(configStoreCleanSentDay(cfg, 20821) && cfg.clean_sent_day == 20821, "stored");
-  expect(fakeFlash.writes == 1, "one write");
+  // A save is one write of a copy and two of a vault slot, the magic last.
+  expect(fakeFlash.writes == 3, "one copy and one vault slot written");
   Config s;
   expect(configReadStored(s) && s.clean_sent_day == 20821 && eq(s.wifi_ssid, "home") && !eq(s.hostname, "unsaved"),
          "date stored, settings kept");
-  expect(configStoreCleanSentDay(cfg, 20821) && fakeFlash.writes == 1, "same date: no write");
-  expect(configStoreCleanArmedSince(cfg, 1798945200) && cfg.clean_armed_since == 1798945200 && fakeFlash.writes == 2,
-         "armed time stored with one write");
+  expect(configStoreCleanSentDay(cfg, 20821) && fakeFlash.writes == 3, "same date: no write");
+  expect(configStoreCleanArmedSince(cfg, 1798945200) && cfg.clean_armed_since == 1798945200 && fakeFlash.writes == 6,
+         "armed time stored with one save");
   expect(configReadStored(s) && s.clean_armed_since == 1798945200 && s.clean_sent_day == 20821 &&
              eq(s.wifi_ssid, "home") && !eq(s.hostname, "unsaved"),
          "armed time stored, settings kept");
@@ -410,15 +426,10 @@ static void newest_copy_wins() {
   expect(saveSsid("one") && seqOf(copyA()) == 1 && erased(copyB()), "blank chip: first save in A");
   expect(saveSsid("two") && seqOf(copyB()) == 2 && seqOf(copyA()) == 1 && storedSsid("two"), "second save in B");
   expect(saveSsid("three") && seqOf(copyA()) == 3 && seqOf(copyB()) == 2 && storedSsid("three"), "third save in A");
-  expect(fakeFlash.erases == 3 && fakeFlash.writes == 3, "one erase and one write for each save");
-  for (uint32_t i = 0; i < SECTOR_B * 4096; i++)
-    if (fakeFlash.mem[i] != 0xFF) {
-      expect(false, "nothing written below copy B");
-      break;
-    }
-  for (uint32_t i = (SECTOR_A + 1) * 4096; i < sizeof(fakeFlash.mem); i++)
-    if (fakeFlash.mem[i] != 0xFF) {
-      expect(false, "nothing written above copy A");
+  expect(fakeFlash.erases == 6 && fakeFlash.writes == 9, "each save: one copy and one vault slot");
+  for (uint32_t s = 1; s < sizeof(fakeFlash.mem) / 4096; s++)
+    if (s != SECTOR_A && s != SECTOR_B && s != SLOT_A && s != SLOT_B && !erased(fakeFlash.mem + s * 4096)) {
+      expect(false, "nothing written outside the two copies and the two vault slots");
       break;
     }
 
@@ -602,8 +613,17 @@ static void factory_reset_erases_the_old_settings() {
     expect(saves == 1 ? erased(copyA()) && seqOf(copyB()) == 2 : erased(copyB()) && seqOf(copyA()) == 3,
            "defaults in the other copy, the old one erased");
     expect(storedSsid(""), "defaults stored");
+    Config vaulted;
+    expect(vaultReadRecord(vaulted) && !vaulted.wifi_ssid[0], "defaults in the vault");
     expect(configFactoryReset() && storedSsid(""), "a second reset keeps them");
   }
+
+  // The 1 MB layout's copies hold passwords too.
+  blankFlash();
+  const ConfigV2 o = makeV2();
+  memcpy(oldA(), &o, sizeof(o));
+  memcpy(oldB(), &o, sizeof(o));
+  expect(configFactoryReset() && erased(oldA()) && erased(oldB()) && storedSsid(""), "the old copies are erased");
 
   // Power lost while writing the defaults: the old settings are still there.
   blankFlash();
@@ -627,18 +647,66 @@ static void no_write_during_an_upload() {
   expect(saveSsid("new") && storedSsid("new"), "released");
 }
 
+// The off switch of "Unit holds its own temperature in AUTO" lives in the bytes that were padding: every earlier record
+// reads as on, and only the whole pattern is off.
+static void aux_auto_mark_stored() {
+  configDefaults(cfg);
+  expect(auxAutoOwn(cfg) && !cfg.aux_auto_mark[0] && !cfg.aux_auto_mark[1] && !cfg.aux_auto_mark[2],
+         "auto: defaults are on");
+  Config out;
+  const ConfigV2 v2 = makeV2();
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v2), sizeof(v2), out) && auxAutoOwn(out), "auto: v2 on");
+  ConfigV3 v3;
+  memset(&v3, 0, sizeof(v3));
+  v3.magic = CONFIG_MAGIC;
+  v3.version = 3;
+  v3.size = sizeof(v3);
+  v3.crc = configCrcBytes(reinterpret_cast<const uint8_t *>(&v3), offsetof(ConfigV3, crc));
+  memset(&out, 0xFF, sizeof(out));
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v3), sizeof(v3), out) && auxAutoOwn(out), "auto: v3 on");
+  ConfigV4 v4;
+  memset(&v4, 0, sizeof(v4));
+  v4.magic = CONFIG_MAGIC;
+  v4.version = 4;
+  v4.size = sizeof(v4);
+  seal(v4);
+  memset(&out, 0xFF, sizeof(out));
+  expect(configMigrate(reinterpret_cast<const uint8_t *>(&v4), sizeof(v4), out) && auxAutoOwn(out), "auto: v4 on");
+
+  // A version 5 record with one byte of the pattern wrong, whichever it is, is on.
+  for (int wrong = 0; wrong < 3; wrong++) {
+    blankFlash();
+    configDefaults(cfg);
+    memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+    cfg.aux_auto_mark[wrong] ^= 1;
+    expect(configSave(), "save");
+    memset(&cfg, 0, sizeof(cfg));
+    expect(configLoad() && auxAutoOwn(cfg), "auto: two bytes of three are on");
+  }
+  blankFlash();
+  configDefaults(cfg);
+  memcpy(cfg.aux_auto_mark, AUX_AUTO_SEND, 3);
+  expect(configSave(), "save");
+  memset(&cfg, 0, sizeof(cfg));
+  expect(configLoad() && !auxAutoOwn(cfg), "auto: off survives save and load");
+  expect(configFactoryReset() && configReadStored(out) && auxAutoOwn(out), "auto: a factory reset is on");
+}
+
 int main() {
+  aux_auto_mark_stored();
   clean_sent_day_stored();
   migrate_v2_keeps_wifi();
-  migrate_v3_keeps_every_setting();
-  migrate_v4_keeps_every_setting();
+  for (bool fromOld : {false, true}) {
+    migrate_v3_keeps_every_setting(fromOld);
+    migrate_v4_keeps_every_setting(fromOld);
+    load_migrates_without_writing(fromOld);
+  }
   stored_record_beside_cfg();
   migrate_v2_keeps_every_setting();
   unproven_wiring_not_kept();
   bad_crc_rejected();
   foreign_records_rejected();
   defaults_use_device_name();
-  load_migrates_without_writing();
   blank_sector_gives_defaults();
   newest_copy_wins();
   torn_write_keeps_the_other_copy();

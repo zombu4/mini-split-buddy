@@ -25,6 +25,7 @@ void diagBegin();                    // first in setup(), after safeModeBegin():
 void diagLoop();                     // end of every loop() pass: feeds the stall watchdog, heartbeat every 10 s
 void diagSetPhase(DiagPhase p);      // before each module call in loop()
 void diagFeed();                     // from long operations inside one loop() pass
+void diagHeapSample();               // ESP8266: the heap minima now, for an upload (loop() does not run meanwhile)
 void diagPause(bool paused);         // stall watchdog off while a flash write runs
 void diagNoteHttp();                 // an HTTP request arrived
 void diagNoteDisconnect(uint8_t reason);

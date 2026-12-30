@@ -1,7 +1,6 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// upload.h - what decides whether an uploaded firmware file is installed, for POST /update of all builds and for
-// ArduinoOTA of the regular and 4 MB ones. updateRoom() and discardUpdate() of web.h are here too. The transition
-// firmware takes what transition/policy.h allows; the others what imagecheck.h accepts.
+// upload.h - what decides whether an uploaded firmware file is installed, for POST /update and for ArduinoOTA: what
+// imagecheck.h accepts. updateRoom() and discardUpdate() of web.h are here too.
 #pragma once
 #include <Arduino.h>
 #include "web.h"
@@ -20,8 +19,26 @@ const String &uploadError();  // why the file was refused; empty if it was not
 // For the handler that answers the request: true if a checked image is waiting for the restart.
 bool uploadTake();
 
-#ifndef MSB_TRANSITION
+// The signed builds. Who sends the file, after uploadNew(), which stands for a manual upload without ?testbuild=1.
+struct UploadSource {
+  bool online = false;     // the dongle downloads it (online.h)
+  bool testbuild = false;  // ?testbuild=1
+  bool offerPre = false;   // "Offer pre-releases"
+  uint32_t expect = 0;     // online: the number of the release tag
+};
+void uploadSource(const UploadSource &from);
+// Where Updater.begin() takes its buffer on the ESP8266 4 MB build: in the second heap for a file a user sends, in the
+// main heap for a download, whose further connections need the second heap's room (hal/esp8266/tls_budget.h; the
+// buffer is UPDATER of INSTALL_HELD there).
+inline bool updaterInSecondHeap(const UploadSource &from) { return !from.online; }
+const char *uploadNote();    // for the answer after uploadTake(): what was installed, or nullptr
+const char *releaseAsset();  // the release file of this kind of dongle
+uint32_t releaseRunning();   // the number of the running release (relsig.h)
+// Before a download: stops what an update stops, where that has to happen before the connection is made (ESP8266,
+// with uploadBegin's vault rule). Why not, or nullptr.
+const char *uploadPrepare();
+
 // ArduinoOTA's onStart and onProgress.
 void otaStarted(int command);
 void otaProgress(unsigned int done, unsigned int total);
-#endif
+void otaEnded();  // ArduinoOTA's onEnd: an image otaProgress() did not accept is not installed

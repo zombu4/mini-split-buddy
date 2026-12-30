@@ -30,6 +30,14 @@ The dongle publishes climate, sensor, binary sensor, switch, number and select e
 **Channels.** The climate entity gives mode, target temperature, current temperature, fan mode and swing
 ([Climate, 3.4.0](https://raw.githubusercontent.com/openhab/openhab-addons/3.4.0/bundles/org.openhab.binding.mqtt.homeassistant/src/main/java/org/openhab/binding/mqtt/homeassistant/internal/component/Climate.java)).
 Further channels depend on the unit: see the entity table in [api.md](api.md#home-assistant-discovery).
+With an AUX unit (4 MB build), while the setting "Unit holds its own temperature in AUTO" is on
+(default), the dongle sends no target temperature in `auto`: a command is refused (`<prefix>/error`) and the sitemap or
+widget control has no effect there.
+A Midea unit that announces fresh air, jet cool, quiet outdoor unit, iECO or gear (4 MB build) gets
+channels for them. They are untested: not tried on any unit, nor with openHAB.
+With a TCL or a Haier smartAir2 unit (4 MB build) there is also a **Unit code** channel: the code
+numbers the unit sends (`42, 49`, or `none`), whose meaning is not known or not confirmed. It is no alarm. Not tried
+with openHAB or with such a unit.
 
 **Items.** openHAB does not create Items or place the unit in its model by itself. In MainUI, open the Thing's
 **Channels** tab and use **Add Equipment to Model** ([tutorial](https://www.openhab.org/docs/tutorial/model.html)).
@@ -105,6 +113,10 @@ String MiniSplit_Error  "Refused command [%s]" { channel="mqtt:topic:minisplit:e
 The `clean` channel is only useful with a unit that can run a self clean (AUX, Haier hOn, Midea units that report the
 function).
 
+With an AUX unit (4 MB build), while the setting "Unit holds its own temperature in AUTO" is on
+(default), the dongle sends no target in `auto`: a command to the `target` channel is refused (the reason arrives on
+`<prefix>/error`), and the sitemap or widget control has no effect there.
+
 ## HTTP
 
 Add-ons: the [HTTP binding](https://www.openhab.org/addons/bindings/http/), the JSONPath transformation, and
@@ -151,3 +163,7 @@ Switch MiniSplit_Sleep  "Sleep"            { channel="http:url:minisplit:sleep" 
 
 Send the mode names of the API (`off`, `auto`, `cool`, `dry`, `heat`, `fan_only`). Switch off with `off` as the mode.
 Which fan speeds, swing values and switches the unit has is in `GET /api/v1/capabilities`; leave out what it lacks.
+
+With an AUX unit (4 MB build), while the setting "Unit holds its own temperature in AUTO" is on
+(default), the dongle sends no target in `auto`: a command to the `target` channel is answered with HTTP 409, and the
+sitemap or widget control has no effect there.

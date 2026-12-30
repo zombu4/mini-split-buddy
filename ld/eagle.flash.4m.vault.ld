@@ -2,7 +2,7 @@
    sketch      @0x40200000 (~1019KB)
    empty       up to 0x40500000: update staging below _FS_start
    filesystem  @0x40500000 - 0x405F0000: not used; its last sector (0x405EF000) is settings copy B
-   vault       @0x405F0000 - 0x405FA000: src/vault.h
+   vault       @0x405F0000 - 0x405FA000: src/vault.h (settings vault and the online update's switches)
    eeprom      @0x405FB000: settings copy A
    rfcal       @0x405FC000
    wifi        @0x405FD000 */

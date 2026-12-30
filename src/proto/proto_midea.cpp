@@ -5,9 +5,14 @@
 //   src/Appliance/ApplianceBase.cpp, include/Appliance/ApplianceBase.h        request queue, timing, network frames
 //   src/Appliance/AirConditioner/AirConditioner.cpp                           status poll, set logic, presets
 //   include/Helpers/Helpers.h:25                                              Optional::hasUpdate: "field changed"
-// The property frames (B0 / B1: self clean, breeze away, swing angles) are not in that library; midea_frame.h cites
-// msmart-ng and midea-local for them.
+// The property frames (B0 / B1: self clean, breeze away, swing angles, fresh air, jet cool,
+// quiet outdoor unit, iECO and gear) are not in that library; midea_frame.h cites msmart-ng and midea-local for them.
+// The last five come from the published sources only: none has been tried on a unit.
 #include "proto_midea.h"
+#include <new>
+#ifdef ARDUINO_ARCH_ESP8266
+#include "../hal/esp8266/tls_budget.h"
+#endif
 #include "midea_frame.h"
 #include "../acuart.h"
 #include "../bridge.h"
@@ -18,6 +23,9 @@
 #include <strings.h>
 
 namespace {
+
+const char NAME[] = "Midea";
+bool beeperSetting = false;  // kept while the module does not exist, as across begin()
 
 // Timing and retries (include/Appliance/ApplianceBase.h:150-155): at least 1000 ms between frames sent, 2000 ms to
 // wait for an answer, 3 sends of a request in all.
@@ -53,19 +61,39 @@ const uint8_t CLEAN_READ_MISSES = 3;
 // that unit reports while it holds no fixed angle, so it is read and shown, never written or restored.
 bool anglePosition(long n) { return n == 1 || n == 25 || n == 50 || n == 75 || n == 100; }
 // RestoreSnap::data of this module: mode (MideaMode), set point in half degrees, raw fan byte, raw swing nibble,
-// preset, flags, vertical and horizontal swing angle (SNAP_NO_ANGLE: not known).
-enum SnapAt : uint8_t { SN_MODE, SN_TARGET, SN_FAN, SN_SWING, SN_PRESET, SN_FLAGS, SN_ANGLE_V, SN_ANGLE_H };
+// preset, flags, vertical and horizontal swing angle (SNAP_NO_ANGLE: not known). Then the fresh-air
+// speed (0 = off), the gear level (0 = not known; no level is 0) and SNAP_* bits of the further controls; all three
+// are 0 in a snapshot taken without them, which restores none.
+enum SnapAt : uint8_t {
+  SN_MODE, SN_TARGET, SN_FAN, SN_SWING, SN_PRESET, SN_FLAGS, SN_ANGLE_V, SN_ANGLE_H,
+  SN_FRESH, SN_GEAR, SN_MORE,
+};
+const uint8_t SNAP_FRESH_KNOWN = 0x01, SNAP_JET_KNOWN = 0x02, SNAP_JET_ON = 0x04, SNAP_SILENT_KNOWN = 0x08,
+              SNAP_SILENT_ON = 0x10, SNAP_IECO_KNOWN = 0x20, SNAP_IECO_ON = 0x40;
 const uint8_t SNAP_IONIZER = 0x01, SNAP_FAHRENHEIT = 0x02, SNAP_BREEZE_KNOWN = 0x04, SNAP_BREEZE_ON = 0x08;
 const uint8_t SNAP_NO_ANGLE = 0xFF;
 
 // The properties read and written with B1 / B0 frames, in the order they are first read: self clean goes first.
-enum PropIx : uint8_t { PI_CLEAN, PI_BREEZE, PI_ANGLE_V, PI_ANGLE_H, PI_COUNT };
+enum PropIx : uint8_t {
+  PI_CLEAN, PI_BREEZE, PI_ANGLE_V, PI_ANGLE_H,
+  PI_FRESH, PI_JET, PI_SILENT, PI_IECO, PI_GEAR,
+  PI_COUNT
+};
 const uint16_t PROP_IDS[PI_COUNT] = {MIDEA_PROP_SELF_CLEAN, MIDEA_PROP_BREEZE_AWAY, MIDEA_PROP_SWING_ANGLE_V,
-                                     MIDEA_PROP_SWING_ANGLE_H};
-constexpr uint8_t propBit(uint8_t i) { return static_cast<uint8_t>(1u << i); }
-const uint8_t PROP_ALL = (1u << PI_COUNT) - 1;
+                                     MIDEA_PROP_SWING_ANGLE_H,
+                                     MIDEA_PROP_FRESH_AIR, MIDEA_PROP_JET_COOL, MIDEA_PROP_OUTDOOR_SILENT,
+                                     MIDEA_PROP_IECO, MIDEA_PROP_GEAR,
+};
+// A set of properties, one bit per PropIx.
+using PropMask = uint16_t;
+constexpr PropMask propBit(uint8_t i) { return static_cast<PropMask>(1u << i); }
+const PropMask PROP_ALL = (1u << PI_COUNT) - 1;
 // A routine property read takes the place of one request after this many status polls.
 const uint8_t PROP_EVERY = 5;
+// The group queries (midea_frame.h) take routine read slots in turn with the properties (midea-props-design.md,
+// Addendum 22 critique B5). A group that misses this many answers in a row is not asked again before the link is lost
+// or the module starts again.
+const uint8_t GROUP_MISSES = 3;
 // Breeze away on the wire: 02 on, 01 off (msmart-ng command.py:143-144, 166-167; midea-local message.py:1159-1165).
 // On and off were accepted and read back by the owner's MRCOOL (2026-12-28).
 const uint8_t BREEZE_RAW_ON = 2;
@@ -77,6 +105,11 @@ const char *propKey(uint8_t i) {
     case PI_CLEAN: return PSTR("self_clean");
     case PI_BREEZE: return PSTR("breeze_away");
     case PI_ANGLE_V: return PSTR("swing_angle_v");
+    case PI_FRESH: return PSTR("fresh_air");
+    case PI_JET: return PSTR("jet_cool");
+    case PI_SILENT: return PSTR("outdoor_silent");
+    case PI_IECO: return PSTR("ieco");
+    case PI_GEAR: return PSTR("gear");
     default: return PSTR("swing_angle_h");
   }
 }
@@ -86,6 +119,7 @@ enum ReqKind : uint8_t {
   RQ_PLAIN,  // status query, set frame, network notify: a status (C0) reply
   RQ_CAPS,   // the capability request: a B5 reply (AirConditioner.cpp:153-155)
   RQ_PROP,   // a property frame: a B1 / B0 reply. Queued empty and filled when it is sent.
+  RQ_GROUP,  // a group query: its C1 reply. Sent once; made from a queued RQ_PROP whose turn goes to a group.
 };
 
 // One queued request: frame type and data (with its CRC-8). The frame around it is built when it is sent, with the
@@ -155,7 +189,7 @@ const char *jsonBool(bool b) { return b ? "true" : "false"; }
 class MideaProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_MIDEA; }
-  const char *name() const override { return "Midea"; }
+  const char *name() const override { return NAME; }
   // 9600 baud 8N1 (README.md:19, 71).
   LineSettings line() const override { return LineSettings{9600, 8, 'N', 1}; }
 
@@ -190,6 +224,7 @@ class MideaProtocol : public AcProtocol {
     wireMask_ = 0;
     clearWrites();
     forgetProperties();
+    forgetGroups();
     statusOwed_ = false;
     polls_ = 0;
     nextRead_ = 0;
@@ -209,8 +244,10 @@ class MideaProtocol : public AcProtocol {
 
   // One pass in the order of ApplianceBase::loop (src/Appliance/ApplianceBase.cpp:63-91): timers, receive, send.
   void loop() override {
-    if (!running_ || !acUartActive()) return;
+    if (!running_) return;
     uint32_t now = millis();
+    expireGroups(now);
+    if (!acUartActive()) return;
 
     if (heard_ && !linkUp()) dropLink();  // silent for LINK_WINDOW_MS
 
@@ -225,6 +262,7 @@ class MideaProtocol : public AcProtocol {
         // alone and the link stays.
         if (req_.kind == RQ_CAPS) capsGivenUp_ = true;
         else if (req_.kind == RQ_PROP) propertyUnanswered();
+        else if (req_.kind == RQ_GROUP) groupUnanswered();  // counted for that group only; the link stays
         else dropLink();
         waiting_ = false;
       } else {
@@ -301,14 +339,43 @@ class MideaProtocol : public AcProtocol {
   // The unit is answering: a valid frame arrived within LINK_WINDOW_MS and no request has been given up since.
   bool linkUp() const override { return heard_ && millis() - lastFrameMs_ < LINK_WINDOW_MS; }
   const ClimateState &state() const override { return neutral_; }
+  void readings(UnitReadings &out) const override {
+    if (groupValid_[0]) {  // group 1
+      out.coilIndoor = group_.coilIndoor;
+      out.coilOutdoor = group_.coilOutdoor;
+      out.discharge = group_.discharge;
+      out.compressorHz = group_.compressorHz;
+      out.compressorTargetHz = group_.compressorTargetHz;
+      out.compressorAmps = group_.compressorAmps;
+      if (group_.supplyVolts) out.supplyVolts = group_.supplyVolts;  // 0 = no reading
+    }
+    if (groupValid_[1]) {  // group 2
+      out.indoorFanTargetRpm = group_.indoorFanTargetRpm;
+      out.indoorFanRpm = group_.indoorFanRpm;
+    }
+    if (groupValid_[2]) {  // group 5
+      out.outdoorFanRpm = group_.outdoorFanRpm;
+      out.defrost = group_.defrost;
+      if (group_.humidity >= 1 && group_.humidity <= 100) out.humidity = group_.humidity;  // 0 = no sensor
+    }
+    if (groupValid_[3]) out.outdoorPowerW = group_.outdoorPowerW;  // group 7
+    // What the status carries, while the last one is as young as a group's values have to be. The filter alert and the
+    // target humidity only of a unit whose capability reply offers them.
+    if (fresh_ && millis() - neutral_.ms <= groupStaleMs()) {
+      out.display = st_.display;
+      out.followMe = st_.followMe;
+      if (caps_.filterReminder) out.filterAlert = st_.filterAlert;
+      if (caps_.targetHumidity && st_.targetHumidity > 0) out.targetHumidity = st_.targetHumidity;
+    }
+  }
   // A set command queued or on the wire, a property waiting to be written, or a write on the wire (Addendum 17
   // critique B1).
   bool busy() const override {
     return hasPending() || sendControl_ || writeWaiting() ||
            (waiting_ && req_.kind == RQ_PROP && req_.type == MIDEA_T_CONTROL);
   }
-  uint32_t failedKeys() const override { return failed_; }
-  uint32_t replacedKeys() const override { return replaced_ & failed_; }
+  KeyMask failedKeys() const override { return failed_; }
+  KeyMask replacedKeys() const override { return replaced_ & failed_; }
   // Set frames and property writes are numbered apart: a held write keeps its number while set frames complete.
   void numbered(uint16_t seq) override {
     if (!seq) propAsked_ = false;
@@ -411,7 +478,7 @@ class MideaProtocol : public AcProtocol {
       // Switching on ends a self clean that runs: read it again.
       if (cleaning()) {
         due_ |= propBit(PI_CLEAN);
-        lag_ &= static_cast<uint8_t>(~propBit(PI_CLEAN));
+        lag_ &= static_cast<PropMask>(~propBit(PI_CLEAN));
       }
     }
     return true;
@@ -438,7 +505,7 @@ class MideaProtocol : public AcProtocol {
   }
 
   bool restoreSupported() const override { return true; }
-  // The MRCOOL's clean took 31 to 33 minutes, polled every 2 minutes (.claude/scope/measured.md 2026-12-27): an end
+  // The MRCOOL's clean took 31 to 33 minutes, polled every 2 minutes (measured on an MRCOOL unit, 2026-12-27): an end
   // before 29 minutes means it was stopped, and none by 50 minutes is given up.
   void cleanDuration(uint32_t &minS, uint32_t &maxS) const override {
     minS = 29 * 60;
@@ -467,6 +534,17 @@ class MideaProtocol : public AcProtocol {
                                                                       : SNAP_NO_ANGLE;
     out.data[SN_ANGLE_H] = caps_.swingAngleH && val_[PI_ANGLE_H] >= 0 ? static_cast<uint8_t>(val_[PI_ANGLE_H])
                                                                       : SNAP_NO_ANGLE;
+    uint8_t more = 0;
+    if (caps_.freshAir && val_[PI_FRESH] >= 0) {
+      more |= SNAP_FRESH_KNOWN;
+      out.data[SN_FRESH] = static_cast<uint8_t>(val_[PI_FRESH]);
+    }
+    if (caps_.jetCool && val_[PI_JET] >= 0) more |= val_[PI_JET] ? SNAP_JET_KNOWN | SNAP_JET_ON : SNAP_JET_KNOWN;
+    if (caps_.outdoorSilent && val_[PI_SILENT] >= 0)
+      more |= val_[PI_SILENT] ? SNAP_SILENT_KNOWN | SNAP_SILENT_ON : SNAP_SILENT_KNOWN;
+    if (caps_.ieco && val_[PI_IECO] >= 0) more |= val_[PI_IECO] ? SNAP_IECO_KNOWN | SNAP_IECO_ON : SNAP_IECO_KNOWN;
+    if (caps_.gear && val_[PI_GEAR] >= 0) out.data[SN_GEAR] = static_cast<uint8_t>(val_[PI_GEAR]);
+    out.data[SN_MORE] = more;
     return true;
   }
 
@@ -479,11 +557,11 @@ class MideaProtocol : public AcProtocol {
     const uint8_t flags = s.data[SN_FLAGS];
     // The snapshot takes the place of what a user still has queued: that has failed (Addendum 17 critique S6). A
     // property that the snapshot writes with another value counts as well.
-    const uint32_t user = queuedKeys_;
+    const KeyMask user = queuedKeys_;
     int16_t before[PI_COUNT];
     memcpy(before, want_, sizeof(before));
     clearPending();
-    const uint32_t own = keyBit(AK_MODE) | keyBit(AK_TARGET) | keyBit(AK_FAN) | keyBit(AK_SWING);
+    const KeyMask own = keyBit(AK_MODE) | keyBit(AK_TARGET) | keyBit(AK_FAN) | keyBit(AK_SWING);
     took(own);
     replace(user);
     queuedKeys_ = own;
@@ -498,6 +576,14 @@ class MideaProtocol : public AcProtocol {
       want_[PI_BREEZE] = (flags & SNAP_BREEZE_ON) ? 1 : 0;
     if (caps_.swingAngleV && anglePosition(s.data[SN_ANGLE_V])) want_[PI_ANGLE_V] = s.data[SN_ANGLE_V];
     if (caps_.swingAngleH && anglePosition(s.data[SN_ANGLE_H])) want_[PI_ANGLE_H] = s.data[SN_ANGLE_H];
+    // A speed or level that is outside the lists is not written back.
+    const uint8_t more = s.data[SN_MORE];
+    if (caps_.freshAir && (more & SNAP_FRESH_KNOWN) && freshListed(s.data[SN_FRESH])) want_[PI_FRESH] = s.data[SN_FRESH];
+    if (caps_.jetCool && (more & SNAP_JET_KNOWN)) want_[PI_JET] = (more & SNAP_JET_ON) ? 1 : 0;
+    if (caps_.outdoorSilent && (more & SNAP_SILENT_KNOWN)) want_[PI_SILENT] = (more & SNAP_SILENT_ON) ? 1 : 0;
+    if (caps_.ieco && (more & SNAP_IECO_KNOWN) && (!(more & SNAP_IECO_ON) || iecoMode(s.data[SN_MODE])))
+      want_[PI_IECO] = (more & SNAP_IECO_ON) ? 1 : 0;
+    if (gearListed(s.data[SN_GEAR])) want_[PI_GEAR] = s.data[SN_GEAR];
     for (uint8_t i = PI_BREEZE; i < PI_COUNT; i++) {
       if (want_[i] >= 0) took(propKeys(propBit(i)));
       if (before[i] >= 0 && want_[i] != before[i]) replace(propKeys(propBit(i)));
@@ -527,7 +613,7 @@ class MideaProtocol : public AcProtocol {
     append(buf, n, PSTR("{\"eco\":%s,\"turbo\":%s,\"sleep\":%s,\"freeze_protection\":%s,\"fahrenheit\":%s,"
                         "\"beeper\":%s"),
            jsonBool(st_.preset == MP_ECO), jsonBool(st_.preset == MP_TURBO), jsonBool(st_.preset == MP_SLEEP),
-           jsonBool(st_.preset == MP_FREEZE_PROTECTION), jsonBool(fahrenheit()), jsonBool(beeper_));
+           jsonBool(st_.preset == MP_FREEZE_PROTECTION), jsonBool(fahrenheit()), jsonBool(beeperSetting));
     if (caps_.activeClean && val_[PI_CLEAN] >= 0)
       append(buf, n, PSTR(",\"self_clean\":%s"), jsonBool(val_[PI_CLEAN] == 1));
     if (caps_.breezeAway && val_[PI_BREEZE] >= 0)
@@ -537,6 +623,13 @@ class MideaProtocol : public AcProtocol {
       append(buf, n, PSTR(",\"swing_angle_v\":%d"), static_cast<int>(val_[PI_ANGLE_V]));
     if (caps_.swingAngleH && val_[PI_ANGLE_H] >= 0)
       append(buf, n, PSTR(",\"swing_angle_h\":%d"), static_cast<int>(val_[PI_ANGLE_H]));
+    if (caps_.freshAir && val_[PI_FRESH] >= 0)
+      append(buf, n, PSTR(",\"fresh_air\":%d"), static_cast<int>(val_[PI_FRESH]));
+    if (caps_.jetCool && val_[PI_JET] >= 0) append(buf, n, PSTR(",\"jet_cool\":%s"), jsonBool(val_[PI_JET] == 1));
+    if (caps_.outdoorSilent && val_[PI_SILENT] >= 0)
+      append(buf, n, PSTR(",\"outdoor_silent\":%s"), jsonBool(val_[PI_SILENT] == 1));
+    if (caps_.ieco && val_[PI_IECO] >= 0) append(buf, n, PSTR(",\"ieco\":%s"), jsonBool(val_[PI_IECO] == 1));
+    if (caps_.gear && val_[PI_GEAR] >= 0) append(buf, n, PSTR(",\"gear\":%d"), static_cast<int>(val_[PI_GEAR]));
     if (lastError_[0]) append(buf, n, PSTR(",\"last_error\":\"%s\""), lastError_);
     append(buf, n, PSTR("%s"), "}");
     out = buf;
@@ -561,6 +654,33 @@ class MideaProtocol : public AcProtocol {
       return true;
     }
     if (!strcmp_P(key, PSTR("ionizer"))) { extraSwitch(out, caps_.anion); return true; }
+    if (!strcmp_P(key, PSTR("jet_cool"))) { extraSwitch(out, caps_.jetCool); return true; }
+    if (!strcmp_P(key, PSTR("outdoor_silent"))) { extraSwitch(out, caps_.outdoorSilent != 0); return true; }
+    if (!strcmp_P(key, PSTR("ieco"))) { extraSwitch(out, caps_.ieco); return true; }
+    if (!strcmp_P(key, PSTR("fresh_air"))) {
+      static const char F0[] PROGMEM = "0", F40[] PROGMEM = "40", F60[] PROGMEM = "60", F80[] PROGMEM = "80",
+                        F100[] PROGMEM = "100";
+      static const char N0[] PROGMEM = "Off", N40[] PROGMEM = "Low", N60[] PROGMEM = "Medium", N80[] PROGMEM = "High",
+                        N100[] PROGMEM = "Boost";
+      static const char *const SPEEDS[] PROGMEM = {F0, F40, F60, F80, F100, nullptr};
+      static const char *const SPEED_NAMES[] PROGMEM = {N0, N40, N60, N80, N100, nullptr};
+      out = ExtraInfo{EX_CHOICE, 0, 0, 0, SPEEDS, SPEED_NAMES, "", caps_.freshAir, nullptr};
+      return true;
+    }
+    if (!strcmp_P(key, PSTR("gear"))) {
+      // The level in percent; 100 is no limit and reads "Off". Capability value 1 has two further levels, 2 and 3 five
+      // (msmart-ng command.py:672-677).
+      static const char P100[] PROGMEM = "100", P80[] PROGMEM = "80", P75[] PROGMEM = "75", P60[] PROGMEM = "60",
+                        P50[] PROGMEM = "50", P40[] PROGMEM = "40", P20[] PROGMEM = "20", P1[] PROGMEM = "1";
+      static const char P_OFF[] PROGMEM = "Off";
+      static const char *const TWO[] PROGMEM = {P100, P75, P50, nullptr};
+      static const char *const TWO_NAMES[] PROGMEM = {P_OFF, P75, P50, nullptr};
+      static const char *const FIVE[] PROGMEM = {P100, P80, P60, P40, P20, P1, nullptr};
+      static const char *const FIVE_NAMES[] PROGMEM = {P_OFF, P80, P60, P40, P20, P1, nullptr};
+      const bool two = caps_.gear == 1;
+      out = ExtraInfo{EX_CHOICE, 0, 0, 0, two ? TWO : FIVE, two ? TWO_NAMES : FIVE_NAMES, "", caps_.gear != 0, nullptr};
+      return true;
+    }
     const bool vertical = !strcmp_P(key, PSTR("swing_angle_v"));
     if (!vertical && strcmp_P(key, PSTR("swing_angle_h"))) return false;
     // The writable positions (anglePosition above): 0 is a reading only and is not offered.
@@ -579,8 +699,8 @@ class MideaProtocol : public AcProtocol {
   // StatusData.cpp:74-97) if the mode allows it (AirConditioner.cpp:22-39; freeze protection: heat only); off clears
   // it if it is the selected one. fahrenheit switches the unit's Fahrenheit display (StatusData.h:116). beeper says
   // whether the unit beeps on the set frames sent from now on (StatusData.h:110-113); it sends nothing by itself and
-  // starts off after a restart. breeze_away and the swing angles go out as B0 property frames, the ionizer as a bit of
-  // the next set frame.
+  // starts off after a restart. breeze_away, the swing angles and the further controls (fresh_air, jet_cool,
+  // outdoor_silent, ieco, gear) go out as B0 property frames, the ionizer as a bit of the next set frame.
   bool applyExtra(const String &key, const String &val, String &err) override {
     if (silenced(err)) return false;
     const char *k = key.c_str();
@@ -590,6 +710,8 @@ class MideaProtocol : public AcProtocol {
     if (!strcmp_P(k, PSTR("breeze_away"))) return applyBreezeAway(val.c_str(), err);
     if (!strcmp_P(k, PSTR("swing_angle_v"))) return applyAngle(PI_ANGLE_V, val.c_str(), err);
     if (!strcmp_P(k, PSTR("swing_angle_h"))) return applyAngle(PI_ANGLE_H, val.c_str(), err);
+    for (uint8_t i = PI_FRESH; i < PI_COUNT; i++)
+      if (!strcmp_P(k, propKey(i))) return applyFurther(i, val.c_str(), err);
     const bool isIonizer = !strcmp_P(k, PSTR("ionizer"));
     if (!strcmp(k, "eco")) p = MP_ECO;
     else if (!strcmp(k, "turbo")) p = MP_TURBO;
@@ -607,7 +729,7 @@ class MideaProtocol : public AcProtocol {
     if (isIonizer && !caps_.anion) { err = F("not supported"); return false; }
     if (isFahrenheit || isBeeper || isIonizer) {
       if (isBeeper) {
-        beeper_ = on == 1;
+        beeperSetting = on == 1;
         took(keyBit(AK_BEEPER));
       } else if (isIonizer) {
         pending_.ionizer = static_cast<int8_t>(on);
@@ -694,7 +816,7 @@ class MideaProtocol : public AcProtocol {
     }
   }
 
-  static uint32_t presetKey(int8_t preset) {
+  static KeyMask presetKey(int8_t preset) {
     switch (preset) {
       case MP_SLEEP: return keyBit(AK_SLEEP);
       case MP_TURBO: return keyBit(AK_TURBO);
@@ -703,30 +825,36 @@ class MideaProtocol : public AcProtocol {
     }
   }
   // The keys of the properties of mask; the self clean has none.
-  static uint32_t propKeys(uint8_t mask) {
-    return ((mask & propBit(PI_BREEZE)) ? keyBit(AK_BREEZE_AWAY) : 0) |
-           ((mask & propBit(PI_ANGLE_V)) ? keyBit(AK_SWING_ANGLE_V) : 0) |
-           ((mask & propBit(PI_ANGLE_H)) ? keyBit(AK_SWING_ANGLE_H) : 0);
+  static KeyMask propKeys(PropMask mask) {
+    KeyMask keys = ((mask & propBit(PI_BREEZE)) ? keyBit(AK_BREEZE_AWAY) : 0) |
+                   ((mask & propBit(PI_ANGLE_V)) ? keyBit(AK_SWING_ANGLE_V) : 0) |
+                   ((mask & propBit(PI_ANGLE_H)) ? keyBit(AK_SWING_ANGLE_H) : 0);
+    if (mask & propBit(PI_FRESH)) keys |= keyBit(AK_FRESH_AIR);
+    if (mask & propBit(PI_JET)) keys |= keyBit(AK_JET_COOL);
+    if (mask & propBit(PI_SILENT)) keys |= keyBit(AK_OUTDOOR_SILENT);
+    if (mask & propBit(PI_IECO)) keys |= keyBit(AK_IECO);
+    if (mask & propBit(PI_GEAR)) keys |= keyBit(AK_GEAR);
+    return keys;
   }
   // The properties that wait to be written.
-  uint8_t wantMask() const {
-    uint8_t m = 0;
+  PropMask wantMask() const {
+    PropMask m = 0;
     for (uint8_t i = 0; i < PI_COUNT; i++)
       if (want_[i] >= 0) m |= propBit(i);
     return m;
   }
   // A set command for keys was taken: it is queued, and what failed before for these settings is over.
-  void accept(uint32_t keys) {
+  void accept(KeyMask keys) {
     took(keys);
     queuedKeys_ |= keys;
   }
   // A newer command for these settings: what failed before for them is over.
-  void took(uint32_t keys) {
+  void took(KeyMask keys) {
     failed_ &= ~keys;
     replaced_ &= ~keys;
   }
   // A later command turned these waiting settings off or overwrote them.
-  void replace(uint32_t keys) {
+  void replace(KeyMask keys) {
     failed_ |= keys;
     replaced_ |= keys;
     queuedKeys_ &= ~keys;
@@ -737,7 +865,7 @@ class MideaProtocol : public AcProtocol {
   void supersede() {
     const int8_t mode = pending_.mode;
     const bool off = mode == CL_OFF;
-    uint32_t gone = 0;
+    KeyMask gone = 0;
     if (mode != -1 && pending_.preset > MP_NONE && !presetAllowed(rawMode(mode), pending_.preset)) {
       gone = presetKey(pending_.preset);
       pending_.preset = -1;
@@ -750,7 +878,7 @@ class MideaProtocol : public AcProtocol {
       gone |= keyBit(AK_SWING);
       pending_.swing = -1;
     }
-    uint8_t mask = off ? wantMask() & static_cast<uint8_t>(~propBit(PI_CLEAN))
+    PropMask mask = off ? wantMask() & static_cast<PropMask>(~propBit(PI_CLEAN))
                        : mode != -1 && !breezeMode(rawMode(mode)) ? wantMask() & propBit(PI_BREEZE) : 0;
     replace(gone | propKeys(mask));
     for (uint8_t i = 0; mask; i++, mask >>= 1)
@@ -785,11 +913,17 @@ class MideaProtocol : public AcProtocol {
   bool busyCleaning() const { return cleaning() || cleanOnWire(); }
   // A setting beside a queued switch-on of the same command (mode and preset together) is taken.
   bool refusedWhileCleaning() const { return busyCleaning() && pending_.mode <= CL_OFF; }
-  uint8_t supported() const {
-    return static_cast<uint8_t>((caps_.activeClean ? propBit(PI_CLEAN) : 0) |
-                                (caps_.breezeAway ? propBit(PI_BREEZE) : 0) |
-                                (caps_.swingAngleV ? propBit(PI_ANGLE_V) : 0) |
-                                (caps_.swingAngleH ? propBit(PI_ANGLE_H) : 0));
+  PropMask supported() const {
+    PropMask m = static_cast<PropMask>((caps_.activeClean ? propBit(PI_CLEAN) : 0) |
+                                       (caps_.breezeAway ? propBit(PI_BREEZE) : 0) |
+                                       (caps_.swingAngleV ? propBit(PI_ANGLE_V) : 0) |
+                                       (caps_.swingAngleH ? propBit(PI_ANGLE_H) : 0));
+    if (caps_.freshAir) m |= propBit(PI_FRESH);
+    if (caps_.jetCool) m |= propBit(PI_JET);
+    if (caps_.outdoorSilent) m |= propBit(PI_SILENT);
+    if (caps_.ieco) m |= propBit(PI_IECO);
+    if (caps_.gear) m |= propBit(PI_GEAR);
+    return m;
   }
   bool writeWaiting() const {
     for (int16_t w : want_)
@@ -811,6 +945,8 @@ class MideaProtocol : public AcProtocol {
     cleanMisses_ = 0;
     lag_ = 0;
     readBack_ = false;
+    freshSpeed_ = 0;
+    iecoNumber_ = 0;
   }
   // A self clean that has not gone out ends with why.
   void cancelClean(CleanSend why) {
@@ -831,6 +967,8 @@ class MideaProtocol : public AcProtocol {
     }
     qLen_ = kept;
     if (waiting_ && req_.kind == RQ_PROP) waiting_ = false;
+    // A group query on the wire is given up with them. It is never queued as one (buildRead).
+    if (waiting_ && req_.kind == RQ_GROUP) waiting_ = false;
     readBack_ = false;
     lag_ = 0;
   }
@@ -841,18 +979,62 @@ class MideaProtocol : public AcProtocol {
     if (readBack_) return true;
     if (statusOwed_) return false;
     if (writeWaiting() || (due_ & supported())) return true;
-    return supported() && polls_ >= PROP_EVERY;
+    return (supported() || anyGroupAsked()) && polls_ >= PROP_EVERY;
   }
 
-  // Fill req_ for a property turn: the waiting writes as one B0 frame, else one B1 query. sends receives how often it
-  // may be sent. False if there is nothing to send after all.
+  // Whether group i of MIDEA_GROUPS is asked: only after a status on this link and once the capability request is
+  // answered or given up, not once it has missed GROUP_MISSES answers in a row, and not while a self clean runs (every
+  // property slot then reads 0x0039).
+  bool groupAsked(uint8_t i) const {
+    return fresh_ && (capsAnswered_ || capsGivenUp_) && groupMiss_[i] < GROUP_MISSES && !cleaning();
+  }
+  bool anyGroupAsked() const {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++)
+      if (groupAsked(i)) return true;
+    return false;
+  }
+  // A group's values are left out when three of its rounds have passed without an answer. A round is one slot for each
+  // property and group, a slot the status polls and the request that takes their place; the last query has its wait.
+  // At least four properties are counted, else as many as the unit has.
+  uint32_t groupStaleMs() const {
+    uint32_t properties = 0;
+    for (PropMask m = supported(); m; m >>= 1) properties += m & 1;
+    if (properties < 4) properties = 4;
+    return 3UL * (properties + MIDEA_GROUP_COUNT) * (PROP_EVERY + 1) * PERIOD_MS + TIMEOUT_MS;
+  }
+  void forgetGroups() {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++) {
+      groupValid_[i] = false;
+      groupMiss_[i] = 0;
+    }
+  }
+  void expireGroups(uint32_t now) {
+    for (uint8_t i = 0; i < MIDEA_GROUP_COUNT; i++)
+      if (groupValid_[i] && now - groupMs_[i] > groupStaleMs()) groupValid_[i] = false;
+    if (now - neutral_.ms > groupStaleMs()) neutral_.errorKnown = false;  // the status error code ages the same way
+  }
+  void groupUnanswered() {
+    if (++groupMiss_[wireGroup_] >= GROUP_MISSES) groupValid_[wireGroup_] = false;
+  }
+  // The reply to the group query on the wire; false if rx_ holds something else.
+  bool takeGroup(uint32_t now) {
+    if (!mideaParseGroupReply(rx_, rxLen_, MIDEA_GROUPS[wireGroup_], group_)) return false;
+    groupValid_[wireGroup_] = true;
+    groupMs_[wireGroup_] = now;
+    groupMiss_[wireGroup_] = 0;
+    return true;
+  }
+
+  // Fill req_ for a property turn: the waiting writes as one B0 frame, else one B1 query or, in a routine slot, a group
+  // query. sends receives how often it may be sent. False if there is nothing to send after all.
   bool buildProperty(uint8_t &sends) {
+    const bool routine = polls_ >= PROP_EVERY;
     statusOwed_ = true;
     polls_ = 0;
     const bool readBack = readBack_;
     readBack_ = false;
     if (!readBack && buildWrite(sends)) return true;
-    return buildRead(sends);
+    return buildRead(sends, routine);
   }
 
   // A set frame is queued, on the wire or about to be built.
@@ -863,26 +1045,47 @@ class MideaProtocol : public AcProtocol {
     return false;
   }
 
+  // A property with a value of one byte.
+  static MideaProp oneByte(uint16_t id, uint8_t value) {
+    return MideaProp{id, 1, {value}};
+  }
+  // The entry that writes what waits for property i.
+  MideaProp propFor(uint8_t i) const {
+    const int16_t w = want_[i];
+    if (i == PI_BREEZE) return oneByte(PROP_IDS[i], w ? BREEZE_RAW_ON : BREEZE_RAW_OFF);
+    // Fresh air: power, speed, FF (msmart-ng command.py:171-173); off goes with the speed last read.
+    if (i == PI_FRESH)
+      return MideaProp{PROP_IDS[i], 3, {static_cast<uint8_t>(w ? 1 : 0),
+                                        w ? static_cast<uint8_t>(w) : freshSpeed_, 0xFF}};
+    if (i == PI_JET) return oneByte(PROP_IDS[i], w ? 1 : 0);
+    if (i == PI_SILENT) return oneByte(PROP_IDS[i], w ? caps_.outdoorSilent : 0);
+    // iECO: frame 0, the number last read, the switch, ten 00 bytes (msmart-ng command.py:174-176).
+    if (i == PI_IECO) return MideaProp{PROP_IDS[i], 13, {0, iecoNumber_, static_cast<uint8_t>(w ? 1 : 0)}};
+    return oneByte(PROP_IDS[i], static_cast<uint8_t>(w));  // a swing angle, the gear level
+  }
+
   // The B0 frame of the waiting writes. Each is judged again on the state of now; one that the unit's state no longer
   // allows is dropped with its reason. msmart-ng appends the buzzer property to every B0 write (device.py:840-841).
   bool buildWrite(uint8_t &sends) {
     MideaProp props[PI_COUNT + 1];
     size_t n = 0;
-    uint8_t mask = 0;
+    PropMask mask = 0;
     const bool off = currentMode() == MM_OFF;
     if (want_[PI_CLEAN] >= 0) {
       if (cleaning()) {
         cancelClean(CSEND_RUNNING);
-      } else if (!setUnderWay() && !(val_[PI_CLEAN] < 0 && (due_ & propBit(PI_CLEAN))) && want_[PI_BREEZE] < 0 &&
-                 want_[PI_ANGLE_V] < 0 && want_[PI_ANGLE_H] < 0) {
+      } else if (!setUnderWay() && !(val_[PI_CLEAN] < 0 && (due_ & propBit(PI_CLEAN))) &&
+                 !(wantMask() & static_cast<PropMask>(~propBit(PI_CLEAN)))) {
         // Not ahead of a set frame or in one frame with another setting (the start switches the unit off), and not
         // before 0x0039 has been asked once.
-        props[n++] = MideaProp{MIDEA_PROP_SELF_CLEAN, 1};
+        props[n++] = oneByte(MIDEA_PROP_SELF_CLEAN, 1);
         mask = propBit(PI_CLEAN);
         want_[PI_CLEAN] = -1;
       }
     }
-    uint8_t skipped = 0;
+    PropMask skipped = 0;
+    // The data bytes used: B0 and the count, the message id and the CRC-8, and the buzzer entry that ends the frame.
+    size_t used = 2 + 2 + 4;
     // A set frame that switches the unit on has not shown in a status yet: the writes wait for it.
     const bool switching = off && (switchOn_ || (pending_.mode != -1 && rawMode(pending_.mode) != MM_OFF));
     for (uint8_t i = PI_BREEZE; i < PI_COUNT; i++) {
@@ -891,11 +1094,14 @@ class MideaProtocol : public AcProtocol {
       if (i == PI_BREEZE && want_[i] == 1 && (want_[PI_ANGLE_V] >= 0 || want_[PI_ANGLE_H] >= 0)) continue;
       // Switched on while 0x0039 still reads 1: the write waits for the read that is due.
       if (cleaning() && !off && (due_ & propBit(PI_CLEAN))) continue;
-      const bool allowed = !cleaning() && !off && (i != PI_BREEZE || breezeMode(currentMode()));
+      bool allowed = !cleaning() && !off && (i != PI_BREEZE || breezeMode(currentMode()));
+      if (i == PI_IECO && want_[i] == 1) allowed = allowed && iecoMode(currentMode());
       if (allowed) {
-        const uint8_t raw = i == PI_BREEZE ? (want_[i] ? BREEZE_RAW_ON : BREEZE_RAW_OFF)
-                                           : static_cast<uint8_t>(want_[i]);
-        props[n++] = MideaProp{PROP_IDS[i], raw};
+        const MideaProp p = propFor(i);
+        // What does not fit beside the others waits, with its command number, for a following frame.
+        if (used + 3 + p.len > MIDEA_PROP_DATA_MAX) continue;
+        used += 3 + p.len;
+        props[n++] = p;
         mask |= propBit(i);
       } else {
         skipped |= propBit(i);
@@ -912,7 +1118,7 @@ class MideaProtocol : public AcProtocol {
     const uint16_t number = propQueued_;
     if (!writeWaiting()) propQueued_ = 0;  // else what is held back keeps the number
     if (!n) return false;
-    props[n++] = MideaProp{MIDEA_PROP_BUZZER, static_cast<uint8_t>(beeper_ ? 1 : 0)};
+    props[n++] = oneByte(MIDEA_PROP_BUZZER, beeperSetting ? 1 : 0);
     uint8_t f[MIDEA_FRAME_MAX];
     fromFrame(req_, f, mideaBuildPropertySet(f, msgId_++, 0, props, n), true, false);
     req_.kind = RQ_PROP;
@@ -920,29 +1126,32 @@ class MideaProtocol : public AcProtocol {
     wireSkipped_ = skipped;
     propWire_ = number;
     due_ |= mask;  // read back whatever the answer says
-    lag_ &= static_cast<uint8_t>(~mask);
+    lag_ &= static_cast<PropMask>(~mask);
     // A self clean start is never sent twice.
     sends = (mask & propBit(PI_CLEAN)) ? 1 : ATTEMPTS;
     return true;
   }
 
-  // One property query: what is due, self clean first; else the routine read, which is 0x0039 while it reads nonzero
-  // and otherwise the supported properties in turn. Sent once: it is asked again in a later slot.
-  bool buildRead(uint8_t &sends) {
-    const uint8_t have = supported();
-    if (!have) return false;
+  // One query: the property that is due, self clean first; else the routine read. Routine reads go round the supported
+  // properties (only 0x0039 while it reads nonzero) and, in a routine slot, the groups. Sent once: it is asked again
+  // in a later slot.
+  bool buildRead(uint8_t &sends, bool routine) {
+    const PropMask have = supported();
     uint8_t ix = PI_COUNT;
     for (uint8_t i = 0; i < PI_COUNT && ix == PI_COUNT; i++)
       if (due_ & have & propBit(i)) ix = i;
-    if (ix == PI_COUNT && cleaning()) ix = PI_CLEAN;
-    for (uint8_t k = 0; k < PI_COUNT && ix == PI_COUNT; k++) {
-      const uint8_t i = static_cast<uint8_t>((nextRead_ + k) % PI_COUNT);
-      if (have & propBit(i)) {
+    const uint8_t round = PI_COUNT + MIDEA_GROUP_COUNT;  // the properties, then the groups
+    for (uint8_t k = 0; k < round && ix == PI_COUNT; k++) {
+      const uint8_t i = static_cast<uint8_t>((nextRead_ + k) % round);
+      if (i < PI_COUNT ? (cleaning() ? i == PI_CLEAN : (have & propBit(i)) != 0)
+                       : routine && groupAsked(i - PI_COUNT)) {
+        nextRead_ = static_cast<uint8_t>((i + 1) % round);
+        if (i >= PI_COUNT) return buildGroup(i - PI_COUNT, sends);
         ix = i;
-        nextRead_ = static_cast<uint8_t>((i + 1) % PI_COUNT);
       }
     }
-    due_ &= static_cast<uint8_t>(~propBit(ix));
+    if (ix == PI_COUNT) return false;
+    due_ &= static_cast<PropMask>(~propBit(ix));
     uint8_t f[MIDEA_FRAME_MAX];
     fromFrame(req_, f, mideaBuildPropertyQuery(f, msgId_++, 0, PROP_IDS[ix]), true, false);
     req_.kind = RQ_PROP;
@@ -951,9 +1160,19 @@ class MideaProtocol : public AcProtocol {
     return true;
   }
 
+  // req_ becomes the query for group i of MIDEA_GROUPS.
+  bool buildGroup(uint8_t i, uint8_t &sends) {
+    uint8_t f[MIDEA_FRAME_MAX];
+    fromFrame(req_, f, mideaBuildGroupQuery(f, msgId_++, 0, MIDEA_GROUPS[i]), true, false);
+    req_.kind = RQ_GROUP;
+    wireGroup_ = i;
+    sends = 1;
+    return true;
+  }
+
   // The property frame on the wire has had all its sends without an answer. Values keep what they were.
   void propertyUnanswered() {
-    unread_ &= static_cast<uint8_t>(~wireMask_);
+    unread_ &= static_cast<PropMask>(~wireMask_);
     if (req_.type != MIDEA_T_CONTROL) {
       if ((wireMask_ & propBit(PI_CLEAN)) && ++cleanMisses_ >= CLEAN_READ_MISSES) val_[PI_CLEAN] = -1;
       return;
@@ -968,28 +1187,39 @@ class MideaProtocol : public AcProtocol {
 
   // The write on the wire failed for the properties of mask. What its build left out is still named after it, unless a
   // command accepted since has cleared last_error.
-  void writeFailed(PGM_P format, uint8_t mask) {
-    failed_ |= propKeys(mask & static_cast<uint8_t>(~wantMask()));  // a newer value that waits is not failed
+  void writeFailed(PGM_P format, PropMask mask) {
+    failed_ |= propKeys(mask & static_cast<PropMask>(~wantMask()));  // a newer value that waits is not failed
     const bool left = wireSkipped_ && lastError_[0];
-    refusedText(format, mask);
+    // Room stays for what the build left out: "; ... not sent" at least.
+    refusedText(format, mask, false, left ? 14 : 0);
     if (left) refusedText(PSTR("%s not sent"), wireSkipped_, true);
   }
 
-  // last_error naming every property of mask, separated by ", "; unchanged for an empty mask. add: after the text
-  // that is there, behind "; ". The longest such pair of the four keys is under MIDEA_ERROR_MAX.
-  void refusedText(PGM_P format, uint8_t mask, bool add = false) {
-    char keys[64] = "";  // the four keys and their separators are 53 characters
+  // last_error naming the properties of mask, separated by ", "; unchanged for an empty mask. add: after the text that
+  // is there, behind "; ". Only whole names go in: a list that does not fit ends with ", ..." ("error_keys" has every
+  // name), and where not even "..." fits the text stays as it is. keep: characters left free at the end.
+  void refusedText(PGM_P format, PropMask mask, bool add = false, size_t keep = 0) {
+    size_t at = add ? strlen(lastError_) : 0;
+    const size_t used = at + (add ? 2 : 0) + strlen_P(format) - 2 + keep;  // 2: the "%s" of format
+    if (used >= sizeof(lastError_) - 1) return;
+    const size_t room = sizeof(lastError_) - 1 - used;
+    char keys[MIDEA_ERROR_MAX] = "";
     size_t n = 0;
     for (uint8_t i = 0; i < PI_COUNT; i++) {
       if (!(mask & propBit(i))) continue;
       char key[16];
       strncpy_P(key, propKey(i), sizeof(key) - 1);
       key[sizeof(key) - 1] = '\0';
+      const size_t lead = n ? 2 : 0;
+      const size_t tail = (mask >> (i + 1)) ? 5 : 0;  // ", ..." has to fit behind it while others follow
+      if (n + lead + strlen(key) + tail > room) {
+        if (n + lead + 3 <= room) n += snprintf_P(keys + n, sizeof(keys) - n, PSTR("%s..."), n ? ", " : "");
+        break;
+      }
       n += snprintf_P(keys + n, sizeof(keys) - n, PSTR("%s%s"), n ? ", " : "", key);
     }
     if (!n) return;
-    size_t at = add ? strlen(lastError_) : 0;
-    if (add && at + 2 < sizeof(lastError_)) at += snprintf_P(lastError_ + at, sizeof(lastError_) - at, PSTR("; "));
+    if (add) at += snprintf_P(lastError_ + at, sizeof(lastError_) - at, PSTR("; "));
     snprintf_P(lastError_ + at, sizeof(lastError_) - at, format, keys);
   }
 
@@ -999,6 +1229,25 @@ class MideaProtocol : public AcProtocol {
     if (ix == PI_CLEAN) return raw ? 1 : 0;
     if (ix == PI_BREEZE) return raw == BREEZE_RAW_ON ? 1 : 0;
     return raw;
+  }
+
+  // Whether an entry that is not refused names a value, what that value is, and what else of it is kept. Fresh air is
+  // power and speed, its value the speed and 0 while off; iECO is number and switch, its value the switch. Jet cool
+  // and the quiet outdoor unit are on when nonzero (msmart-ng command.py:141-158).
+  static bool hasValue(uint8_t ix, const MideaPropEntry &e) {
+    if (ix == PI_FRESH || ix == PI_IECO) return e.len >= 2;
+    (void)ix;
+    return e.len != 0;
+  }
+  static int16_t entryValue(uint8_t ix, const MideaPropEntry &e) {
+    if (ix == PI_FRESH) return e.value ? e.value2 : 0;
+    if (ix == PI_IECO) return e.value2 ? 1 : 0;
+    if (ix == PI_JET || ix == PI_SILENT) return e.value ? 1 : 0;
+    return propValue(ix, e.value);
+  }
+  void keepEntry(uint8_t ix, const MideaPropEntry &e) {
+    if (ix == PI_FRESH) freshSpeed_ = e.value2;
+    if (ix == PI_IECO) iecoNumber_ = e.value;
   }
 
   // The reply to the property frame on the wire; false if rx_ holds something else. A B1 reply has to name the queried
@@ -1031,7 +1280,7 @@ class MideaProtocol : public AcProtocol {
     for (uint8_t i = 0; i < PI_COUNT; i++) {
       if (!(wireMask_ & propBit(i))) continue;
       if (!rx_[MIDEA_OFS_DATA + 1]) {  // no entry at all: the unit does not have the id
-        unread_ &= static_cast<uint8_t>(~propBit(i));
+        unread_ &= static_cast<PropMask>(~propBit(i));
         val_[i] = -1;
         return true;
       }
@@ -1045,36 +1294,38 @@ class MideaProtocol : public AcProtocol {
   }
 
   void takeReading(uint8_t i, const MideaPropEntry &e) {
-    unread_ &= static_cast<uint8_t>(~propBit(i));
+    unread_ &= static_cast<PropMask>(~propBit(i));
     if (i == PI_CLEAN) cleanMisses_ = 0;
     if (e.result & MIDEA_PROP_REFUSED) {
       val_[i] = -1;
       return;
     }
-    if (!e.len) return;
-    const int16_t v = propValue(i, e.value);
+    if (!hasValue(i, e)) return;
+    const int16_t v = entryValue(i, e);
     // The first read after a write may still show the old value (midea-local devices/ac/__init__.py:1121-1147): a
     // contradicting one is ignored once and asked again.
     if (lag_ & propBit(i)) {
-      lag_ &= static_cast<uint8_t>(~propBit(i));
+      lag_ &= static_cast<PropMask>(~propBit(i));
       if (v != val_[i]) {
         due_ |= propBit(i);
         return;
       }
     }
     val_[i] = v;
+    keepEntry(i, e);
   }
 
   void takeWriteReply(const MideaPropEntry *e, size_t count) {
-    uint8_t refused = 0;
-    unread_ &= static_cast<uint8_t>(~wireMask_);
+    PropMask refused = 0;
+    unread_ &= static_cast<PropMask>(~wireMask_);
     for (size_t k = 0; k < count; k++) {
       for (uint8_t i = 0; i < PI_COUNT; i++) {
         if (e[k].id != PROP_IDS[i] || !(wireMask_ & propBit(i))) continue;
         if (e[k].result & MIDEA_PROP_REFUSED) {
           refused |= propBit(i);
-        } else if (e[k].len) {
-          val_[i] = propValue(i, e[k].value);
+        } else if (hasValue(i, e[k])) {
+          val_[i] = entryValue(i, e[k]);
+          keepEntry(i, e[k]);
           lag_ |= propBit(i);
         }
       }
@@ -1121,6 +1372,53 @@ class MideaProtocol : public AcProtocol {
     if (refusedWhileCleaning()) { err = F("cleaning: only power on is accepted"); return false; }
     if (ix == PI_ANGLE_V ? !caps_.swingAngleV : !caps_.swingAngleH) { err = F("not supported"); return false; }
     if (planned(expected()).mode == MM_OFF) { err = F("no swing angle while off"); return false; }
+    want_[ix] = static_cast<int16_t>(n);
+    propAsked_ = true;
+    took(propKeys(propBit(ix)));
+    lastError_[0] = '\0';
+    return true;
+  }
+
+  // The speeds fresh air can be set to, 0 = off (msmart-ng device.py:103-110).
+  static bool freshListed(long v) { return v == 0 || v == 40 || v == 60 || v == 80 || v == 100; }
+  // The gear levels of this unit (extraInfo()); none without the capability.
+  bool gearListed(long v) const {
+    if (!caps_.gear) return false;
+    if (v == 100) return true;
+    if (caps_.gear == 1) return v == 75 || v == 50;
+    return v == 80 || v == 60 || v == 40 || v == 20 || v == 1;
+  }
+  // iECO is not switched on in cool or heat where the capability reply does not name that mode; the other modes are
+  // left to the unit.
+  bool iecoMode(uint8_t mode) const {
+    return (mode != MM_COOL || caps_.iecoCool) && (mode != MM_HEAT || caps_.iecoHeat);
+  }
+
+  // Fresh air, jet cool, the quiet outdoor unit, iECO and gear: there once the capability reply has offered them and a
+  // read has named the value; none while off.
+  bool applyFurther(uint8_t ix, const char *v, String &err) {
+    const bool number = ix == PI_FRESH || ix == PI_GEAR;
+    long n;
+    if (number) {
+      char *end = nullptr;
+      n = strtol(v, &end, 10);
+      if (end == v || *end) { err = F("bad value"); return false; }
+    } else {
+      n = parseSwitch(v);
+      if (n < 0) { err = F("bad value"); return false; }
+    }
+    if (!ready(err)) return false;
+    if (refusedWhileCleaning()) { err = F("cleaning: only power on is accepted"); return false; }
+    if (!(supported() & propBit(ix)) || val_[ix] < 0) { err = F("not supported"); return false; }
+    if (ix == PI_FRESH && !freshListed(n)) { err = F("bad value (0, 40, 60, 80, 100)"); return false; }
+    if (ix == PI_GEAR && !gearListed(n)) {
+      if (caps_.gear == 1) err = F("bad value (100, 75, 50)");
+      else err = F("bad value (100, 80, 60, 40, 20, 1)");
+      return false;
+    }
+    const uint8_t mode = planned(expected()).mode;
+    if (mode == MM_OFF) { err = F("not allowed while off"); return false; }
+    if (ix == PI_IECO && n && !iecoMode(mode)) { err = F("not allowed in this mode"); return false; }
     want_[ix] = static_cast<int16_t>(n);
     propAsked_ = true;
     took(propKeys(propBit(ix)));
@@ -1178,6 +1476,8 @@ class MideaProtocol : public AcProtocol {
     clearPending();
     dropPropertyRequests(CSEND_NO_LINK);
     forgetProperties();
+    forgetGroups();
+    neutral_.errorKnown = false;  // read again with the next status
     abandonSet();
     forgetUnansweredCapabilities();
   }
@@ -1351,6 +1651,12 @@ class MideaProtocol : public AcProtocol {
         waiting_ = false;
         return;
       }
+    } else if (waiting_ && req_.kind == RQ_GROUP) {
+      // Only the reply that names the group asked ends the request (critique S4).
+      if (type == req_.type && takeGroup(now)) {
+        waiting_ = false;
+        return;
+      }
     } else if (waiting_ && type == req_.type && takeStatus(now)) {
       if (req_.endsControl) sendControl_ = false;  // onSuccess of a set (AirConditioner.cpp:110-113)
       waiting_ = false;
@@ -1389,7 +1695,10 @@ class MideaProtocol : public AcProtocol {
     statusKnown_ = true;
     fresh_ = true;
     uint8_t unknown = 0;
-    if (!mideaDecodeStatus(rx_, rxLen_, neutral_, &unknown)) neutral_.valid = false;
+    if (!mideaDecodeStatus(rx_, rxLen_, neutral_, &unknown)) {
+      neutral_.valid = false;
+      neutral_.errorKnown = false;  // nothing of this status went into the neutral state
+    }
     unknownFields += unknown;
     neutral_.ms = now;
     askCapabilities();
@@ -1450,13 +1759,13 @@ class MideaProtocol : public AcProtocol {
       snprintf_P(lastError_, sizeof(lastError_), PSTR("swing not sent"));
     }
     // "last_error" names one of these; "error_keys" names each.
-    uint32_t lost = 0;
+    KeyMask lost = 0;
     if (!std::isnan(pending_.target) && !newTarget) lost |= keyBit(AK_TARGET);
     if (pending_.preset > MP_NONE && want.preset != pending_.preset) lost |= presetKey(pending_.preset);
     if (pending_.fan != -1 && fan != rawFan(pending_.fan)) lost |= keyBit(AK_FAN);
     if (pending_.swing != -1 && swing != rawSwing(pending_.swing)) lost |= keyBit(AK_SWING);
     failed_ |= lost;
-    const uint32_t keys = queuedKeys_ & ~lost;
+    const KeyMask keys = queuedKeys_ & ~lost;
     float target = newTarget ? pending_.target : st_.target;
     const bool wantFahrenheit = pending_.fahrenheit != -1 ? pending_.fahrenheit == 1 : fahrenheit();
     const bool wantIonizer = pending_.ionizer != -1 ? pending_.ionizer == 1 : ionizer();
@@ -1482,7 +1791,7 @@ class MideaProtocol : public AcProtocol {
     s.fan = fan != st_.fan ? fan : -1;
     s.swing = swing != st_.swing ? swing : -1;
     s.target = target != st_.target ? target : NAN;
-    s.beeper = beeper_;  // off unless the beeper setting is on (ApplianceBase.h:88)
+    s.beeper = beeperSetting;  // off unless the beeper setting is on (ApplianceBase.h:88)
     s.proto = 0;       // the frame is rebuilt with the current protocol byte when sent
     uint8_t f[MIDEA_FRAME_MAX];
     Request last;
@@ -1503,10 +1812,12 @@ class MideaProtocol : public AcProtocol {
     switchOn_ = want.mode != MM_OFF && (switchOn_ || now.mode == MM_OFF);
   }
 
-  // Send req_ framed with the current protocol byte.
+  // Send req_ framed with the current protocol byte. A group query goes with protocol byte 0: those are the frames the
+  // MRCOOL was seen to answer (reference/MIDEA_GROUPS.md).
   void sendRequest(uint32_t now) {
     uint8_t f[MIDEA_FRAME_MAX];
-    size_t n = mideaBuildFrame(f, req_.type, proto_, req_.data, req_.n);
+    const uint8_t proto = req_.kind == RQ_GROUP ? 0 : proto_;
+    size_t n = mideaBuildFrame(f, req_.type, proto, req_.data, req_.n);
     send(f, n, now);
   }
 
@@ -1579,37 +1890,49 @@ class MideaProtocol : public AcProtocol {
   // Why an accepted change was not sent or not taken; "" if there is nothing to report.
   char lastError_[MIDEA_ERROR_MAX] = "";
   // Properties, indexed by PropIx; masks hold propBit(PropIx).
-  int16_t val_[PI_COUNT] = {-1, -1, -1, -1};   // last value named by the unit, -1 = none
-  int16_t want_[PI_COUNT] = {-1, -1, -1, -1};  // waiting to be written, newest wins; -1 = nothing
-  uint8_t due_ = PROP_ALL;    // to be read at the next property turn
-  uint8_t unread_ = PROP_ALL;  // neither answered nor timed out yet (discovery waits)
+  int16_t val_[PI_COUNT] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};   // last value named by the unit, -1 = none
+  int16_t want_[PI_COUNT] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};  // waiting to be written, newest wins; -1 = nothing
+  uint8_t freshSpeed_ = 0;  // the fresh-air speed last read, also while off
+  uint8_t iecoNumber_ = 0;  // the iECO number last read; a write repeats it
+  PropMask due_ = PROP_ALL;    // to be read at the next property turn
+  PropMask unread_ = PROP_ALL;  // neither answered nor timed out yet (discovery waits)
   uint8_t cleanMisses_ = 0;    // unanswered reads of 0x0039 in a row
-  uint8_t lag_ = 0;           // written: one contradicting read is ignored
-  uint8_t wireMask_ = 0;      // what the property frame on the wire is about
-  uint8_t wireSkipped_ = 0;   // properties the build of that write left out
+  PropMask lag_ = 0;          // written: one contradicting read is ignored
+  PropMask wireMask_ = 0;     // what the property frame on the wire is about
+  PropMask wireSkipped_ = 0;  // properties the build of that write left out
   bool readBack_ = false;     // a write has ended: the next idle request is its read
   bool statusOwed_ = false;   // the last idle request was a property frame
   uint8_t polls_ = 0;         // status polls since the last property frame
-  uint8_t nextRead_ = 0;      // where the routine reads go on
+  uint8_t nextRead_ = 0;      // where the routine reads go on: a property, or PI_COUNT + a group
+  // The group replies, indexed as MIDEA_GROUPS: group_ holds the fields of the groups that are valid.
+  MideaGroupData group_ = {};
+  bool groupValid_[MIDEA_GROUP_COUNT] = {};
+  uint32_t groupMs_[MIDEA_GROUP_COUNT] = {};  // when the group was last answered
+  uint8_t groupMiss_[MIDEA_GROUP_COUNT] = {};
+  uint8_t wireGroup_ = 0;     // the group query on the wire
   CleanSend cleanSend_ = CSEND_NONE;
   uint8_t msgId_ = 0;  // FrameData.cpp:15: starts at 0
   Pending pending_ = {-1, NAN, -1, -1, -1, -1, -1, -1, -1};
-  uint32_t failed_ = 0;          // failedKeys()
-  uint32_t replaced_ = 0;        // replacedKeys()
-  uint32_t queuedKeys_ = 0;      // the keys of what pending_ holds
-  uint32_t sentKeys_ = 0;        // the keys of the set command on the wire, while sendControl_
+  KeyMask failed_ = 0;           // failedKeys()
+  KeyMask replaced_ = 0;         // replacedKeys()
+  KeyMask queuedKeys_ = 0;       // the keys of what pending_ holds
+  KeyMask sentKeys_ = 0;         // the keys of the set command on the wire, while sendControl_
   // The oldest command number (numbered()) in pending_, in the set command, among the waiting writes and on the wire.
   uint16_t setQueued_ = 0, setWire_ = 0, propQueued_ = 0, propWire_ = 0;
   bool propAsked_ = false;  // a property write was asked for since numbered(0)
-  bool beeper_ = false;          // the beeper setting; kept across begin()
   ClimateState neutral_ = {};
   uint32_t rxFrames_ = 0, txFrames_ = 0, junk_ = 0;
   uint32_t framesAtBegin_ = 0;
 };
 
-MideaProtocol instance;
+AcProtocol *create() { return new (std::nothrow) MideaProtocol; }
+
+// The heap model counts the running module's block (tls_budget.h).
+#ifdef ARDUINO_ARCH_ESP8266
+static_assert(sizeof(MideaProtocol) + 8 <= tlsbudget::MODULE_HEAP, "tls_budget.h counts a smaller protocol module");
+#endif
 
 }  // namespace
 
-AcProtocol &mideaProtocol() { return instance; }
+const ProtoModule mideaModule = {PROTO_MIDEA, NAME, create};
 uint32_t mideaUnknownFields() { return unknownFields; }

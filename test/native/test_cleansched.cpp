@@ -3,6 +3,7 @@
 // Built with NO_SITE_SECRETS so the site values of src/secrets.h do not take part.
 // Build and run: sh test/native/run.sh
 #include "cleansched.h"
+#include "vault.h"
 #include <cstdlib>
 
 uint32_t fake_ms = 1000;
@@ -35,7 +36,7 @@ class Fake : public AcProtocol {
   void loop() override {}
   bool linkUp() const override { return link; }
   bool busy() const override { return false; }
-  uint32_t failedKeys() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
   void numbered(uint16_t) override {}
   uint16_t unfinished() const override { return 0; }
   const ClimateState &state() const override { return st; }
@@ -46,6 +47,8 @@ class Fake : public AcProtocol {
   int8_t cleaningNow = -1;
   int16_t remote = -1;
   int applies = 0, restoresSent = 0;
+  uint8_t more[3] = {};  // data[8..10] of the snapshot this unit gives
+  uint8_t got[3] = {};   // and of the one it was given back
   bool offWorks = true, restoreWorks = true, runsAfterStart = true;
   bool restoreSupported() const override { return restores; }
   bool cleanNeedsOff() const override { return needsOff; }
@@ -57,10 +60,12 @@ class Fake : public AcProtocol {
     out = RestoreSnap{};
     out.proto = PROTO_AUX;
     out.mode = static_cast<int8_t>(st.mode);
+    memcpy(out.data + 8, more, sizeof(more));
     return true;
   }
   bool restoreApply(const RestoreSnap &s, String &) override {
     restoresSent++;
+    memcpy(got, s.data + 8, sizeof(got));
     if (restoreWorks) st.mode = static_cast<ClMode>(s.mode);
     return true;
   }
@@ -380,7 +385,7 @@ static void storeFailureNotice() {
   expect(!configWrite(c), "save fails");
   expect(has(s.statusText(c, SUNDAY_3, &p), "not stored in settings"), "a failed save does not clear it");
   fakeFlash.writeFails = false;
-  expect(configWrite(c), "save succeeds");
+  expect(configWrite(c) && vaultState() == VAULT_OK, "save succeeds, in the vault too");
   expect(!has(s.statusText(c, SUNDAY_3, &p), "not stored in settings"), "cleared by the successful save");
 }
 
@@ -538,6 +543,20 @@ static void onAtSlotIsRestored() {
   expect(has(r.s.json(r.c, r.t, &r.p), "\"last_result\":\"start sent\",\"restore\":\"restored\""), "JSON outcome");
   r.go(120);
   expect(r.p.restoresSent == 1 && r.p.starts == 1, "once only");
+}
+
+// The snapshot bytes of the further Midea controls (midea-props-design.md 25.3) are kept with the record as they are.
+static void snapshotBytesAreKept() {
+  Rig r(true);
+  r.p.more[0] = 0;
+  r.p.more[1] = 50;
+  r.p.more[2] = 0x6F;
+  r.begin();
+  r.go(31 * 60);
+  r.end();
+  r.go(5);
+  expect(r.p.restoresSent == 1 && r.p.got[0] == 0 && r.p.got[1] == 50 && r.p.got[2] == 0x6F,
+         "data[8..10] come back unchanged");
 }
 
 static void offAtSlotStaysOff() {
@@ -946,6 +965,7 @@ static void whichCommandsCancel() {
 }
 
 int main() {
+  for (int i = 0; i < 4096; i++) fakeFlash.mem[i] = static_cast<uint8_t>(i * 7);  // sector 0 is never blank (vault.cpp)
   zone("UTC0");
   storeFailureNotice();
   slotWithUnitOff();
@@ -970,6 +990,7 @@ int main() {
   slotPushedPastMidnight();
   zone("UTC0");
   onAtSlotIsRestored();
+  snapshotBytesAreKept();
   offAtSlotStaysOff();
   offFirstAndSettle();
   alreadyCleaningIsSkipped();

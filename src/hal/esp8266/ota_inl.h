@@ -2,6 +2,7 @@
 // ESP8266 side of ../ota.h.
 #pragma once
 #include <ArduinoOTA.h>
+void otaEnded();  // upload.h
 
 // ArduinoOTA also runs the mDNS responder: begin() starts it with the hostname, handle() updates it.
 namespace hal::ota {
@@ -13,6 +14,7 @@ HAL_INLINE void begin(const char *hostname, const char *password) {
   ArduinoOTA.setRebootOnSuccess(true);
   ArduinoOTA.onStart([]() { Started(ArduinoOTA.getCommand()); });
   ArduinoOTA.onProgress(Progress);
+  ArduinoOTA.onEnd([]() { otaEnded(); });
   ArduinoOTA.onError([](ota_error_t) { Failed(); });
   ArduinoOTA.begin(true);  // also starts mDNS with the hostname
 }
