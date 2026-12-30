@@ -14,8 +14,8 @@ It is source-available, not open source. Personal, non-commercial use only; see 
 
 | Protocol | Units | Line settings | Status | Weekly self clean |
 |---|---|---|---|---|
-| AUX | Units with the AUX UART protocol; a Della (AUX protocol) unit was measured | 4800 8E1 | tested with firmware 1.0.2 on that unit | yes |
-| Midea | Midea, MRCOOL, Electrolux, Carrier and other units on the same protocol | 9600 8N1 | untested | yes, on units that report it |
+| AUX | Units with the AUX UART protocol; a Della (AUX protocol) unit was measured | 4800 8E1 | tested on that unit | yes |
+| Midea | Midea, MRCOOL, Electrolux, Carrier and other units on the same protocol | 9600 8N1 | tested on a MRCOOL unit; other brands untested | yes, on units that report it |
 | Haier smartAir2 | Haier units with the smartAir2 command set | 9600 8N1 | untested | no |
 | Haier hOn | Haier units with the hOn command set | 9600 8N1 | untested | yes |
 | TCL | TCL units | 9600 8E1 | untested | no |
@@ -219,6 +219,11 @@ one.
 - **Install** downloads the file and verifies it before anything is switched over. It needs a release newer than the
   running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
   uploads wait; the factory-reset button still works.
+- **What the pages say.** During a check the **Update** page says `Checking`; the control page keeps the values it shows
+  and reports nothing. During an install the Update page says `Downloading: N %. Keep the dongle powered.`, then
+  `Installed. The dongle restarts now; this page reloads in 30 seconds.`, and the control page says
+  `Installing an update` with its controls off. A failed install shows `Not installed: <reason>. The running firmware
+  stays.` on the Update page; where the dongle restarts after it, the control page says `Restarting after an update`.
 - **Offer pre-releases** (off unless switched on) includes versions such as `2.4.1-rc1`. A dongle on a pre-release
   with the switch off stays on it until a newer full release appears.
 - **What is verified:** the signature of the file, its board, and its version. The connection to GitHub is encrypted,
@@ -261,8 +266,10 @@ the dongle. The Update page asks before it installs a file that is not Mini Spli
 
 **Keys and releases** (for the copyright holders). `python3 tools/make_release_keys.py <release key> <backup key>`
 makes the release key and the offline backup key, written outside the repository and encrypted with the passphrase
-typed at the prompt (any length; Enter alone writes the key unencrypted, protected only by where it is kept), and puts the public keys into `src/release_key.h`; commit that file. Until then the environment `esp8266_4m` does not
-build, because the file holds test keys; `esp8266_4m_testkeys` builds with them, for tests only. A release is
+typed at the prompt (any length; Enter alone writes the key unencrypted, protected only by where it is kept), and puts
+the public keys into `src/release_key.h`; commit that file. The committed file holds this project's public keys. With
+test keys in it the environment `esp8266_4m` does not build a release version; `esp8266_4m_testkeys` takes the test
+keys of `test/native/test_keys/`, for tests only. A release is
 built, then signed with `python3 tools/sign_release.py --version <x.y.z> --key <release key> --out <directory>
 --archives <directory of the source archives> --notes <release notes>`. It writes every asset of the release: the
 signed file, `licenses.zip`, copies of the source archives, and `SHA256SUMS.txt`. Publish them under the tag `v<x.y.z>`, as a pre-release for `-rcN`. It takes only the release key; test
@@ -480,8 +487,8 @@ module keeps working.
 Before a firmware update is written (web upload, online install, ArduinoOTA) the dongle gives the bridge client's memory
 to the update: what the client has sent goes to the unit until the client is quiet for 300 ms (at most 1 s), the client
 gets `ERR update`, and the connection is closed. A client that sends without such a gap, or that had sent only part of a
-frame, leaves a cut frame on the line, as its own disconnect does. A check for updates leaves the client connected,
-and the live pages too, unless memory is short.
+frame, leaves a cut frame on the line, as its own disconnect does. A check for updates never disconnects the client.
+It leaves the live pages connected too, unless memory is short.
 
 ## Release notes
 
@@ -637,7 +644,8 @@ docs/             API and openHAB documentation
 test/native/      host-side tests
 tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py (writes firmware.bin.gz),
                   make_release_keys.py and sign_release.py (keys and signed release files), release_key_guard.py
-                  (no release build with test keys), web_online.py (the update page's signed-update parts),
+                  (no release build with test keys), relsign.py (the signed file's format), web_online.py (the update
+                  page's signed-update parts), rodata_flash.py (constants to flash), heap_budget.py (heap check after the link),
                   requirements.txt (Python packages of the build and the tests)
 hardware/case/    printable case
 ```

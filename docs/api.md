@@ -60,11 +60,16 @@ curl http://<dongle>/api/v1/info
 ```
 
 ```json
-{"name":"minisplit-1","firmware":"2.0.0","build_id":"1a2b3c4",
+{"name":"minisplit-1","firmware":"2.4.1","build_id":"1a2b3c4",
  "copyright":"Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).",
  "library_notice":"This firmware uses the ESP8266 Arduino core and EspSoftwareSerial, both covered by the GNU Lesser General Public License 2.1, and PubSubClient (MIT License). Core: Copyright (c) 2005-2013 Arduino Team and other authors. EspSoftwareSerial: Copyright (c) 2015-2016 Peter Lerup, 2018-2020 Dirk O. Kaar. PubSubClient: Copyright (c) 2008-2020 Nicholas O'Leary. License texts: THIRD-PARTY.md and licenses/LGPL-2.1.txt, in the project's source repository and attached to each binary release.",
  "protocol":"AUX","detected":true,"detecting":false,"detect":"using AUX","last_command_error":"",
- "update_free":425984,"sketch_size":529040,"flash_size":1048576,
+ "update_free":2424832,
+ "online":{"state":"idle","latest":"2.4.1","prerelease":false,"installable":false,"checked_s_ago":23,"progress":null,
+  "error":null,"note":null,"daily":false,"offer_pre":false,"connect_ms":1308,"stack_used":4260,"tls_error":null,
+  "late_bytes":0,"install_failed":false},
+ "signature":{"required":true,"off_step":null,"seconds_left":null},
+ "sketch_size":716160,"flash_size":4194304,"flash_layout":"4m","vault":"verified",
  "self_clean_schedule":{"enabled":true,"supported":true,"next":"Sun 2027-01-03 03:00","last":null,
   "last_result":"none","restore":"none","text":"Next self clean: Sun 2027-01-03 03:00 / last: none"}}
 ```
@@ -448,7 +453,7 @@ probes were going out; either is followed by `; using the saved <protocol>` or `
 Shortened:
 
 ```json
-{"fw":"2.0.0","hostname":"minisplit-1","uptime_s":3600,"time":"2026-12-27 12:00","boot_mode":"normal",
+{"fw":"2.4.1","hostname":"minisplit-1","uptime_s":3600,"time":"2026-12-27 12:00","boot_mode":"normal",
  "rssi":-55,"ip":"192.0.2.10","mqtt":true,"protocol":"AUX","climate":{"protocol":"AUX","link":true},"link":true,
  "small_valid":true,"power":true,"mode":"cool","setpoint":24.0,"big_valid":true,"ambient":25.5,
  "stats":{"rx_frames":1200,"tx_frames":900}}
