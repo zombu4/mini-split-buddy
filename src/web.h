@@ -23,6 +23,7 @@ extern BootMode gBootMode;
 
 void webBegin();
 void webLoop();
+bool webRestartPending();  // a good upload waits for its restart: no other update begins
 bool webAuthOk();  // false after answering 401: a web user is set and the request has not logged in as it
 // The state document of GET /api/state and MQTT <prefix>/state: device information, the neutral state under
 // "climate", and the top-level keys that AUX scripts read, the ones firmware 1.0.2 abbreviated spelled out (power_limit,

@@ -1717,6 +1717,20 @@ async function busyInstall() {
   expect($.linkpill.textContent === "No unit found yet", "no protocol without a failed install: no unit found");
 }
 
+// The settings backup is saved under the name in the heading.
+async function backupName() {
+  const page = await open("Midea", [], {});
+  const $ = page.fixed;
+  expect($.name.textContent === "AC" && $.backup.download === "AC-settings.json", "backup: named at the first read");
+  for (const [name, file] of [["midea-A1B2C3", "midea-A1B2C3-settings.json"], ["a/b:c d..", "abc d-settings.json"],
+    ["ac.bedroom", "ac.bedroom-settings.json"],
+    [undefined, "minisplit-settings.json"]]) {
+    page.replies["/api/v1/info"] = { name };
+    await page.refresh(15000);
+    expect($.backup.download === file, "backup: " + name + " is saved as " + file);
+  }
+}
+
 async function others() {
   const haier = choice("vertical_louver", [1, 2, 4, 6, 8, 10, 3], ["a", "b", "c", "d", "e", "f", "g"]);
   const tcl = choice("vertical_louver", [0, 1, 2, 3, 4, 5], ["last", "b", "c", "d", "e", "f"]);
@@ -1771,6 +1785,7 @@ async function main() {
   await busyCheck();
   await busyInstall();
   await others();
+  await backupName();
   for (const what of fails) console.log("FAIL: " + what);
   console.log("control page: " + checks + " checks, " + fails.length + " failed");
   process.exit(fails.length ? 1 : 0);

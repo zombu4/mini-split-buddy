@@ -422,13 +422,24 @@ void apiMakeRoom() {
     if (s.client.connected()) open++;
     else dropStream(s, true);
   }
-  // One at a time, the oldest first: each look sees the memory the reset before it has given back.
-  while (open && !hal::tls::streamsFit(open, bridgeClientConnected())) {
+  // One at a time, the oldest first: each look sees the memory the reset before it has given back. The first look's
+  // readings are reported with the job, so that the count kept can be explained.
+  const size_t before = open;
+  uint32_t firstFree = 0, firstBlock = 0;
+  while (open) {
+    uint32_t free = 0, block = 0;
+    const bool fits = hal::tls::streamsFit(open, bridgeClientConnected(), free, block);
+    if (open == before) {
+      firstFree = free;
+      firstBlock = block;
+    }
+    if (fits) break;
     EventClient *oldest = nullptr;
     for (EventClient &s : streams)
       if (s.used && (!oldest || s.opened < oldest->opened)) oldest = &s;
     dropStream(*oldest, true);
     open--;
   }
+  if (before) onlineNoteRoom(firstFree, firstBlock, before, open);
   apiHoldStreams();  // the check may end before apiLoop() has seen it
 }

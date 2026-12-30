@@ -647,7 +647,39 @@ static void longest_settings_fit_a_request_body() {
   expect(body <= MAX_BODY, "the longest form fits a request body");
 }
 
+// The largest JSON post the settings rules accept: every field, every password's clear box (the password box empty) and
+// "..._set" flag, and the form's own keys. It has to pass the field limit of the request parser.
+static void the_largest_post_is_taken() {
+  const Config c = base();
+  Pairs p = page(c);
+  for (size_t i = 0; i < SETTINGS_NFIELDS; i++) {
+    const SettingsField &f = SETTINGS_FIELDS[i];
+    if (f.type == F_BOOL && settingsValue(c, f) != "1") p.push_back({f.name, "0"});
+    if (f.type == F_PASS) {
+      p.push_back({std::string(f.name) + "_clear", ""});
+      p.push_back({std::string(f.name) + "_set", "1"});
+    }
+  }
+  p.push_back({"protocol_was", "0"});
+  p.push_back({"tz_offset_min", "0"});
+  std::string json = "{";
+  for (const auto &x : p) {
+    json += std::string(json.size() > 1 ? "," : "") + "\"" + x.first + "\":\"";
+    for (const char ch : x.second) json += ch == '"' || ch == '\\' ? std::string("\\") + ch : std::string(1, ch);
+    json += "\"";
+  }
+  json += "}";
+  std::vector<JsonField> in;
+  std::string err;
+  expect(p.size() <= API_MAX_FIELDS, "the largest post is within the field limit");
+  expect(apiParseObject(json.c_str(), in, err) && in.size() == p.size(), "and is parsed");
+  Config n = c;
+  const SettingsResult r = settingsApply(c, n, in, true, lease());
+  expect(r.error.empty(), "and applied");
+}
+
 int main(int argc, char **argv) {
+  the_largest_post_is_taken();
   longest_settings_fit_a_request_body();
   auto_name();
   if (argc > 1) write_description(argv[1]);

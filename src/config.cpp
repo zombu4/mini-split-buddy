@@ -41,26 +41,36 @@ String defaultDeviceName() {
 
 String defaultApSsid() { return defaultDeviceName(); }
 
+// The compiled site values stay in flash: this file's constants are otherwise in RAM (tools/rodata_flash.py, KEPT), and
+// their length is the builder's. They are copied into the record in RAM before any settings write.
+static const char SITE_WIFI_SSID[] PROGMEM = DEFAULT_WIFI_SSID;
+static const char SITE_WIFI_PASS[] PROGMEM = DEFAULT_WIFI_PASS;
+static const char SITE_HOSTNAME[] PROGMEM = DEFAULT_HOSTNAME;
+static const char SITE_NTP_SERVER[] PROGMEM = DEFAULT_NTP_SERVER;
+static const char SITE_TIME_ZONE[] PROGMEM = DEFAULT_TIME_ZONE;
+
 void configDefaults(Config &c) {
   memset(&c, 0, sizeof(c));
   c.magic = CONFIG_MAGIC;
   c.version = CONFIG_VERSION;
   c.size = sizeof(Config);
 
-  copyStr(c.wifi_ssid, sizeof(c.wifi_ssid), DEFAULT_WIFI_SSID);
-  copyStr(c.wifi_pass, sizeof(c.wifi_pass), DEFAULT_WIFI_PASS);
+  // The record is zeroed: a copy that leaves the last byte is terminated.
+  strncpy_P(c.wifi_ssid, SITE_WIFI_SSID, sizeof(c.wifi_ssid) - 1);
+  strncpy_P(c.wifi_pass, SITE_WIFI_PASS, sizeof(c.wifi_pass) - 1);
   // An empty compiled hostname means the per-chip device name.
-  const String name = DEFAULT_HOSTNAME[0] ? String(DEFAULT_HOSTNAME) : defaultDeviceName();
-  copyStr(c.hostname, sizeof(c.hostname), name.c_str());
+  if (pgm_read_byte(SITE_HOSTNAME)) strncpy_P(c.hostname, SITE_HOSTNAME, sizeof(c.hostname) - 1);
+  else copyStr(c.hostname, sizeof(c.hostname), defaultDeviceName().c_str());
   c.static_ip = 0;
   c.netmask[0] = 255; c.netmask[1] = 255; c.netmask[2] = 255; c.netmask[3] = 0;
   c.ap_ssid[0] = 0;
   // WPA2 needs 8 characters or more. A stored record keeps the password it has.
   copyStr(c.ap_pass, sizeof(c.ap_pass), "minisplitbuddy");
   c.ap_always = 0;
-  copyStr(c.ntp_server, sizeof(c.ntp_server), DEFAULT_NTP_SERVER);
+  strncpy_P(c.ntp_server, SITE_NTP_SERVER, sizeof(c.ntp_server) - 1);
   // A compiled rule the check refuses would be ignored by the C library without notice: UTC0 instead.
-  copyStr(c.time_zone, sizeof(c.time_zone), tzRuleValid(DEFAULT_TIME_ZONE) ? DEFAULT_TIME_ZONE : "UTC0");
+  strncpy_P(c.time_zone, SITE_TIME_ZONE, sizeof(c.time_zone) - 1);
+  if (!tzRuleValid(c.time_zone)) copyStr(c.time_zone, sizeof(c.time_zone), "UTC0");
 
   c.web_user[0] = 0;
   c.web_pass[0] = 0;

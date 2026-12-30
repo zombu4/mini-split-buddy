@@ -60,14 +60,14 @@ curl http://<dongle>/api/v1/info
 ```
 
 ```json
-{"name":"minisplit-1","firmware":"2.4.1","build_id":"1a2b3c4",
+{"name":"minisplit-1","firmware":"2.4.2","build_id":"1a2b3c4",
  "copyright":"Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).",
  "library_notice":"This firmware uses the ESP8266 Arduino core and EspSoftwareSerial, both covered by the GNU Lesser General Public License 2.1, and PubSubClient (MIT License). Core: Copyright (c) 2005-2013 Arduino Team and other authors. EspSoftwareSerial: Copyright (c) 2015-2016 Peter Lerup, 2018-2020 Dirk O. Kaar. PubSubClient: Copyright (c) 2008-2020 Nicholas O'Leary. License texts: THIRD-PARTY.md and licenses/LGPL-2.1.txt, in the project's source repository and attached to each binary release.",
  "protocol":"AUX","detected":true,"detecting":false,"detect":"using AUX","last_command_error":"",
  "update_free":2424832,
- "online":{"state":"idle","latest":"2.4.1","prerelease":false,"installable":false,"checked_s_ago":23,"progress":null,
-  "error":null,"note":null,"daily":false,"offer_pre":false,"connect_ms":1308,"stack_used":4260,"tls_error":null,
-  "late_bytes":0,"install_failed":false},
+ "online":{"state":"idle","latest":"2.4.2","prerelease":false,"installable":false,"checked_s_ago":23,"progress":null,
+  "error":null,"note":null,"daily":false,"offer_pre":false,"connect_ms":1308,"stack_used":4260,"room":null,
+  "tls_error":null,"late_bytes":0,"install_failed":false},
  "signature":{"required":true,"off_step":null,"seconds_left":null},
  "sketch_size":716160,"flash_size":4194304,"flash_layout":"4m","vault":"verified",
  "self_clean_schedule":{"enabled":true,"supported":true,"next":"Sun 2027-01-03 03:00","last":null,
@@ -97,7 +97,10 @@ curl http://<dongle>/api/v1/info
   `null` for none) and `late_bytes` the bytes of its answers that were read after the server's close had been seen
   (0 for none). A job that is refused leaves these readings of the one before. `stack_used`, `tls_error` and
   `late_bytes` are read before the stored image's signature is checked, and, like every member of `online`, are gone
-  after the restart that follows an install.
+  after the restart that follows an install. `room` (2.4.2 on) is what the last check saw when it decided on the open
+  event streams: `{"free":N,"block":N,"streams_open":N,"streams_kept":N}`, the free main heap and its largest free
+  block in bytes at its first look, the streams open before that look and those it kept; `null` where no stream was open,
+  before a check and after a download.
 - `signature` (2.4.0 on): `required` is false once "Require signed firmware" has been switched
   off; `off_step` is `"power_cycle"` (asked for: pull the plug and put it back), `"confirm"` (done: confirm now) or
   `null`; `seconds_left` of that step, else `null`.
@@ -124,11 +127,17 @@ its web server does not take requests then. Every connection is answered and clo
 - `GET /update` and the files it loads (`/update.js`, `/common.js`, `/app.css`) are served.
 - Every other request answers 503 with `{"ok":false,"error":"busy with an online update"}` and `Retry-After: 2`:
   commands, settings, uploads, restarts and `GET /api/v1/state` too. An install closes open event streams; a check keeps
-  them, silent, unless memory is short. MQTT stays.
+  them, silent, unless memory is short.
+- During a check MQTT stays connected; state, discovery and refusal messages wait until the check has ended. A message
+  that arrives over MQTT in that time is not read: `<prefix>/error` then says `busy with an update or a check`, and
+  state and discovery are published again.
+- An install publishes `offline` on `<prefix>/availability` and disconnects from the broker. The dongle is on MQTT again
+  only after the restart, and a message sent to it in that time is not reported on `<prefix>/error`.
 - With a web login set, it is asked for as usual, by HTTP Basic only.
 
-A check takes at most 30 seconds, a download at most 10 minutes. A `clean_schedule` set over MQTT is refused during a
-job, and a factory reset by the button ends the job first.
+A check takes at most 30 seconds, a download at most 10 minutes. A factory reset by the button ends the job first and
+then resets the stored settings. An install or upload that was waiting for its restart is given up by a factory reset:
+the running firmware starts again, with default settings.
 
 ### POST /update/signing/off, /update/signing/confirm, /update/signing/on
 
@@ -358,7 +367,7 @@ With no protocol active:
 A JSON object, or the same keys as form fields. Keys: `mode`, `target` (also `temperature`, `setpoint`), `fan`,
 `swing`, `power`, and the writable extras of the active protocol. In JSON, `mode`, `fan` and `swing` are strings,
 `target` a number, `power` and boolean extras booleans. A `choice` extra takes its value as a number or as one of the
-strings listed in `options`.
+strings listed in `options`. A JSON body holds at most 64 keys.
 
 ```sh
 curl -H 'Content-Type: application/json' -d '{"mode":"cool","target":23.5,"fan":"low"}' http://<dongle>/api/v1/command
@@ -453,7 +462,7 @@ probes were going out; either is followed by `; using the saved <protocol>` or `
 Shortened:
 
 ```json
-{"fw":"2.4.1","hostname":"minisplit-1","uptime_s":3600,"time":"2026-12-27 12:00","boot_mode":"normal",
+{"fw":"2.4.2","hostname":"minisplit-1","uptime_s":3600,"time":"2026-12-27 12:00","boot_mode":"normal",
  "rssi":-55,"ip":"192.0.2.10","mqtt":true,"protocol":"AUX","climate":{"protocol":"AUX","link":true},"link":true,
  "small_valid":true,"power":true,"mode":"cool","setpoint":24.0,"big_valid":true,"ambient":25.5,
  "stats":{"rx_frames":1200,"tx_frames":900}}
@@ -481,7 +490,7 @@ curl -d mode=cool -d temperature=24 -d fan=auto http://<dongle>/api/cmd
 `GET` returns the settings as JSON. Passwords are left out (`..._set` says whether one is stored); addresses are empty
 on DHCP. `POST` takes the same field names as form fields, or that JSON object posted back. Only the fields sent are
 changed; an empty password field leaves the stored one, `<name>_clear=1` removes it. Unknown keys and unreadable values
-are refused with 400 and `{"error":"..."}`.
+are refused with 400 and `{"error":"..."}`. A JSON body holds at most 64 keys.
 
 ```sh
 curl http://<dongle>/api/config
@@ -547,6 +556,8 @@ to any address (`curl -F`), not only to `/update`; URL-encoded (`curl -d`) and J
 Answer: `{"ok":true}` and the dongle restarts, or `{"ok":false,"error":"..."}`
 with status 500 (403 for another site's `Origin` and for a `Host` that does not name the dongle); the running firmware
 stays. The web login is asked for when one is set; in safe mode with default settings the stored one is asked for.
+While the dongle is about to restart into an installed upload, a further one is answered 409. A factory reset in that
+time takes the upload back, although it was answered `"ok":true`.
 
 ```sh
 curl -F "firmware=@minisplit-buddy-4m.bin.gz" http://<dongle>/update
@@ -570,7 +581,7 @@ A test build is taken only with `POST /update?testbuild=1`. After a pre-release 
 | `POST /api/reboot` | `{"reboot":true}` |
 | `POST /reboot` | `{"ok":true,"detail":"restarting"}` |
 | `POST /safemode` | restart into safe mode: `{"ok":true,"detail":"restarting into safe mode"}` |
-| `POST /factory` | erase all settings and restart: `{"ok":true,"detail":"..."}`, or status 500 `{"ok":false,"error":"..."}` if the flash write failed. With the form field `page` (the button of the settings login refusal) the answer is an HTML page |
+| `POST /factory` | erase all settings and restart: `{"ok":true,"detail":"..."}`, or status 500 `{"ok":false,"error":"..."}` if the flash write failed. With the form field `page` (the button of the settings login refusal) the answer is an HTML page. An upload that was waiting for its restart is given up: the running firmware starts again |
 
 With no protocol saved the dongle also searches by itself: it listens, then sends the read-only status queries of Midea,
 Haier and TCL, and starts again 60 s after each sweep ends until a unit is found (`detecting` and `detect` in `/api/v1/state`). The

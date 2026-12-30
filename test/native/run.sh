@@ -62,6 +62,18 @@ c++ -std=c++17 -Wall -Wno-unused-function -I"$D/stub" -I"$D/../../src" -I"$D/../
 OUT=${TMPDIR:-/tmp}/msb_config_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_config.cpp" "$D/../../src/vault.cpp" "$D/../../src/config.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT"
 "$OUT"
+# The compiled site values at their longest, with made-up values: a time zone rule that is taken and one that is refused.
+for zone in 'ABCDEFGHIJ-13:45:00KLMNOPQRST-14:00:00,M10.5.0/100:00,M3.5.0/02' \
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; do
+  c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -DMSB_TEST_SITE \
+    -DDEFAULT_WIFI_SSID='"made-up-network-name-of-32-chars"' \
+    -DDEFAULT_WIFI_PASS='"made-up-password-made-up-password-made-up-password-made-up-63ch"' \
+    -DDEFAULT_HOSTNAME='"made-up-host-name-of-32-letters-"' \
+    -DDEFAULT_NTP_SERVER='"made-up-time-server-name-of-64-characters.example.invalid-abcdef"' \
+    -DDEFAULT_TIME_ZONE="\"$zone\"" \
+    -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_config.cpp" "$D/../../src/vault.cpp" "$D/../../src/config.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT.site"
+  "$OUT.site"
+done
 
 OUT=${TMPDIR:-/tmp}/msb_settings_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_settings.cpp" "$D/../../src/settings.cpp" "$D/../../src/vault.cpp" "$D/../../src/config.cpp" "$D/../../src/api_core.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT"
@@ -122,6 +134,12 @@ python3 -B -c 'import json, sys; assert json.load(open(sys.argv[1]))["max_free_b
 # The document in 64 configurations: each one a JSON parser reads.
 "$OUT" "$OUT.json" dump | python3 -B -c 'import json, sys; assert len([json.loads(l) for l in sys.stdin]) == 64'
 
+# What MQTT does while an online job runs: onMessage() and mqttLoop() of src/mqtt.cpp.
+awk '/^static void (onMessage|mqttLoop)\(|^void mqttLoop\(/{f=1} f{print} /^}/{f=0}' "$D/../../src/mqtt.cpp" > "$INC/msb_mqtt.inc"
+OUT=${TMPDIR:-/tmp}/msb_mqtt_test
+c++ -std=c++17 -Wall -Wno-unused-function -I"$INC" -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_mqtt.cpp" "$D/../../src/api_core.cpp" -o "$OUT"
+"$OUT"
+
 OUT=${TMPDIR:-/tmp}/msb_cleansched_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_cleansched.cpp" "$D/../../src/cleansched.cpp" "$D/../../src/vault.cpp" "$D/../../src/config.cpp" "$D/../../src/tzrule.cpp" "$D/../../src/autoname.cpp" -o "$OUT"
 "$OUT"
@@ -169,7 +187,13 @@ python3 -B "$D/sign_gz.py" "$OUT.4m.gz" "$OUT.4m.signed.gz"
 eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signed_esp.cpp" "$S/hal/esp8266/upload.cpp" "$S/hal/esp8266/verify.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/hal/esp8266/imagecheck.cpp" "$B/libbearssl.a" -o "$OUTS"'
 python3 -B "$D/make_foreign.py" "$OUTS.foreign"
 REAL="$D/../../.pio/build/esp8266_4m_testkeys/firmware.bin"
-[ -f "$REAL" ] || REAL=
+if [ ! -f "$REAL" ]; then
+  if [ -n "${CI:-}" ]; then
+    echo "FAIL: CI without the built esp8266_4m_testkeys image"
+    exit 1
+  fi
+  REAL=
+fi
 "$OUTS" "$OUT.4m.gz" "$OUT.4m.signed.gz" "$OUTS.foreign" ${REAL:+"$REAL"}
 OLD=${TMPDIR:-/tmp}/msb_old_check
 rm -rf "$OLD"
@@ -226,13 +250,17 @@ if [ -f "$BUILT/esp8266_4m/firmware.bin.gz" ]; then
   "$EB/inflate" "$BUILT/esp8266_4m/firmware.bin" "$BUILT/esp8266_4m/firmware.bin.gz"
   python3 -B "$D/sign_gz.py" "$BUILT/esp8266_4m/firmware.bin.gz" "$EB/built.signed.gz"
   "$EB/inflate" "$BUILT/esp8266_4m/firmware.bin" "$EB/built.signed.gz"
+elif [ -n "${CI:-}" ]; then
+  echo "FAIL: CI without the built esp8266_4m image"
+  exit 1
 fi
-# The online update and its two switches against a model of GitHub.
+# The online update and its two switches against a model of GitHub, and the factory-reset button (main.cpp) during it.
+awk '/^static void buttonLoop\(/{f=1} f{print} /^}/{f=0}' "$S/main.cpp" > "$INC/msb_button.inc"
 OUTN=${TMPDIR:-/tmp}/msb_online_test
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN"'
 "$OUTN" "$D/fixtures"
 # The same with the fault of env esp8266_4m_test_nomem built in: only its own case runs.
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED -DMSB_TEST_NOMEM $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN.nomem"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED -DMSB_TEST_NOMEM $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN.nomem"'
 "$OUTN.nomem" "$D/fixtures"
 OUT4=${TMPDIR:-/tmp}/msb_layout4m_test
 c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_layout4m.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/boot.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/protodetect.cpp" "$S/bridge.cpp" "$S/acaux.cpp" "$P/registry.cpp" "$P/proto_aux.cpp" "$P/midea_frame.cpp" "$P/proto_midea.cpp" "$P/haier_frame.cpp" "$P/proto_haier.cpp" "$P/tcl_frame.cpp" "$P/proto_tcl.cpp" "$S/api_core.cpp" -o "$OUT4"

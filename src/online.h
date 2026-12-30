@@ -4,6 +4,8 @@
 // The download goes piece by piece into the calls of upload.h, which verify the file's signature; nothing here
 // decides what is installed. All work happens in onlineLoop(), one step per loop() pass.
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 class FixedOut;  // jsonout.h
@@ -23,3 +25,6 @@ void onlineStatusInfo(FixedOut &json);     // the same, into a buffer (busyweb.h
 // A check or an install runs, or an install waits for its restart: the web server's requests are answered by busyweb.h.
 bool onlineBusy();
 void onlineCancel(const char *why);  // ends a job that runs, with why as its error
+// apiv1.cpp, apiMakeRoom: what its first look read and how many event streams were open before it and are kept, for the
+// "room" of the "online" member.
+void onlineNoteRoom(uint32_t free, uint32_t block, size_t openBefore, size_t openAfter);

@@ -5,6 +5,7 @@
 // Build and run: sh test/native/run.sh
 #include "build_defaults.h"
 #include "config.h"
+#include "tzrule.h"
 #include "vault.h"
 
 uint32_t fake_ms = 1000;
@@ -692,7 +693,40 @@ static void aux_auto_mark_stored() {
   expect(configFactoryReset() && configReadStored(out) && auxAutoOwn(out), "auto: a factory reset is on");
 }
 
+#ifdef MSB_TEST_SITE
+// The compiled site values at their longest (run.sh), copied from flash into the record.
+static void testSiteDefaults() {
+  static_assert(sizeof(DEFAULT_WIFI_SSID) == sizeof(Config::wifi_ssid) &&
+                    sizeof(DEFAULT_WIFI_PASS) == sizeof(Config::wifi_pass) - 1 &&
+                    sizeof(DEFAULT_HOSTNAME) == sizeof(Config::hostname) &&
+                    sizeof(DEFAULT_NTP_SERVER) == sizeof(Config::ntp_server) &&
+                    sizeof(DEFAULT_TIME_ZONE) == sizeof(Config::time_zone),
+                "the longest values");
+  Config c;
+  memset(&c, 0xFF, sizeof(c));
+  configDefaults(c);
+  expect(eq(c.wifi_ssid, DEFAULT_WIFI_SSID), "site: network name");
+  expect(eq(c.wifi_pass, DEFAULT_WIFI_PASS), "site: password");
+  expect(eq(c.hostname, DEFAULT_HOSTNAME), "site: host name");
+  expect(eq(c.ntp_server, DEFAULT_NTP_SERVER), "site: time server");
+  expect(eq(c.time_zone, tzRuleValid(DEFAULT_TIME_ZONE) ? DEFAULT_TIME_ZONE : "UTC0"), "site: time zone");
+  expect(DEFAULT_TIME_ZONE[0] != 'A' || DEFAULT_TIME_ZONE[1] != 'A' || eq(c.time_zone, "UTC0"),
+         "site: a refused rule gives UTC0");
+  expect(DEFAULT_TIME_ZONE[1] == 'A' || eq(c.time_zone, DEFAULT_TIME_ZONE), "site: a good rule is taken");
+  // The bytes behind each value are zero, as the record's CRC and the byte comparison of a save expect.
+  Config d;
+  memset(&d, 0, sizeof(d));
+  configDefaults(d);
+  expect(!memcmp(&c, &d, sizeof(c)) && c.crc == configCrc(c), "site: the same record every time");
+}
+#endif
+
 int main() {
+#ifdef MSB_TEST_SITE
+  testSiteDefaults();
+  printf("site defaults: %d checks, %d failed\n", checks, fails);
+  return fails ? 1 : 0;
+#endif
   aux_auto_mark_stored();
   clean_sent_day_stored();
   migrate_v2_keeps_wifi();

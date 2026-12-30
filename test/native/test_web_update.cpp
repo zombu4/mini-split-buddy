@@ -71,18 +71,20 @@ void uploadAbort() {}
 static String errorText;
 const String &uploadError() { errorText = String(denied.c_str()); return errorText; }
 bool uploadTake() { if (denied.size()) return false; taken++; return true; }
-void discardUpdate() {}
+static int discards = 0, discardsAtReset = -1;
+void discardUpdate() { discards++; }
 bool flashWriteActive() { return false; }
 void scheduleReboot(uint32_t) { reboots++; }
 bool onlineActive() { return false; }
 static int factoryResets = 0, safeModes = 0;
-bool factoryReset() { factoryResets++; return true; }
+bool factoryReset() { factoryResets++; discardsAtReset = discards; return true; }
 void safeModeForceNext() { safeModes++; }
 
 // What the signed build's handlers call besides.
 void uploadSource(const UploadSource &) {}
 const char *uploadNote() { return nullptr; }
 static bool uploadBlocked = false;  // as web.cpp declares it
+static bool restartPending = false;
 
 #include "msb_update.inc"
 
@@ -91,6 +93,7 @@ static void post() {
   server.status = 0;
   server.longUploads = 0;
   begun = taken = reboots = 0;
+  restartPending = false;  // the dongle has restarted since
   checkOnlyBegun = false;
   denied = "";
   server.up.status = UPLOAD_FILE_START;
@@ -191,6 +194,40 @@ int main() {
   post();
   expect(begun == 1 && server.status == 200, "safe defaults: with it");
   gBootMode = BOOT_NORMAL;
+  // A second POST in the time before the restart behind a good upload: nothing of the first one's is given up.
+  post();
+  expect(server.status == 200 && reboots == 1, "a good upload");
+  begun = discards = reboots = 0;
+  server.status = 0;
+  handleUpdateDone();  // a POST without a file
+  expect(server.status == 409 && discards == 0 && begun == 0 && reboots == 0 &&
+             server.body.find("about to restart") != std::string::npos,
+         "a second POST without a file: 409, the install stays");
+  server.status = 0;
+  server.up.status = UPLOAD_FILE_START;
+  handleUpdateUpload();
+  server.up.status = UPLOAD_FILE_END;
+  handleUpdateUpload();
+  handleUpdateDone();
+  expect(server.status == 409 && discards == 0 && begun == 0 && reboots == 0, "a second POST with a file: the same");
+  // A factory reset behind it gives the staged upload up before anything is erased.
+  discards = 0;
+  discardsAtReset = -1;
+  expect(maintenance(handleFactory) == 200 && factoryResets == 1 && discardsAtReset == 1,
+         "POST /factory behind a staged upload: discarded before the reset");
+  // A failed upload leaves the next one accepted.
+  beginRefuses = "refused";
+  post();
+  expect(server.status == 500, "a failed upload");
+  beginRefuses = nullptr;
+  begun = 0;
+  server.up.status = UPLOAD_FILE_START;
+  handleUpdateUpload();
+  server.up.status = UPLOAD_FILE_END;
+  handleUpdateUpload();
+  handleUpdateDone();
+  expect(begun == 1 && server.status == 200, "and the next one is taken");
+
   printf("update gating (ESP8266): %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

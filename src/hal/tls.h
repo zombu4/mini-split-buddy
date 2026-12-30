@@ -17,8 +17,9 @@ const char *roomError();  // why there is no room to open a connection now, null
 const char *reserve();
 void unreserve();
 // For an online check: whether the main heap has room for it with this many event streams kept open; bridgeOpen says
-// that a TCP bridge client is connected, whose memory is taken already.
-bool streamsFit(size_t streams, bool bridgeOpen);
+// that a TCP bridge client is connected, whose memory is taken already. free and block: the two readings of the main
+// heap it decides on.
+bool streamsFit(size_t streams, bool bridgeOpen, uint32_t &free, uint32_t &block);
 uint32_t stackUsed();  // most bytes of the TLS stack used since reserve(), 0 if the platform does not know
 // A buffer for the caller: where the platform has a second heap (ESP8266), from it, so that the connection's room in
 // the main one stays free. nullptr if there is no room; release() takes it back, and nullptr.

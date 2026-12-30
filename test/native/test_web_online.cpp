@@ -75,17 +75,20 @@ const char *uploadNote() { return noteOn ? "a pre-release was installed" : nullp
 static String errorText;
 const String &uploadError() { return errorText; }
 bool uploadTake() { uploadCalls++; return true; }
-void discardUpdate() {}
+static int discards = 0;
+void discardUpdate() { discards++; }
 bool flashWriteActive() { return false; }
 void scheduleReboot(uint32_t) { reboots++; }
 
 static bool uploadBlocked = false;  // as web.cpp declares it
+static bool restartPending = false;
 #include "msb_bool.inc"
 #include "msb_update.inc"
 #include "msb_online.inc"
 
 static void post() {
   uploadCalls = reboots = 0;
+  restartPending = false;  // the dongle has restarted since
   server.longUploads = 0;
   server.up.status = UPLOAD_FILE_START;
   handleUpdateUpload();
@@ -207,6 +210,22 @@ int main() {
   calls = 0;
   handleOnlineOptions();
   expect(server.status == 400 && calls == 0, "not 0 or 1");
+
+  // A second POST behind a good upload, while its restart is pending: upload.cpp is not called.
+  post();
+  expect(server.status == 200 && reboots == 1, "a good upload");
+  uploadCalls = discards = reboots = 0;
+  handleUpdateDone();
+  expect(server.status == 409 && uploadCalls == 0 && discards == 0 && reboots == 0, "a second POST without a file");
+  server.up.status = UPLOAD_FILE_START;
+  handleUpdateUpload();
+  server.up.status = UPLOAD_FILE_WRITE;
+  handleUpdateUpload();
+  server.up.status = UPLOAD_FILE_END;
+  handleUpdateUpload();
+  handleUpdateDone();
+  expect(server.status == 409 && uploadCalls == 0 && discards == 0 && server.longUploads == 1 && reboots == 0,
+         "a second POST with a file");
 
   printf("update page requests of the signed builds: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;

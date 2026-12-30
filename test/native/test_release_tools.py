@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -80,6 +81,18 @@ for text, number in (("2.4.0-rc1", 0x02040001), ("2.4.0-rc254", 0x020400FE), ("2
 for text in ("", "2.4", "2.4.0.", "2.04.0", "2.4.0-", "2.4.0-rc0", "2.4.0-rc255", "2.4.0-rc01", "2.4.0-rc1x",
              "100.0.0", "2.256.0", "v2.4.0", "2.4.0 "):
     refused("version %r" % text, lambda: relsign.version_number(text))
+
+
+def env_version(name):
+    """FW_VERSION of an environment of platformio.ini."""
+    ini = load(os.path.join(REPO, "platformio.ini")).decode()
+    section = ini.split("[env:%s]\n" % name, 1)[1].split("\n[", 1)[0]
+    return re.search(r'-DFW_VERSION=\\"([^"\\]+)\\"', section).group(1)
+
+
+# A dongle refuses an older version: the build with the fault built in has to stay newer than the release build.
+expect(relsign.version_number(env_version("esp8266_4m_test_nomem"))
+       > relsign.version_number(env_version("esp8266_4m")), "esp8266_4m_test_nomem is newer than esp8266_4m")
 
 # ---------------------------------------------------------------- the TEST keys are never a release's
 expect(relsign.holds_test_key(relsign.keys_of(os.path.join(REPO, "test", "native", "test_keys",
@@ -313,6 +326,28 @@ test_build = sign(args("2.4.1-neverkeeps", out="test"))
 expect([os.path.basename(p) for p in test_build] == [relsign.ESP_ASSET, relsign.LICENCES_ASSET, "SHA256SUMS.txt"],
        "a test build")
 expect(load(test_build[0])[-120:-4][9] == relsign.TEST, "flagged as a test build")
+
+# The bootloader's inflate of what was signed: a file that does not give the built image is not signed.
+good = load(esp_path)
+sign_release.eboot_inflate(relsign.esp_image(good), [good])
+refused("eboot writes another image", lambda: sign_release.eboot_inflate(relsign.esp_image(good)[:-1] + b"x", [good]),
+        "inflate")
+# run() asks it: with a program in its place that refuses, nothing is signed.
+inflater = sign_release._inflater
+sign_release._inflater = lambda: shutil.which("false")
+built("2.4.1")
+refused("run() with an inflate that fails", lambda: sign(args("2.4.1", out="withheld")), "inflate")
+expect(not os.path.exists(os.path.join(work, "withheld")), "run() with an inflate that fails: nothing written")
+sign_release._inflater = inflater
+# firmware.bin beside the file (esp.bin here) is what the file has to hold.
+built("2.4.1")
+good = load(esp_path)
+beside = esp_path[:-3]
+save(beside, relsign.esp_image(good)[:-1] + b"x")
+nothing("another image beside the file", "does not hold the image of esp.bin")
+save(beside, relsign.esp_image(good))
+expect(len(sign(args("2.4.1", out="beside"))) == 6, "the image beside the file is the one it holds")
+os.remove(beside)
 
 # ---------------------------------------------------------------- private details are never signed
 # A made-up signer and a made-up src/secrets.h in the scratch repository.

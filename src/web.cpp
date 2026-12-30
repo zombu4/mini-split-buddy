@@ -86,7 +86,9 @@ static bool onlineRefuses() {
   server.send(409, F("application/json"), F("{\"ok\":false,\"error\":\"an online update is running\"}"));
   return true;
 }
-static bool uploadBlocked = false;  // the request being received began while a download was installed
+static bool uploadBlocked = false;  // the request being received began while an install was under way or pending
+static bool restartPending = false;  // a good upload has been answered and waits for its restart
+bool webRestartPending() { return restartPending; }
 
 static String jsonEsc(const char *s) {
   String o;
@@ -657,7 +659,7 @@ static void handleApiConfigGet() {
 static void handleUpdateUpload() {
   hal::http::Upload &u = server.upload();
   // Nothing of upload.cpp is called for this request: its calls would take the download's writer away.
-  if (u.status == UPLOAD_FILE_START) uploadBlocked = onlineActive();
+  if (u.status == UPLOAD_FILE_START) uploadBlocked = onlineActive() || restartPending;
   if (uploadBlocked) return;
   if (u.status == UPLOAD_FILE_START) {
     uploadNew();
@@ -702,6 +704,12 @@ static void sendResult(int status, bool ok, const char *key, const String &text)
 }
 
 static void handleUpdateDone() {
+  // A second POST behind a good upload would find nothing staged and give up the first one's install.
+  if (restartPending) {
+    uploadBlocked = false;
+    sendResult(409, false, "error", F("the dongle is about to restart into the installed update"));
+    return;
+  }
   if (uploadBlocked || onlineActive()) {
     uploadBlocked = false;
     sendResult(409, false, "error", F("an online update is running"));
@@ -731,6 +739,7 @@ static void handleUpdateDone() {
     if (flashWriteActive()) scheduleReboot(2000);
     return;
   }
+  restartPending = true;
   if (uploadNote()) {
     sendResult(200, true, "detail", uploadNote());
     scheduleReboot(1500);
@@ -819,6 +828,7 @@ static void handleSafeMode() {
 static void handleFactory() {
   if (!authOk()) return;
   if (onlineRefuses()) return;
+  discardUpdate();  // before any erase: eboot must hold no command for an image the reset could write into
   const bool done = factoryReset();
   if (server.hasArg(F("page")))  // the form of FACTORY_FORM_HTML: a person reads the answer
     server.send(done ? 200 : 500, F("text/html; charset=utf-8"), done ? F(FACTORY_DONE_HTML) : F(FACTORY_FAILED_HTML));

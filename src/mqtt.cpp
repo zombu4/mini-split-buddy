@@ -28,6 +28,7 @@ static bool discPending = false;  // the discovery under way has messages left
 static uint32_t lastBigMs = 0;    // time of the AUX big status at the last publish
 static String refusal;        // a refused command still to be reported on <prefix>/error
 static DiscoveryRepublish republish;
+static bool missed = false;   // a message came during an online job and was not read
 // The birth topic openHAB's Home Assistant binding publishes to, and Home Assistant's default
 // (https://www.home-assistant.io/integrations/mqtt/, "Birth and last will").
 static const char HA_STATUS[] = "homeassistant/status";  // also matched by apiBirthMessage()
@@ -66,6 +67,12 @@ static void publishShort(const char *t, const char *payload, bool retained) {
 static String prefixStatus() { return String(settingsDiscoveryPrefix(cfg)) + "/status"; }
 
 static void onMessage(char *t, uint8_t *payload, unsigned int len) {
+  // While an online job runs nothing is put together here: the strings and the command would be allocated with
+  // operator new, which restarts the dongle when it fails. mqttLoop() reports the message once the job has ended.
+  if (onlineBusy()) {
+    missed = true;
+    return;
+  }
   String tp(t);
   const int birth = apiBirthMessage(t, prefixStatus().c_str(), payload, len);
   if (birth >= 0) {
@@ -87,12 +94,6 @@ static void onMessage(char *t, uint8_t *payload, unsigned int len) {
   // as it is.
   if (key == "clean_schedule") {
     fields[0].key = "clean_enabled";
-    // A save takes more memory than an online job leaves to spare (hal/esp8266/tls_budget.h).
-    if (onlineBusy()) {
-      refusal = key + ": busy with an update or a check";
-      pubSoon = true;
-      return;
-    }
     std::unique_ptr<Config> n(new Config(cfg));
     const SettingsResult r = settingsApply(cfg, *n, fields, false, LiveNet());
     if (r.error.length()) refusal = key + ": " + r.error.c_str();
@@ -176,6 +177,7 @@ void mqttStop() {
     mq.disconnect();
   }
   enabled = false;
+  missed = false;
 }
 
 void mqttRelease() {
@@ -194,6 +196,7 @@ void mqttLoop() {
   if (!enabled || !hal::wifi::connected()) return;
   uint32_t now = millis();
   if (!mq.connected()) {
+    if (onlineBusy()) return;  // no connect and no topic strings during a job
     if (lastTry && now - lastTry < 60000) return;
     lastTry = now;
     String avail = topic("availability");
@@ -215,7 +218,15 @@ void mqttLoop() {
     discPending = false;
     pubSoon = true;
   }
-  mq.loop();
+  mq.loop();  // the keep-alive: the connection stays
+  if (onlineBusy()) return;  // state, discovery and refusals wait until the job has ended
+  if (missed) {
+    // It may have been a command or Home Assistant's "online": say so, and publish everything again.
+    missed = false;
+    refusal = "busy with an update or a check";
+    lastDiscovery = String();
+    pubSoon = true;
+  }
   if (refusal.length()) {
     publishShort(topic("error").c_str(), apiClip(refusal.c_str(), REFUSAL_MAX).c_str(), false);
     refusal = String();

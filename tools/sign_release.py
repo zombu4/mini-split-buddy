@@ -9,6 +9,10 @@
 # the source archives of --archives (README, "Releases"). Of a test build neither these archives is asked for or
 # copied.
 # Only the release key signs; --release-key-lost takes the backup key instead, for a release or -rcN.
+# Before anything is written the bootloader's inflate (test/native/test_eboot_inflate.cpp) is run on the file, as built
+# and as signed; that takes the pinned ESP8266 core, which a build of env esp8266_4m leaves in place. It compares what
+# the inflate writes with what the file holds; where firmware.bin lies beside --esp (a build's folder), the file also
+# has to hold that image.
 # An image with the fault built in for a check on a dongle (MSB_TEST_NOMEM) is signed only with --allow-test-hook, alone
 # and with no archives: it is not for publishing.
 # Nothing is written if a file to be written, licenses.zip or the notes hold the signer's home directory or account name
@@ -16,6 +20,8 @@
 #   tools/sign_release.py --check-archives <directory>
 # checks source archives made by hand (and licenses.zip, if the directory holds one) and writes nothing.
 import argparse
+import atexit
+import functools
 import getpass
 import gzip
 import hashlib
@@ -23,8 +29,10 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -226,6 +234,49 @@ def copy_file(source, path):
     return digest.hexdigest()
 
 
+@functools.lru_cache(maxsize=None)
+def _inflater():
+    """test/native/test_eboot_inflate.cpp, the gzip branch of the bootloader's copy, built once on the uzlib of the
+    pinned ESP8266 core, as test/native/run.sh builds it."""
+    core = os.path.join(os.environ.get("PLATFORMIO_CORE_DIR") or os.path.expanduser("~/.platformio"), "packages",
+                        "framework-arduinoespressif8266")
+    package = os.path.join(core, "package.json")
+    if not os.path.isfile(package) or b'"version": "3.30102.0"' not in load(package):
+        raise ReleaseError("%s is not framework-arduinoespressif8266 3.30102.0 (pio pkg install -e esp8266_4m)" % core)
+    work = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, work, True)
+    uzlib = os.path.join(core, "tools", "sdk", "uzlib", "src")
+    program = os.path.join(work, "inflate")
+    try:
+        objects = []
+        for name in ("tinflate", "tinfgzip", "adler32", "crc32"):
+            objects.append(os.path.join(work, name + ".o"))
+            subprocess.check_call(["cc", "-O1", "-w", "-DRUNTIME_BITS_TABLES", "-I" + uzlib, "-c",
+                                   os.path.join(uzlib, name + ".c"), "-o", objects[-1]])
+        subprocess.check_call(["c++", "-std=c++17", "-I" + uzlib,
+                               os.path.join(relsign.REPO, "test", "native", "test_eboot_inflate.cpp")]
+                              + objects + ["-o", program])
+    except subprocess.CalledProcessError as error:
+        raise ReleaseError("the bootloader inflate test does not build: %s" % error)
+    return program
+
+
+def eboot_inflate(image, files):
+    """ReleaseError unless the bootloader writes image from each of files (bytes)."""
+    program = _inflater()
+    with tempfile.TemporaryDirectory() as work:
+        raw = os.path.join(work, "image.bin")
+        with open(raw, "wb") as f:
+            f.write(image)
+        pairs = []
+        for number, data in enumerate(files):
+            pairs += [raw, os.path.join(work, "%d.bin.gz" % number)]
+            with open(pairs[-1], "wb") as f:
+                f.write(data)
+        if subprocess.run([program] + pairs).returncode:
+            raise ReleaseError("the bootloader's inflate does not give the image the file holds")
+
+
 def check_keys_in(image, keys, what):
     for point in keys:
         if point not in image:
@@ -254,6 +305,10 @@ def prepare(args, keys, latest, items):
     esp = load(args.esp)
     relsign.esp_check_built(esp)
     esp_image = relsign.esp_image(esp)
+    # A build leaves firmware.bin beside firmware.bin.gz: where it is there, the file has to hold that image.
+    raw = args.esp[:-len(".gz")] if args.esp.endswith(".bin.gz") else ""
+    if os.path.isfile(raw) and load(raw) != esp_image:
+        raise ReleaseError("%s does not hold the image of %s beside it" % (args.esp, os.path.basename(raw)))
     esp_version = relsign.mark_version(esp_image, relsign.ESP_MARK)
     if esp_version != args.version:
         raise ReleaseError("%s is version %s, not %s" % (args.esp, esp_version, args.version))
@@ -319,6 +374,8 @@ def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest
             or relsign.esp_digest(signed[:len(esp)]) != relsign.esp_digest(esp)
             or relsign.esp_image(signed) != relsign.esp_image(esp)):
         raise ReleaseError("the signed ESP8266 file does not verify")
+    # What eboot will unpack over the running firmware, the file as built and as signed.
+    eboot_inflate(relsign.esp_image(esp), [esp, signed])
 
     os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, relsign.ESP_ASSET)

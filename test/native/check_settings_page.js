@@ -49,16 +49,18 @@ const wait = () => new Promise((resolve) => setImmediate(resolve));
 async function settle() { for (let i = 0; i < 20; i++) await wait(); }
 
 const IDS = ["form", "savebar", "savetext", "save", "undo", "msg", "banner", "dismiss", "restart", "safemode",
-  "reset", "restorefile", "confirm", "actmsg"];
+  "reset", "restorefile", "confirm", "actmsg", "backup"];
 
-// One page: config is what GET /api/config gives, reply what a POST answers, edit changes the description.
-async function open(config, reply, edit) {
+// One page: config is what GET /api/config gives, reply what a POST answers, edit changes the description, info is what
+// GET /api/v1/info gives (null: no answer).
+async function open(config, reply, edit, info = {}) {
   const root = new Element("body");
   const fixed = {};
   for (const id of IDS) {
     fixed[id] = root.appendChild(new Element("div"));
     fixed[id].id = id;
   }
+  fixed.backup.download = "minisplit-settings.json";  // as settings.html has it
   const document = {
     getElementById: (id) => root.all().find((e) => e.id === id) || null,
     createElement: (tag) => new Element(tag),
@@ -66,6 +68,7 @@ async function open(config, reply, edit) {
     querySelectorAll: (selector) => root.querySelectorAll(selector)
   };
   const posts = [], sentTo = [], gets = [];
+  let infoFails = false;
   const fetch = (url, options) => {
     let body = url === "/api/v1/settings" ? JSON.parse(description) : config;
     if (url === "/api/v1/settings" && edit) edit(body);
@@ -78,6 +81,10 @@ async function open(config, reply, edit) {
       status = reply.status || 200;
     } else {
       gets.push(url);
+      if (url === "/api/v1/info") {
+        if (!info || infoFails) return Promise.reject(new Error("unreachable"));
+        body = info;
+      }
     }
     return Promise.resolve({ ok: status === 200, status, json: () => Promise.resolve(body) });
   };
@@ -90,6 +97,8 @@ async function open(config, reply, edit) {
     posts,
     sentTo,
     gets,
+    // From now on GET /api/v1/info gets no answer.
+    failInfo() { infoFails = true; },
     fixed,
     byId,
     el: (name) => byId("f-" + name),
@@ -479,7 +488,48 @@ async function autoOwnChecks() {
   expect(page.posts.length === 1 && JSON.parse(page.posts[0]).aux_auto_own === "0", "restore: off is sent");
 }
 
+// The link is used: how often the browser was let follow it, and how often the page clicked it itself.
+async function use(page) {
+  const link = page.fixed.backup, got = { followed: 0, clicks: 0 };
+  const run = () => {
+    let prevented = false;
+    link.onclick({ preventDefault: () => { prevented = true; } });
+    if (!prevented) got.followed++;
+  };
+  link.click = () => { got.clicks++; run(); };
+  run();
+  await settle();
+  return got;
+}
+
+// The backup is saved under the name the control page has in its heading.
+async function backupNameChecks() {
+  const saved = async (info) => (await open(config(), {}, undefined, info)).fixed.backup.download;
+  expect((await saved({ name: "midea-A1B2C3" })) === "midea-A1B2C3-settings.json", "the backup is named after the dongle");
+  expect((await saved({ name: "ac.bedroom" })) === "ac.bedroom-settings.json", "a dot inside the name stays");
+  expect((await saved({ name: 'a/b\\c:d "e"*?<>|\n.._f. ' })) === "abcd e.._f-settings.json", "only what a file name can hold");
+  expect((await saved({ name: " .hidden" })) === "hidden-settings.json", "no dot or space at the start");
+  for (const info of [{}, { name: "" }, { name: "/.." }, null])
+    expect((await saved(info)) === "minisplit-settings.json", "without a name: " + JSON.stringify(info));
+  const info = { name: "midea-A1B2C3" };
+  const page = await open(config(), {}, undefined, info);
+  expect(page.gets.join() === "/api/v1/settings,/api/config,/api/v1/info", "the name is read behind the settings");
+  // Renamed while the page is open: the link reads the name before it is followed.
+  info.name = "bedroom";
+  let got = await use(page);
+  expect(page.fixed.backup.download === "bedroom-settings.json", "the name when the link is used");
+  expect(got.clicks === 1 && got.followed === 1, "followed once, behind the read: " + JSON.stringify(got));
+  info.name = "attic";
+  got = await use(page);
+  expect(page.fixed.backup.download === "attic-settings.json" && got.followed === 1, "read again at the next use");
+  // Without an answer the link is still followed, under the name read before.
+  page.failInfo();
+  got = await use(page);
+  expect(got.followed === 1 && page.fixed.backup.download === "attic-settings.json", "without an answer: the name before");
+}
+
 async function main() {
+  await backupNameChecks();
   await saveChecks();
   await autoOwnChecks();
   await resultChecks();

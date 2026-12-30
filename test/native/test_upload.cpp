@@ -172,6 +172,21 @@ int main(int argc, char **argv) {
   expect(bootSettings(BOOT_SAFE_DEFAULTS) == BOOT_SAFE_DEFAULTS && !strcmp(cfg.wifi_ssid, d.wifi_ssid) &&
              fakeFlash.writes == writes, "safe defaults: not saved");
 
+  // A factory reset behind an install or an upload, which hold the settings writes: the hold is put back to the boot's.
+  Config erasedTo;
+  freshChip();
+  put(NEW_A, settings("home"), 1);
+  configHoldWrites(true);
+  expect(factoryReset() && configReadStored(erasedTo) && !erasedTo.wifi_ssid[0] && !erasedTo.web_pass[0],
+         "writes held: the reset writes the defaults");
+  freshChip();
+  put(NEW_A, settings("home"), 1);
+  fakeFlash.realSize = 0x100000;  // a chip this image was not built for stays held
+  expect(!factoryReset() && configReadStored(erasedTo) && !strcmp(erasedTo.wifi_ssid, "home"),
+         "another chip: the reset is refused and the record stays");
+  fakeFlash.realSize = CHIP_SEEN;
+  configHoldWrites(false);
+
   printf("upload and boot: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;
 }

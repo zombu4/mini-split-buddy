@@ -770,7 +770,22 @@ static void testHooks() {
   expect(!apiHasPowerOrMode({JsonField{"target", J_TEXT, "22"}}) && !apiHasPowerOrMode({}), "other commands");
 }
 
+// A request's object holds 64 fields at most; a module's own text holds what it holds.
+static void testFieldLimit() {
+  auto object = [](int n) {
+    std::string j = "{";
+    for (int i = 0; i < n; i++) j += (i ? ",\"k" : "\"k") + std::to_string(i) + "\":1";
+    return j + "}";
+  };
+  std::vector<JsonField> f;
+  std::string err;
+  expect(apiParseObject(object(64).c_str(), f, err) && f.size() == 64, "64 fields are taken");
+  expect(!apiParseObject(object(65).c_str(), f, err) && err == "too many fields", "65 are refused");
+  expect(apiExtras(object(70)).size() == 70, "the extras of a module keep them all");
+}
+
 int main() {
+  testFieldLimit();
   testHooks();
   testOrigin();
   testHost();

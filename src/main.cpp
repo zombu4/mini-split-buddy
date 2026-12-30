@@ -149,6 +149,7 @@ static void buttonLoop() {
   if (!buttonDownSince) buttonDownSince = now ? now : 1;
   if (now - buttonDownSince >= 10000) {
     onlineCancel("a factory reset was asked for");  // the reset's save needs the memory an online job holds
+    discardUpdate();  // before any erase: eboot must hold no command for an image the reset could write into
     factoryReset();
     scheduleReboot(200);
     buttonDownSince = 0;
@@ -266,7 +267,8 @@ void setup() {
 
 void loop() {
   diagSetPhase(PH_OTA);
-  if (!onlineActive())  // ArduinoOTA calls Update.begin() before onStart, which would end a download's update
+  // ArduinoOTA calls Update.begin() before onStart, which would end a download's update or a pending install.
+  if (!onlineActive() && !webRestartPending())
   hal::ota::handle();
   hal::mdns::handle();
   diagSetPhase(PH_WEB);

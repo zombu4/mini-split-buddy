@@ -23,6 +23,10 @@ BootMode bootSettings(BootMode mode) {
 }
 
 bool factoryReset() {
+  // An install or an upload holds the settings writes until its reboot (main.cpp, prepareForFlashWrite). The reset
+  // puts the hold back to the boot's value, so a chip this image was not built for stays held. The caller has given up
+  // whatever was staged (web.h, discardUpdate).
+  configHoldWrites(!vaultChipOk());
   // Before the settings' reset, so that a switch left behind is reported with it.
   const bool prefs = onlinePrefsErase();  // "Require signed firmware" is on again
   signingForget();

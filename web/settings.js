@@ -405,5 +405,16 @@ $("restorefile").onchange=function(){var file=this.files[0];this.value="";restor
 MSB.maintenance(function(s){return s},function(){
   var n=diff().length;return n?" The unsaved changes on this page ("+n+") are lost.":"";
 });
-load().catch(function(e){var b=$("banner");b.hidden=false;b.className="banner bad";b.textContent="Settings could not be loaded. "+e.message});
+// The backup's file name is the dongle's name. It changes while the page is open (a save, a restore, a rename after
+// protocol detection), so it is read behind the settings and again when the link is used: that click waits for it and
+// then clicks the link itself. Without an answer the backup keeps the name read before.
+function readName(){return get("/api/v1/info").then(function(i){MSB.backupName(i.name)},function(){})}
+var named=false;
+$("backup").onclick=function(e){
+  if(named){named=false;return}
+  e.preventDefault();
+  readName().then(function(){named=true;$("backup").click()});
+};
+load().catch(function(e){var b=$("banner");b.hidden=false;b.className="banner bad";b.textContent="Settings could not be loaded. "+e.message})
+  .then(readName);
 })();

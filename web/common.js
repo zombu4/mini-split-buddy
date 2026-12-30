@@ -37,6 +37,14 @@ function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=c
 // A message line: green for what worked, coral for a refusal. Without a text it is hidden.
 function say(m,text,ok){m.hidden=!text;m.className=ok?"msg ok":"msg";m.textContent=text||""}
 
+// The settings backup of the Control and Settings pages (#backup) is saved under the name the control page has in its
+// heading (/api/v1/info "name"), without what a file name cannot hold and without dots or spaces at its ends; without a
+// name, under the program's short name.
+function backupName(name){
+  var n=String(name||"").replace(/[\\\/:*?"<>|\x00-\x1f]/g,"").replace(/^[. ]+|[. ]+$/g,"");
+  $("backup").download=(n||"minisplit")+"-settings.json";
+}
+
 function close(box){box.hidden=true;box.textContent=""}
 // The confirm step: fills box with the text, any extra elements and two buttons. o.check() returns why the yes button
 // may not act yet, or ""; o.run() does the work; o.back takes the focus again after No.
@@ -80,5 +88,5 @@ function maintenance(why,warning){
   });
 }
 
-return {$:$,req:req,get:get,post:post,el:el,say:say,ask:ask,maintenance:maintenance};
+return {$:$,req:req,get:get,post:post,el:el,say:say,ask:ask,maintenance:maintenance,backupName:backupName};
 })();

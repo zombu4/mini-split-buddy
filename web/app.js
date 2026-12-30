@@ -608,6 +608,7 @@ function drawLists(){
 }
 function drawHead(){
   txt($("name"),info?info.name:"Air conditioner");
+  if(info)MSB.backupName(info.name);
   var p=$("linkpill"),kind="bad",text;
   if(unreachable)text="Dongle not answering";
   else if(updating){text="Installing an update";kind="warn"}

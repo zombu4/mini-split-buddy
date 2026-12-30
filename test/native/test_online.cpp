@@ -48,9 +48,12 @@ bool flashWriteActive() { return flashing; }
 void scheduleReboot(uint32_t) { reboots++; }
 static int freed = 0, connectionsWhenFreed = -1;
 static void noteFreed();
+// What apiMakeRoom() reports with the job: none while there is no event stream open.
+static struct { uint32_t free, block; size_t open, kept; } look = {};
 void freeForOnlineJob() {
   freed++;
   noteFreed();
+  if (look.open) onlineNoteRoom(look.free, look.block, look.open, look.kept);
 }
 
 // The connection of the hal::tls model below is open.
@@ -65,14 +68,26 @@ struct Recorder {
   const char *prepareSays = nullptr;
   uint32_t size = 0, running = relVersion("2.0.0").number;
   UploadSource source;
+  int discards = 0;
+  bool storedAtDiscard = false;  // the stored settings held a network name when the update was discarded
 } up;
 static String upError;
 void uploadNew() { up.data.clear(); upError = ""; }
 void uploadSource(const UploadSource &from) { up.source = from; }
+// As prepareForFlashWrite (main.cpp): an update holds the settings writes until its reboot.
+static void stopForUpdate() {
+  flashing = true;
+  configHoldWrites(true);
+}
 void uploadBegin(uint32_t size, bool) {
   up.begun = true;
   up.size = size;
-  flashing = true;
+  stopForUpdate();
+}
+void discardUpdate() {
+  Config s;
+  up.discards++;
+  up.storedAtDiscard = configReadStored(s) && s.wifi_ssid[0];
 }
 void uploadData(uint8_t *data, size_t len) {
   if (!up.denyData.empty()) upError = up.denyData.c_str();
@@ -93,7 +108,7 @@ const char *uploadNote() { return nullptr; }
 const char *releaseAsset() { return "minisplit-buddy-4m.bin.gz"; }
 uint32_t releaseRunning() { return up.running; }
 const char *uploadPrepare() {
-  if (!up.prepareSays) flashing = true;
+  if (!up.prepareSays) stopForUpdate();
   return up.prepareSays;
 }
 
@@ -328,6 +343,7 @@ static void fresh(bool keepPrefs = false) {
   configHoldWrites(false);
   theFile = asset(20480);
   fake_ms += 100000;
+  look = {};
   onlineBegin();
 }
 
@@ -944,6 +960,84 @@ static void testRoomPerConnection() {
   expect(asked.empty() && has("not enough free memory") && !reserved, "the daily check");
 }
 
+// ------------------------------------------------------------------ the factory-reset button (main.cpp, buttonLoop)
+namespace hal::gpio {
+static bool pressed = false;
+static bool buttonPressed(int8_t) { return pressed; }
+}
+static int8_t buttonPin = 0;
+static uint32_t buttonDownSince = 0;
+#include "msb_button.inc"
+
+// Stored passwords, then the button held for 10 s: the defaults are stored, with whatever was staged given up first.
+static void holdButton(const char *what) {
+  const int before = reboots;
+  up.discards = 0;
+  up.storedAtDiscard = false;
+  hal::gpio::pressed = true;
+  buttonLoop();
+  fake_ms += 9999;
+  buttonLoop();
+  expect(up.discards == 0, "not before ten seconds");
+  fake_ms += 1;
+  buttonLoop();
+  hal::gpio::pressed = false;
+  buttonLoop();
+  Config s;
+  expect(configReadStored(s) && !s.wifi_ssid[0] && !s.wifi_pass[0] && !s.web_pass[0] && !s.mqtt_pass[0], what);
+  expect(up.discards == 1 && up.storedAtDiscard, "the staged update is given up before the settings are erased");
+  expect(reboots > before && !onlineBusy() == !onlineActive(), "a restart");
+}
+static void storePasswords() {
+  configDefaults(cfg);
+  strcpy(cfg.wifi_ssid, "home");
+  strcpy(cfg.wifi_pass, "wifi-password");
+  strcpy(cfg.web_user, "me");
+  strcpy(cfg.web_pass, "web-password");
+  strcpy(cfg.mqtt_pass, "mqtt-password");
+  expect(configSave(), "settings with passwords stored");
+}
+
+static void testButtonReset() {
+  const char *why = nullptr;
+  ready();
+  storePasswords();
+  expect(onlineInstall("2.4.1", why) == 200, "an install starts");
+  for (int i = 0; i < 100 && !up.begun; i++) fake_ms += 100, onlineLoop();
+  expect(up.begun && !configSave(), "the install holds the settings writes");
+  holdButton("button during a download: the settings are erased");
+  expect(up.aborted && !onlineBusy(), "and the download is ended");
+
+  ready();
+  storePasswords();
+  expect(install("2.4.1") == 200 && onlineActive() && !configSave(), "installed, waiting for the restart");
+  holdButton("button behind an install: the settings are erased");
+}
+
+// ------------------------------------------------------------------ what the check saw of the event streams
+static void testRoom() {
+  fresh();
+  expect(has("\"room\":null"), "no look yet");
+  check();
+  expect(has("\"room\":null"), "no stream open: no look");
+  fake_ms += 60000;
+  look = {26576, 12000, 2, 1};
+  check();
+  expect(has("\"room\":{\"free\":26576,\"block\":12000,\"streams_open\":2,\"streams_kept\":1}"), "the first look");
+  fake_ms += 60000;
+  look = {};
+  check();
+  expect(has("\"room\":null"), "cleared by the next check");
+  fake_ms += 60000;
+  look = {65535, 65535, 2, 2};
+  const char *why = nullptr;
+  expect(onlineCheck(why) == 200, "a check with the longest readings");
+  sameAsInfo("longest room");
+  run();
+  expect(onlineInstall("2.4.1", why) == 200 && has("\"room\":null"), "cleared by an install");
+  onlineCancel("end of the test");
+}
+
 // ------------------------------------------------------------------ the web server during a job (busyweb.h)
 // A connection that hands over its request a byte at a time and keeps what is written into a buffer of its own.
 struct Client {
@@ -1200,6 +1294,8 @@ int main(int argc, char **argv) {
   testCheckRetry();
   testLateBytes();
   testBusy();
+  testButtonReset();
+  testRoom();
   testBootHold();
   testBudget();
   printf("online update: %d checks, %d failed\n", checks, fails);

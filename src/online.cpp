@@ -260,6 +260,11 @@ uint32_t latestNumber = 0, checkedAt = 0, manualAt = 0, nextDaily = 0;
 bool checked = false, manualDone = false, crashBoot = false, installed = false, installFailed = false;
 // Readings of the last job: the longest open() (name lookup, TCP, handshake) and the most used of the TLS stack.
 uint32_t connectMs = 0, stackBytes = 0;
+// apiMakeRoom's first look of a check (the main heap is under 64 KB); openBefore 0: no look was made.
+struct Room {
+  uint16_t free, block;
+  uint8_t openBefore, openAfter;
+} room = {};
 // And of its connections (hal/tls.h): the last TLS error, and the bytes read after a close was seen.
 int tlsError = 0;
 uint32_t lateBytes = 0;
@@ -678,9 +683,10 @@ const char *startCheck() {
     finish();
     return why;
   }
-  freeForOnlineJob();  // before the connection is opened, and only for a check that runs
   connectMs = stackBytes = lateBytes = 0;  // a refused job leaves the last one's readings
   tlsError = 0;
+  room = Room();
+  freeForOnlineJob();  // before the connection is opened, and only for a check that runs
   note.clear();
   lastError.clear();
   if (prefs.offerPre) request(TAGS, "api.github.com", API_TAGS);
@@ -744,6 +750,20 @@ template <class Out> void writeInfo(Out &j) {
   number(connectMs, connectMs);
   j.add(",\"stack_used\":");
   number(stackBytes, stackBytes);
+  j.add(",\"room\":");
+  if (room.openBefore) {
+    j.add("{\"free\":");
+    jsonNumber(j, room.free);
+    j.add(",\"block\":");
+    jsonNumber(j, room.block);
+    j.add(",\"streams_open\":");
+    jsonNumber(j, room.openBefore);
+    j.add(",\"streams_kept\":");
+    jsonNumber(j, room.openAfter);
+    j.add("}");
+  } else {
+    j.add("null");
+  }
   j.add(",\"tls_error\":");
   if (tlsError) {
     char text_of[12];
@@ -770,6 +790,7 @@ void onlineBegin() {
   checked = manualDone = installed = installFailed = false;
   connectMs = stackBytes = lateBytes = 0;
   tlsError = 0;
+  room = Room();
   crashBoot = safeModeCrashCount() > 0;  // this boot followed a crash or watchdog reset
   nextDaily = millis() + FIRST_MS + hal::rng::next() % SPREAD_MS;
 }
@@ -837,6 +858,7 @@ int onlineInstall(const char *version, const char *&why) {
   }
   connectMs = stackBytes = lateBytes = 0;
   tlsError = 0;
+  room = Room();
   request(RESOLVE, "github.com", downloadPath());
   return 200;
 }
@@ -880,4 +902,9 @@ bool onlineBusy() { return job != NONE || installed; }
 
 void onlineCancel(const char *why) {
   if (job != NONE) fail(why);
+}
+
+void onlineNoteRoom(uint32_t free, uint32_t block, size_t openBefore, size_t openAfter) {
+  room = {static_cast<uint16_t>(free), static_cast<uint16_t>(block), static_cast<uint8_t>(openBefore),
+          static_cast<uint8_t>(openAfter)};
 }

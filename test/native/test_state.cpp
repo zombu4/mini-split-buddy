@@ -67,12 +67,20 @@ static uint32_t heapFree = 0, heapBlock = tlsbudget::KEPT_BLOCK;
 static int looks = 0;
 static std::vector<const TcpPeer *> heapPeers;
 namespace hal::tls {
-bool streamsFit(size_t streams, bool bridgeOpen) {
+bool streamsFit(size_t streams, bool bridgeOpen, uint32_t &free, uint32_t &block) {
   looks++;
-  uint32_t free = heapFree;
+  free = heapFree;
   for (const TcpPeer *p : heapPeers) free += p->aborted ? STREAM_BACK : 0;
-  return tlsbudget::streamsFit(free, heapBlock, streams, bridgeOpen);
+  block = heapBlock;
+  return tlsbudget::streamsFit(free, block, streams, bridgeOpen);
 }
+}
+// What apiMakeRoom() hands to the online job.
+static int noted = 0;
+static struct { uint32_t free, block; size_t open, kept; } note = {};
+void onlineNoteRoom(uint32_t free, uint32_t block, size_t openBefore, size_t openAfter) {
+  noted++;
+  note = {free, block, openBefore, openAfter};
 }
 String bridgeClientIp() { return String("255.255.255.255"); }
 uint32_t bridgeBytesToAc() { return 4294967295u; }
@@ -275,7 +283,7 @@ static std::string room(uint32_t free, bool a, bool b, bool bFirst = false, bool
   else if (a) heapPeers.push_back(&peers[0]);
   if (b) heapPeers.push_back(&peers[1]);
   heapFree = free;
-  looks = 0;
+  looks = noted = 0;
   apiMakeRoom();
   return std::string(streams[0].used ? "a" : "") + (streams[1].used ? "b" : "");
 }
@@ -294,6 +302,11 @@ static void testMakeRoom() {
   expect(room(26703, true, true) == "b", "room: with a bridge client, one byte under for two");
   expect(room(24560, true, false) == "a" && room(24559, true, false) == "", "room: with a bridge client, one stream");
   bridgeThere = false;
+  // The first look's readings, the streams open before it and those kept.
+  expect(room(26967, true, true) == "b" && noted == 1 && note.free == 26967 && note.block == tlsbudget::KEPT_BLOCK &&
+             note.open == 2 && note.kept == 1,
+         "room: the first look is noted, two open, one kept");
+  expect(room(100000, false, false) == "" && noted == 0, "room: no stream, nothing noted");
   heapBlock = tlsbudget::KEPT_BLOCK - 1;
   expect(room(100000, true, true) == "", "room: no block");
   heapBlock = tlsbudget::KEPT_BLOCK;

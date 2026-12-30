@@ -4,6 +4,7 @@
 // https://www.home-assistant.io/integrations/mqtt/ ; climate keys, the allowed modes and "None" as the payload that
 // resets a state: https://www.home-assistant.io/integrations/climate.mqtt/
 #include "api_core.h"
+#include <cstdint>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -443,7 +444,7 @@ struct Builder {
 
 }  // namespace
 
-bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &err) {
+bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &err, size_t maxFields) {
   out.clear();
   const char *p = json;
   skipSpace(p);
@@ -474,6 +475,7 @@ bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &
         else { err = "bad value of " + f.key; return false; }
       }
       if (find(out, f.key)) { err = "key twice: " + f.key; return false; }
+      if (out.size() >= maxFields) { err = "too many fields"; return false; }
       out.push_back(f);
       skipSpace(p);
       if (*p == ',') { p++; skipSpace(p); continue; }
@@ -779,7 +781,8 @@ std::string apiClimateJson(const char *protocol, bool link, const ClimateState *
 std::vector<JsonField> apiExtras(const std::string &extrasJson) {
   std::vector<JsonField> v;
   std::string err;
-  if (!apiParseObject(extrasJson.c_str(), v, err)) v.clear();
+  // The module's own text, of as many fields as it has.
+  if (!apiParseObject(extrasJson.c_str(), v, err, SIZE_MAX)) v.clear();
   return v;
 }
 

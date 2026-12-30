@@ -71,9 +71,11 @@ const char *roomError() {
   return nullptr;
 }
 
-bool streamsFit(size_t streams, bool bridgeOpen) {
+bool streamsFit(size_t streams, bool bridgeOpen, uint32_t &free, uint32_t &block) {
   HeapSelectDram dram;
-  return tlsbudget::streamsFit(ESP.getFreeHeap(), ESP.getMaxFreeBlockSize(), streams, bridgeOpen);
+  free = ESP.getFreeHeap();
+  block = ESP.getMaxFreeBlockSize();
+  return tlsbudget::streamsFit(free, block, streams, bridgeOpen);
 }
 
 const char *reserve() {

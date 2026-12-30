@@ -51,9 +51,9 @@ jobs:
           npm ci --ignore-scripts
           node node_modules/playwright-core/cli.js install chromium
           echo "MSB_PLAYWRIGHT=$PWD/node_modules/playwright-core" >> "$GITHUB_ENV"
-      - name: ESP8266 core (the eboot inflate test needs it before any build)
-        run: pio pkg install -e esp8266_4m_testkeys
+      # The shipped environment too: without src/secrets.h it builds as the release file is built. The host tests run
+      # the bootloader's inflate on both built images, and in CI fail without them.
+      - name: Builds
+        run: pio run -e esp8266_4m -e esp8266_4m_testkeys
       - name: Host tests
         run: sh test/native/run.sh
-      - name: Builds
-        run: pio run -e esp8266_4m_testkeys

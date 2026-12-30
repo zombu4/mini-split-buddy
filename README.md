@@ -218,7 +218,8 @@ one.
   test build too) and ask for the signature check to be switched off (below). Set a web login to prevent this.
 - **Install** downloads the file and verifies it before anything is switched over. It needs a release newer than the
   running one. Keep the dongle powered. While it runs, settings, restarts, factory reset and other
-  uploads wait; the factory-reset button still works.
+  uploads wait; the factory-reset button still works: it ends the install, erases the settings and restarts the running
+  firmware.
 - **What the pages say.** During a check the **Update** page says `Checking`; the control page keeps the values it shows
   and reports nothing. During an install the Update page says `Downloading: N %. Keep the dongle powered.`, then
   `Installed. The dongle restarts now; this page reloads in 30 seconds.`, and the control page says
@@ -272,7 +273,9 @@ test keys in it the environment `esp8266_4m` does not build a release version; `
 keys of `test/native/test_keys/`, for tests only. A release is
 built, then signed with `python3 tools/sign_release.py --version <x.y.z> --key <release key> --out <directory>
 --archives <directory of the source archives> --notes <release notes>`. It writes every asset of the release: the
-signed file, `licenses.zip`, copies of the source archives, and `SHA256SUMS.txt`. Publish them under the tag `v<x.y.z>`, as a pre-release for `-rcN`. It takes only the release key; test
+signed file, `licenses.zip`, copies of the source archives, and `SHA256SUMS.txt`. Before writing them it runs the
+bootloader's inflate on the file, as built and as signed (it needs the ESP8266 core the build installed), and where
+`firmware.bin` lies beside the file given with `--esp` the file has to hold that image. Publish them under the tag `v<x.y.z>`, as a pre-release for `-rcN`. It takes only the release key; test
 builds are signed with it too, and the host tests use test keys.
 
 Keep the backup key off the working machine. It signs nothing: the tool takes it only with `--release-key-lost`. Losing
@@ -348,6 +351,10 @@ bridge. **Settings > Board pins** changes the pin and polarity or turns it off.
 | `/update` | Firmware upload, version, copyright and library notice |
 | `/api/v1/...` | Brand-neutral state, capabilities, commands and event stream |
 | `/api/state`, `/api/cmd`, `/api/config`, `/api/log`, `/api/raw` | State, commands, settings, frame log |
+
+A settings backup downloaded from `/` or `/settings` is saved under the name in the heading of the control page, for
+example `midea-A1B2C3-settings.json` (`minisplit-settings.json` while the page has no name). Characters that a file name
+cannot hold, and dots or spaces at its ends, are left out.
 
 Example: `curl -d mode=cool -d target=24 -d fan=auto http://<ip>/api/v1/command`
 

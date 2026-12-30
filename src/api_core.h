@@ -18,9 +18,13 @@ struct JsonField {
   JType type;
   std::string value;  // a string without quotes and escapes; a number or true / false / null as written
 };
+// The most fields a request's object may hold, as many as the web server takes of a form (lib/MsbWebServer,
+// MsbLimits.h): each one is allocated with operator new, which restarts the dongle when it fails.
+const size_t API_MAX_FIELDS = 64;
 // Parse one object whose values are strings, numbers, booleans or null. Nested objects and arrays, non-ASCII \u
-// escapes and text after the closing brace are refused with a reason in err.
-bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &err);
+// escapes, text after the closing brace and more than maxFields fields are refused with a reason in err.
+bool apiParseObject(const char *json, std::vector<JsonField> &out, std::string &err,
+                    size_t maxFields = API_MAX_FIELDS);
 // False if a request with this Origin header may come from another site's page: origin is not empty and its host and
 // port differ from the Host header. Used for POST requests.
 bool apiOriginAllowed(const char *origin, const char *host);

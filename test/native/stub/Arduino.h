@@ -37,6 +37,13 @@ class String {
     snprintf(b, sizeof(b), "%.*f", decimals, static_cast<double>(v));
     s = b;
   }
+  // What mqttLoop() and onMessage() (src/mqtt.cpp) use besides.
+  String(unsigned v, unsigned char base) {
+    char b[36];
+    snprintf(b, sizeof(b), base == 16 ? "%x" : "%u", v);
+    s = b;
+  }
+  String substring(size_t from) const { return String(s.substr(from).c_str()); }
   String &operator+=(const char *c) { s += c; return *this; }
   String &operator+=(char c) { s += c; return *this; }
   String &operator+=(const String &o) { s += o.s; return *this; }
