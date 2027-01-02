@@ -3,7 +3,7 @@
 The gateway lets a person see and control a unit from anywhere: the dongle makes one outbound TLS connection to the
 server, and the person uses the server's website. It is made of nginx, mosquitto, MariaDB and a web app, installed as
 system packages and services. Dongle owners who use a server somebody else runs need only the
-[cloud link section of the main README](../README.md#cloud-link).
+[cloud link page](../docs/cloud.md).
 
 > **Unconfirmed:** none of this has been built, installed or run, neither on a server nor against a dongle. The text
 > below says what the code is written to do. No server release has been published.
@@ -485,7 +485,7 @@ While a rule's clean of an AUX unit runs, the server keeps the dongle watched (`
 and writes the indoor fan's speed to the journal (`msbweb.automations`, lines with `indoor_fan`): the first report, each
 change, a disconnect and the reconnect, and a summary at the end. The summary counts the gaps (a disconnect, a report
 without a reading, more than 60 seconds without a report, a server restart during the clean) and calls itself
-`inconclusive` where there was one: an end you saw in a gap cannot be judged from it. The speed (0 to 7) comes from dongle firmware 2.6.0-rc3;
+`inconclusive` where there was one: an end you saw in a gap cannot be judged from it. The speed (0 to 7) comes from dongle firmware 2.6.0;
 an older one shows as `absent`. This is for finding out what marks the end of a clean: nothing is sent or put back
 because of it. A fan that stops and starts again between two reports leaves no line.
 

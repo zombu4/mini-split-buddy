@@ -148,7 +148,7 @@ Thing http:url:minisplit "Mini Split" [
 ```
 
 With a web user set on the dongle, add `username="..."` and `password="..."` to the Thing. The host name of a dongle
-with an automatic name changes once its protocol is known (see the README), so use the current one.
+with an automatic name changes once its protocol is known (see [Network](setup.md#network)), so use the current one.
 
 `items/minisplit.items`:
 

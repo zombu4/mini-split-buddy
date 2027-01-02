@@ -18,8 +18,8 @@
 # Everything is inside main(), called on the last line, so a download that was cut off does nothing.
 
 # Written by tools/pack_server.py before a release is tagged. Empty in the source tree on purpose.
-MSB_VERSION="1.1.0-rc6"
-MSB_SHA256="d8ab9c680456e7f5fbb82515d83ded9952fb736d535b01123c529009bd6b63b1"
+MSB_VERSION="1.1.0"
+MSB_SHA256="b106105731ad6feee6ab5b2b4e3974bda6ece4dd024360de5e8ed155fbddf369"
 
 main() {
     set -euo pipefail

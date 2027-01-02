@@ -12,7 +12,7 @@ The build also uses the Python package `zopfli` (pinned in `tools/requirements.t
 `License: Apache-2.0`) to compress the images and the web pages. It is a build tool: no image holds any of its code.
 
 The core and SoftwareSerial are under the LGPL 2.1. What a binary release attaches for them is listed under
-[Releases in README.md](README.md#releases); what a recipient of an image may do is in [LICENSE](LICENSE), term 6.
+[Releases in docs/updates.md](docs/updates.md#releases); what a recipient of an image may do is in [LICENSE](LICENSE), term 6.
 
 ## ESP8266 Arduino core
 

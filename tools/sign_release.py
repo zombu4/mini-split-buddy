@@ -6,7 +6,7 @@
 #       [--esp .pio/build/esp8266_4m/firmware.bin.gz] --notes <release notes file>
 # The signed file gets the release asset name, with licenses.zip and SHA256SUMS.txt beside it. A version with a suffix
 # other than -rcN is a test build: its statement says so and it is never published. A release and a pre-release carry
-# the source archives of --archives (README, "Releases"). Of a test build neither these archives is asked for or
+# the source archives of --archives (docs/updates.md, "Releases"). Of a test build neither these archives is asked for or
 # copied.
 # From 2.5.0-rc1 a release and a pre-release are signed only if the image holds the public cloud server of
 # src/cloud_server.h and that server answers with one of its keys (openssl s_client).
@@ -50,7 +50,7 @@ from relsign import ReleaseError  # noqa: E402
 FIRST_CLOUD = "2.5.0-rc1"
 
 LATEST = "https://github.com/zombu4/mini-split-buddy/releases/latest"
-# The source archives of a release (README, "Releases"): the LGPL parts of the images and PubSubClient, so that an image
+# The source archives of a release (docs/updates.md, "Releases"): the LGPL parts of the images and PubSubClient, so that an image
 # can be linked again.
 SOURCE_ARCHIVE = "minisplit-buddy-source.tar.gz"
 ARCHIVES = (SOURCE_ARCHIVE, "framework-arduinoespressif8266-3.30102.0.tar.gz", "PubSubClient-2.8.tar.gz")
@@ -328,7 +328,7 @@ def prepare(args, keys, latest, items):
     copies = []
     if published:
         if not args.archives:
-            raise ReleaseError("a release carries the source archives: give --archives (README, \"Releases\")")
+            raise ReleaseError("a release carries the source archives: give --archives (docs/updates.md, \"Releases\")")
         copies = [(os.path.basename(p), p) for p in archive_paths(args.archives, items)]
     if os.path.isdir(args.out):
         for name, path in copies:
@@ -392,7 +392,7 @@ def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest
         f.write(signed)
     written = [path]
     sums = ["%s  %s\n" % (hashlib.sha256(signed).hexdigest(), relsign.ESP_ASSET)]
-    # The licence texts go with every release (README, "Releases").
+    # The licence texts go with every release (docs/updates.md, "Releases").
     path = os.path.join(args.out, relsign.LICENCES_ASSET)
     with open(path, "wb") as f:
         f.write(licences)

@@ -80,7 +80,7 @@ curl http://<dongle>/api/v1/info
 - `last_command_error`: why the last refused command was refused; empty after an accepted one.
 - `update_free`: the largest firmware file, in bytes, that an upload can store beside the running firmware.
 - `sketch_size`: the size of the running firmware; `flash_size`: the size of the flash chip, both in bytes.
-- `flash_layout` and `vault` (README, "Flash layout and settings"): `flash_layout` is `"4m"`. `vault`
+- `flash_layout` and `vault` ([Flash layout and settings](build-and-flash.md#flash-layout-and-settings)): `flash_layout` is `"4m"`. `vault`
   says how the copy of the settings above 1 MB stands: `verified`, `behind` (it holds an earlier record), `none`,
   `failed`, `unreadable` (damaged or from a newer version, left as it is) or `unsupported`.
 - `self_clean_schedule.next` and `.last` are local dates or `null`. `last_result` is `none`, `start sent` or one of the
@@ -141,7 +141,7 @@ the running firmware starts again, with default settings.
 
 ### POST /update/signing/off, /update/signing/confirm, /update/signing/on
 
-"Require signed firmware" (README, "Online updates and signed files"); all ask for the web login when one is set, refuse
+"Require signed firmware" ([Online updates and signed files](updates.md#online-updates-and-signed-files)); all ask for the web login when one is set, refuse
 another site's `Origin` and need a `Host` that names the dongle (above). Answer `{"ok":true}` or
 `{"ok":false,"error":"..."}`.
 
@@ -303,7 +303,7 @@ They are read one at a time between the status polls, so a change made with the 
 `self_clean` is `true`, only a command that switches the unit on is accepted
 (`cleaning: only power on is accepted`). If the unit leaves three reads of it in a row unanswered, `self_clean` is left
 out again and commands are accepted. The weekly self clean can start from a unit that is on and writes its settings
-back afterwards (see the README).
+back afterwards (see [Weekly self clean](setup.md#weekly-self-clean)).
 
 A set point may carry any fraction: it is rounded to the unit's step (0.5 or 1 degree) before the limits are checked,
 so that a converted Fahrenheit value (72 °F is 22.22 °C) is accepted.
@@ -639,7 +639,7 @@ does not swap them.
 
 ## Cloud link
 
-The switch and state of the [cloud link](../README.md#cloud-link) of this dongle. The server's own API is in
+The switch and state of the [cloud link](cloud.md) of this dongle. The server's own API is in
 [server/README.md](../server/README.md#api).
 
 > **Unconfirmed:** `/api/cloud` has not been built or tested, and no released firmware has it.

@@ -11,7 +11,7 @@ BEFORE = {"power": True, "mode": "cool", "target": 24, "fan": "auto", "swing": "
 
 
 def fan_caps(protocol="AUX"):
-    """As firmware 2.6.0-rc3 says it: a read-only number."""
+    """As firmware 2.6.0 says it: a read-only number."""
     document = caps(protocol)
     document["extras"].append({"key": "indoor_fan", "writable": False, "type": "number", "name": "Indoor fan"})
     return document

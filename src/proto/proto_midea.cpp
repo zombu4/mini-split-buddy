@@ -190,7 +190,7 @@ class MideaProtocol : public AcProtocol {
  public:
   ProtoId id() const override { return PROTO_MIDEA; }
   const char *name() const override { return NAME; }
-  // 9600 baud 8N1 (README.md:19, 71).
+  // 9600 baud 8N1 (docs/units.md).
   LineSettings line() const override { return LineSettings{9600, 8, 'N', 1}; }
 
   // Nothing is sent here; the first frames go out from loop(), so a detector can switch to listen-only first.
