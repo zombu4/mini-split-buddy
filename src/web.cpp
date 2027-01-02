@@ -8,6 +8,7 @@
 #include "acuart.h"
 #include "bridge.h"
 #include "cleansched.h"
+#include "cloud.h"
 #include "tzrule.h"
 #include "config.h"
 #include "diag.h"
@@ -262,7 +263,7 @@ String stateJson() {
   const bool aux = p && p->id() == PROTO_AUX;
   uint32_t now = millis();
   String j;
-  j.reserve(1750);
+  j.reserve(1850);
   j = F("{\"fw\":\"" FW_VERSION "\"");
   addText(j, ",\"hostname\":", jsonEsc(cfg.hostname).c_str());
   addCount(j, ",\"uptime_s\":", now / 1000);
@@ -281,6 +282,8 @@ String stateJson() {
   addCount(j, ",\"wifi_disconnects\":", diagDisconnects());
   addCount(j, ",\"free_heap\":", hal::sys::freeHeap());
   if (const uint32_t block = hal::sys::maxFreeBlock()) addCount(j, ",\"max_free_block\":", block);
+  addCount(j, ",\"cpu_mhz\":", hal::sys::cpuMhz());
+  addBool(j, ",\"wifi_sleep_off\":", hal::station::sleepOff());
   addText(j, ",\"wifi\":", jsonEsc(netStatusText().c_str()).c_str());
   addInt(j, ",\"rssi\":", hal::station::rssi());
   addText(j, ",\"ip\":", hal::station::localIpText().c_str());
@@ -351,6 +354,15 @@ String stateJson() {
     else {
       j += F(",\"inverter\":null,\"ambient\":null,\"t_inbound\":null,\"t_outdoor\":null,\"t_outbound\":null,"
              "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null");
+      // With the unit off, what it sent last stays readable, in a member of its own: no reader takes it for current.
+      if (s.small_valid && !s.power) {
+        addInt(j, ",\"big_last\":{\"t_inbound\":", s.t_inbound);
+        addInt(j, ",\"t_outdoor\":", s.t_outdoor);
+        addInt(j, ",\"t_outbound\":", s.t_outbound);
+        addInt(j, ",\"t_compressor\":", s.t_compressor);
+        if (s.inverter) addCount(j, ",\"inverter_power\":", s.inverter_power);
+        j += '}';
+      }
     }
     addText(j, ",\"big_raw\":", hex(s.big_body, s.big_len).c_str());
   }
@@ -567,6 +579,18 @@ static LiveNet liveNet() {
   return l;
 }
 
+// The description of the settings is given up this long after it began.
+static const uint32_t DESCRIBE_MS = 5000;
+
+// One piece of it. false: the client is gone or took too long, and is closed: a browser that stopped reading would make
+// each further piece wait for the socket again, and loop() with it.
+static bool sendDescriptionPiece(const char *piece, uint32_t since) {
+  server.sendContent(piece);
+  if (server.client().connected() && millis() - since < DESCRIBE_MS) return true;
+  server.client().stop();
+  return false;
+}
+
 // GET /api/v1/settings: the description the settings page builds its form from, sent chunk by chunk so that the
 // document never exists in RAM as a whole.
 static void handleSettingsDescription() {
@@ -574,18 +598,52 @@ static void handleSettingsDescription() {
   std::unique_ptr<Config> c(new Config);
   settingsRecord(*c);
   const String second = hal::wifi::secondDnsText();
+  const uint32_t since = millis();
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, F("application/json"), "");
-  server.sendContent(("{\"groups\":" + settingsDescribeGroups() + ",\"fields\":[").c_str());
+  if (!sendDescriptionPiece(("{\"groups\":" + settingsDescribeGroups() + ",\"fields\":[").c_str(), since)) return;
   for (size_t i = 0; i < SETTINGS_NFIELDS; i++)
-    server.sendContent(((i ? "," : "") + settingsDescribeField(i)).c_str());
-  server.sendContent(settingsDescribeTail(*c, liveNet(), second.c_str(),
-                                          gBootMode == BOOT_SAFE_DEFAULTS).c_str());
+    if (!sendDescriptionPiece(((i ? "," : "") + settingsDescribeField(i)).c_str(), since)) return;
+  if (!sendDescriptionPiece(settingsDescribeTail(*c, liveNet(), second.c_str(),
+                                                 gBootMode == BOOT_SAFE_DEFAULTS).c_str(), since))
+    return;
   server.sendContent("");  // the closing chunk
 }
 
 static void sendSaveError(int status, const char *err) {
   server.send(status, F("application/json"), "{\"error\":\"" + jsonEsc(err) + "\"}");
+}
+
+// GET and POST /api/cloud: the cloud link's state, and one action on it: the form field "action" and, with the action
+// "link" only, "line" (cloud.h, cloudAction). Answered from the not-found handler, so that no handler object is taken
+// from the heap. A POST needs the Origin and Host of every request that changes something (settingsAuthOk).
+static void handleCloud() {
+  if (!settingsAuthOk()) return;
+  if (server.method() == HTTP_POST) {
+    String action, line;
+    bool hasAction = false, hasLine = false;
+    for (int i = 0; i < server.args(); i++) {
+      const String name = server.argName(i);
+      if (name == "plain") continue;  // the body as a whole, which the server adds
+      if (name == "action" && !hasAction) {
+        action = server.arg(i);
+        hasAction = true;
+      } else if (name == "line" && !hasLine) {
+        line = server.arg(i);
+        hasLine = true;
+      } else {
+        return sendSaveError(400, "unknown field");
+      }
+    }
+    if (!hasAction) return sendSaveError(400, "no action");
+    if (hasLine != (action == "link")) return sendSaveError(400, "a link line goes with the action link, and only with it");
+    std::string why;
+    const int status = cloudAction(action.c_str(), line.c_str(), why);
+    if (status != 200) return sendSaveError(status, why.c_str());
+  }
+  const String document = cloudDocument();
+  if (!document.length()) return sendSaveError(503, "not enough free memory");
+  server.send(200, F("application/json"), document);
 }
 
 // POST /api/config: form fields (the settings page posts the changed ones only), or the JSON object that
@@ -829,6 +887,7 @@ static void handleFactory() {
   if (!authOk()) return;
   if (onlineRefuses()) return;
   discardUpdate();  // before any erase: eboot must hold no command for an image the reset could write into
+  cloudStop();      // nothing of the link is written back after the erase
   const bool done = factoryReset();
   if (server.hasArg(F("page")))  // the form of FACTORY_FORM_HTML: a person reads the answer
     server.send(done ? 200 : 500, F("text/html; charset=utf-8"), done ? F(FACTORY_DONE_HTML) : F(FACTORY_FAILED_HTML));
@@ -895,7 +954,10 @@ void webBegin() {
     server.send(200, F("application/json"), F("{\"reboot\":true}"));
     scheduleReboot(1000);
   });
-  server.onNotFound([]() { server.send(404, F("text/plain"), F("not found")); });
+  server.onNotFound([]() {
+    if (server.uri() == "/api/cloud" && (server.method() == HTTP_GET || server.method() == HTTP_POST)) return handleCloud();
+    server.send(404, F("text/plain"), F("not found"));
+  });
   server.begin();
 }
 

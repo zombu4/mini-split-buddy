@@ -162,7 +162,7 @@ static void testClimateJson() {
   expect(kept.seq[AK_GEAR] == 5 && !kept.seq[AK_TARGET], "a failure above bit 31 is charged to its command");
 }
 
-// midea-props-design.md, Addendum 17 critique B2: a 16 bit number that starts at random, skips 0 and wraps, and the
+// A 16 bit number that starts at random, skips 0 and wraps, and the
 // finished number that follows it only while nothing is outstanding.
 static void testCommandSeq() {
   CommandSeq q;
@@ -434,6 +434,28 @@ static void testDiscovery() {
              published.count("homeassistant/binary_sensor/dev1_steri_clean/config") &&
              published["homeassistant/binary_sensor/dev1_steri_clean/config"].empty(),
          "entities under the abbreviated keys are removed");
+}
+
+// "clean_start": only alone, only true; "clean_command" follows CAP_SELF_CLEAN.
+static void testCleanStart() {
+  Fake p;
+  ApiCommand c;
+  std::string err;
+  expect(parse("{\"clean_start\":true}", p, c, err) && c.cleanStart && !c.hasCmd && c.extras.empty(), "clean start");
+  std::vector<JsonField> form{{"clean_start", J_TEXT, "ON"}};
+  expect(apiParseCommand(form, p, apiExtras(EXTRAS), -1, c, err) && c.cleanStart, "clean start as a form value");
+  expect(!apiHasPowerOrMode(form) && apiKeysOf(form) == 0, "names no setting, no power or mode");
+  for (const char *json : {"{\"clean_start\":true,\"mode\":\"off\"}", "{\"power\":false,\"clean_start\":true}",
+                           "{\"clean_start\":true,\"bogus\":1}"})
+    expect(!parse(json, p, c, err) && err == "clean_start only alone" && !c.cleanStart, json);
+  expect(!parse("{\"clean_start\":false}", p, c, err) && err == "bad clean_start" && !c.cleanStart, "false");
+  for (const char *json : {"{\"clean_start\":1}", "{\"clean_start\":\"true\"}", "{\"clean_start\":null}"})
+    expect(!parse(json, p, c, err) && err == "wrong type: clean_start", json);
+  expect(parse("{\"mode\":\"cool\"}", p, c, err) && !c.cleanStart, "another command starts nothing");
+
+  expect(has(apiCapabilitiesJson(&p, {}), "\"self_clean\":false,\"clean_command\":false,"), "no command without it");
+  p.capsValue = ALL_CAPS | CAP_SELF_CLEAN;
+  expect(has(apiCapabilitiesJson(&p, {}), "\"self_clean\":true,\"clean_command\":true,"), "command with it");
 }
 
 // "unit_codes": no key without codes, null while not read, else the numbers; "error" stays null beside them. The
@@ -770,6 +792,30 @@ static void testHooks() {
   expect(!apiHasPowerOrMode({JsonField{"target", J_TEXT, "22"}}) && !apiHasPowerOrMode({}), "other commands");
 }
 
+// "indoor_fan" has no Home Assistant entity, and its coming and going publishes nothing again.
+static void testIndoorFanDiscovery() {
+  DiscoveryInfo d = {};
+  d.id = "dev1";
+  d.name = "dev1";
+  d.firmware = "0";
+  d.base = "dev1";
+  d.discPrefix = "homeassistant";
+  d.protocol = "AUX";
+  d.caps = ALL_CAPS;
+  d.auxSensors = true;
+  d.extras = apiExtras("{\"turbo\":false}");
+  const auto sig = apiDiscoverySignature(d);
+  std::map<std::string, std::string> published;
+  const size_t total = apiDiscovery(d, collect, &published, 0, 1000);
+  d.extras = apiExtras("{\"turbo\":false,\"indoor_fan\":0}");
+  d.readOnly.push_back("indoor_fan");
+  published.clear();
+  expect(apiDiscoverySignature(d) == sig, "indoor_fan: same discovery signature");
+  expect(apiDiscovery(d, collect, &published, 0, 1000) == total, "indoor_fan: no message of its own");
+  for (const auto &m : published)
+    expect(!has(m.first, "indoor_fan") && !has(m.second, "indoor_fan"), "indoor_fan: in no discovery message");
+}
+
 // A request's object holds 64 fields at most; a module's own text holds what it holds.
 static void testFieldLimit() {
   auto object = [](int n) {
@@ -786,6 +832,7 @@ static void testFieldLimit() {
 
 int main() {
   testFieldLimit();
+  testIndoorFanDiscovery();
   testHooks();
   testOrigin();
   testHost();
@@ -804,6 +851,7 @@ int main() {
   testStreamSlot();
   testCapabilities();
   testUnitCodes();
+  testCleanStart();
   printf("api: %d checks, %d failures\n", checks, fails);
   return fails ? 1 : 0;
 }

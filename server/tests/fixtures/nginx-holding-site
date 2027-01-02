@@ -1,0 +1,12 @@
+# a holding site
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name web.example.org;
+    ssl_certificate     /etc/ssl/example/site.crt;
+    ssl_certificate_key /etc/ssl/example/site.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    error_page 400 401 403 404 500 /e.html;
+    location = /e.html { internal; root /var/www/holding; }
+    location / { return 404; }
+}

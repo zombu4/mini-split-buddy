@@ -8,6 +8,8 @@
 # other than -rcN is a test build: its statement says so and it is never published. A release and a pre-release carry
 # the source archives of --archives (README, "Releases"). Of a test build neither these archives is asked for or
 # copied.
+# From 2.5.0-rc1 a release and a pre-release are signed only if the image holds the public cloud server of
+# src/cloud_server.h and that server answers with one of its keys (openssl s_client).
 # Only the release key signs; --release-key-lost takes the backup key instead, for a release or -rcN.
 # Before anything is written the bootloader's inflate (test/native/test_eboot_inflate.cpp) is run on the file, as built
 # and as signed; that takes the pinned ESP8266 core, which a build of env esp8266_4m leaves in place. It compares what
@@ -41,7 +43,11 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import relsign  # noqa: E402
+import set_cloud_server  # noqa: E402
 from relsign import ReleaseError  # noqa: E402
+
+# The first version whose image holds the public cloud server (src/cloud_server.h).
+FIRST_CLOUD = "2.5.0-rc1"
 
 LATEST = "https://github.com/zombu4/mini-split-buddy/releases/latest"
 # The source archives of a release (README, "Releases"): the LGPL parts of the images and PubSubClient, so that an image
@@ -332,7 +338,7 @@ def prepare(args, keys, latest, items):
     return number, esp, checked_licences(items), copies
 
 
-def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest):
+def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest, probe=set_cloud_server.server_key):
     """Returns the paths written."""
     if args.check_archives:
         items = private_items(repo)
@@ -358,6 +364,9 @@ def run(args, repo=relsign.REPO, prompt=getpass.getpass, latest=published_latest
     if not (args.version and args.out):
         raise ReleaseError("--version and --out are needed")
     number, esp, licences, copies = prepare(args, keys, latest, private_items(repo))
+    # A release or -rcN that is meant to be published names a server that answers with one of its keys.
+    if number & 0xFF and not args.allow_test_hook and number >= relsign.version_number(FIRST_CLOUD):
+        set_cloud_server.check_release(relsign.esp_image(esp), repo, probe)
     passphrase = prompt("Passphrase of the key (Enter if it has none): ") or None
     point = relsign.public_point(args.key, passphrase)
     if point not in keys:

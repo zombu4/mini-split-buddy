@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <rect width="192" height="192" fill="#0A2B33"/>
+  <rect x="32" y="52" width="128" height="52" rx="16" fill="#F3E6D3"/>
+  <rect x="50" y="86" width="92" height="6" rx="3" fill="#0A2B33"/>
+  <g stroke="#EE8460" stroke-width="8" stroke-linecap="round">
+    <path d="M60 122v20M96 122v28M132 122v20"/>
+  </g>
+</svg>

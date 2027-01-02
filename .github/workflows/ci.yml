@@ -12,6 +12,43 @@ permissions:
   contents: read
 
 jobs:
+  # The web app and the installer (server/README.md, "Developing"), against a database server and a broker that live
+  # only as long as the job. The tests start their own mosquitto.
+  server-tests:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MSB_TEST_DB_ADMIN: root
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+      - name: MariaDB and mosquitto
+        run: brew install mariadb mosquitto
+      - name: The Python packages of the tests
+        run: pip install -r server/tests/requirements.txt
+      - name: A disposable database server
+        run: |
+          mariadb-install-db --no-defaults --datadir="$RUNNER_TEMP/db" --auth-root-authentication-method=normal
+          nohup mariadbd --no-defaults --datadir="$RUNNER_TEMP/db" --socket=/tmp/mysql.sock --skip-networking \
+            > "$RUNNER_TEMP/db.log" 2>&1 &
+          for i in $(seq 60); do
+            mariadb-admin --socket=/tmp/mysql.sock --user=root ping && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/db.log"
+          exit 1
+      - name: Server tests
+        run: cd server && python -m unittest discover -s tests -p 'test_*.py'
+      - name: Page checks
+        run: node server/tests/check_pages.js
+
   test-and-build:
     runs-on: macos-15  # the host tests use macOS's c++, tar and swiftc (test/native/run.sh, check_render.swift)
     timeout-minutes: 60

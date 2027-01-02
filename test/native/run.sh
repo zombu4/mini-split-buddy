@@ -38,6 +38,7 @@ for f in "$D"/../../third_party/bearssl/src/*/*.c; do
   cc -O1 -w $BINC -I"$D/../../third_party/bearssl/src" -c "$f" -o "$B/$(basename "$f" .c).o"
 done
 ar rcs "$B/libbearssl.a" "$B"/*.o
+export MSB_BEARSSL="$B/libbearssl.a"
 # The handshake's P-256 check of the ESP8266 build (p256_verify.c) against br_ec_p256_m15 and openssl.
 OUTP=${TMPDIR:-/tmp}/msb_p256_test
 cc -O1 -Wall -Wno-strict-aliasing $BINC -I"$D/stub" -I"$S/hal/esp8266" -c "$S/hal/esp8266/p256_verify.c" -o "$OUTP.o"
@@ -134,10 +135,11 @@ python3 -B -c 'import json, sys; assert json.load(open(sys.argv[1]))["max_free_b
 # The document in 64 configurations: each one a JSON parser reads.
 "$OUT" "$OUT.json" dump | python3 -B -c 'import json, sys; assert len([json.loads(l) for l in sys.stdin]) == 64'
 
-# What MQTT does while an online job runs: onMessage() and mqttLoop() of src/mqtt.cpp.
-awk '/^static void (onMessage|mqttLoop)\(|^void mqttLoop\(/{f=1} f{print} /^}/{f=0}' "$D/../../src/mqtt.cpp" > "$INC/msb_mqtt.inc"
+# What MQTT does while an online job runs: onMessage() and mqttLoop() of src/mqtt.cpp; mqttBegin()'s keep-alive; and
+# how long one pass publishes (passSpent(), emitDiscovery(), discoveryLoop()).
+awk '/^static const (uint32_t PASS_MS|size_t DISCOVERY_PER_PASS)/{print} /^static bool passSpent\(\) .*}$/{print; next} /^static void (onMessage|emitDiscovery|discoveryLoop|mqttLoop)\(|^void mqtt(Loop|Begin)\(/{f=1} f{print} /^}/{f=0}' "$D/../../src/mqtt.cpp" > "$INC/msb_mqtt.inc"
 OUT=${TMPDIR:-/tmp}/msb_mqtt_test
-c++ -std=c++17 -Wall -Wno-unused-function -I"$INC" -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_mqtt.cpp" "$D/../../src/api_core.cpp" -o "$OUT"
+c++ -std=c++17 -Wall -Wno-unused-function -DFW_VERSION=\"2.0.0\" -I"$INC" -I"$D/stub" -I"$D/../../src" -I"$D/../../src/hal/esp8266" "$D/test_mqtt.cpp" "$D/../../src/api_core.cpp" -o "$OUT"
 "$OUT"
 
 OUT=${TMPDIR:-/tmp}/msb_cleansched_test
@@ -179,12 +181,12 @@ else
 fi
 # upload.cpp and boot.cpp: unsigned files with "Require signed firmware" off, and the refusals with it on.
 OUTU=${TMPDIR:-/tmp}/msb_upload_test
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_upload.cpp" "$S/hal/esp8266/upload.cpp" "$S/hal/esp8266/verify.cpp" "$S/boot.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/hal/esp8266/imagecheck.cpp" "$B/libbearssl.a" -o "$OUTU"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_upload.cpp" "$S/hal/esp8266/upload.cpp" "$S/hal/esp8266/verify.cpp" "$S/boot.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/hal/esp8266/imagecheck.cpp" "$B/libbearssl.a" -o "$OUTU"'
 "$OUTU" "$OUT.bin" "$OUT.bin.gz" "$OUT.4m.gz"
 # Signed updates, and a signed file in the image check of the release before the signatures.
 OUTS=${TMPDIR:-/tmp}/msb_signed_esp_test
 python3 -B "$D/sign_gz.py" "$OUT.4m.gz" "$OUT.4m.signed.gz"
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signed_esp.cpp" "$S/hal/esp8266/upload.cpp" "$S/hal/esp8266/verify.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/hal/esp8266/imagecheck.cpp" "$B/libbearssl.a" -o "$OUTS"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signed_esp.cpp" "$S/hal/esp8266/upload.cpp" "$S/hal/esp8266/verify.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/hal/esp8266/imagecheck.cpp" "$B/libbearssl.a" -o "$OUTS"'
 python3 -B "$D/make_foreign.py" "$OUTS.foreign"
 REAL="$D/../../.pio/build/esp8266_4m_testkeys/firmware.bin"
 if [ ! -f "$REAL" ]; then
@@ -257,13 +259,13 @@ fi
 # The online update and its two switches against a model of GitHub, and the factory-reset button (main.cpp) during it.
 awk '/^static void buttonLoop\(/{f=1} f{print} /^}/{f=0}' "$S/main.cpp" > "$INC/msb_button.inc"
 OUTN=${TMPDIR:-/tmp}/msb_online_test
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN"'
 "$OUTN" "$D/fixtures"
 # The same with the fault of env esp8266_4m_test_nomem built in: only its own case runs.
-eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED -DMSB_TEST_NOMEM $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN.nomem"'
+eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED -DMSB_TEST_NOMEM $BINC"' -I"$INC" -I"$D" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_online.cpp" "$S/online.cpp" "$S/boot.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/signing.cpp" "$S/hal/esp8266/verify.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$B/libbearssl.a" -o "$OUTN.nomem"'
 "$OUTN.nomem" "$D/fixtures"
 OUT4=${TMPDIR:-/tmp}/msb_layout4m_test
-c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_layout4m.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/boot.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/protodetect.cpp" "$S/bridge.cpp" "$S/acaux.cpp" "$P/registry.cpp" "$P/proto_aux.cpp" "$P/midea_frame.cpp" "$P/proto_midea.cpp" "$P/haier_frame.cpp" "$P/proto_haier.cpp" "$P/tcl_frame.cpp" "$P/proto_tcl.cpp" "$S/api_core.cpp" -o "$OUT4"
+c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_layout4m.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/boot.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/protodetect.cpp" "$S/bridge.cpp" "$S/acaux.cpp" "$P/registry.cpp" "$P/proto_aux.cpp" "$P/midea_frame.cpp" "$P/proto_midea.cpp" "$P/haier_frame.cpp" "$P/proto_haier.cpp" "$P/tcl_frame.cpp" "$P/proto_tcl.cpp" "$S/api_core.cpp" -o "$OUT4"
 if [ -f "$OUT.flash" ]; then
   "$OUT4" "$OUT.flash" "$OUT.flash4" "$OUT.reset" "$OUT.resetset"
   # The move again after a factory reset in the 4 MB build.
@@ -275,7 +277,12 @@ if [ -f "$OUT.flash" ]; then
   rm -f "$OUT.flash" "$OUT.flash4" "$OUT.flash1m" "$OUT.flash4m" "$OUT.reset" "$OUT.resetset"
 fi
 
-awk '/^static bool originAllowed\(/||/^static bool originOk\(/||/^static bool authOk\(/||/^static String jsonEsc\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static bool onlineRefuses\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/||/^static void handle(Reboot|SafeMode|Factory)\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
+awk '/^static bool originAllowed\(/||/^static bool originOk\(/||/^static bool authOk\(/||/^static String jsonEsc\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static bool onlineRefuses\(/||/^static void handleUpdateUpload\(/||/^static void sendResult\(/||/^static void handleUpdateDone\(/||/^static void handle(Reboot|SafeMode|Factory)\(/||/^static bool settingsAuthOk\(/||/^static void (sendSaveError|handleCloud)\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_update.inc"
+# GET /api/v1/settings: a browser that stops reading is closed, on the handler of src/web.cpp.
+awk '/^static const uint32_t DESCRIBE_MS/{print} /^static (bool sendDescriptionPiece|void handleSettingsDescription)\(/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_describe.inc"
+OUTD=${TMPDIR:-/tmp}/msb_web_describe_test
+c++ -std=c++17 -Wall -Wno-unused-function -I"$INC" -I"$D/stub" "$D/test_web_describe.cpp" -o "$OUTD"
+"$OUTD"
 # Every POST route of the web server and of the v1 API passes one of the checks before it does anything.
 python3 -B "$D/check_routes.py" "$S"
 OUTG=${TMPDIR:-/tmp}/msb_web_update_test
@@ -289,17 +296,29 @@ eval "c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS $SIGNED $BINC"
 # "Require signed firmware": the three steps and every refusal, on the handlers and login checks of src/web.cpp.
 awk '/^static bool originAllowed\(/||/^static bool originOk\(/||/^static bool authOk\(/||/^static std::unique_ptr<Config> storedLogin\(/||/^static bool settingsAuthOk\(/||/^static String hostRefusal\(/||/^static bool hostAllowed\(/||/^static bool onlineRequestOk\(/||/^static String jsonEsc\(/||/^static void sendResult\(/||/^static bool onlineRefuses\(/||/^static void answerOnline\(/||/^static void handleOnlineSigning/{f=1} f{print} /^}/{f=0}' "$S/web.cpp" > "$INC/msb_signing.inc"
 OUTK=${TMPDIR:-/tmp}/msb_signing_test
-c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$INC" -I"$D" -I"$D/stub_signing" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signing.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/boot.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTK"
+c++ -std=c++17 -Wall -Wno-unused-function -DNO_SITE_SECRETS -I"$INC" -I"$D" -I"$D/stub_signing" -I"$D/stub" -I"$S" -I"$S/hal/esp8266" "$D/test_signing.cpp" "$S/signing.cpp" "$S/onlineprefs.cpp" "$S/cloudprefs.cpp" "$S/boot.cpp" "$S/vault.cpp" "$S/config.cpp" "$S/tzrule.cpp" "$S/autoname.cpp" "$S/api_core.cpp" -o "$OUTK"
 "$OUTK"
 python3 -B "$D/test_release_tools.py" "${TMPDIR:-/tmp}"
 
-# The request parser of the project's web server copy (lib/MsbWebServer).
+# The request parser of the project's web server copy (lib/MsbWebServer), with the limit of platformio.ini for a
+# refused upload.
+grep -q -- '^    -DMSB_FILE_MS=10000$' "$D/../../platformio.ini"
 W="$D/stub_webserver"
 OUTW=${TMPDIR:-/tmp}/msb_webparser_test
-c++ -std=c++17 -g -Wall -Wno-unused-function -Wno-unused-variable -fsanitize=address -I"$W/esp" -I"$W" -I"$D/../../lib/MsbWebServer/src" "$D/test_webparser.cpp" -o "$OUTW"
+c++ -std=c++17 -g -Wall -Wno-unused-function -Wno-unused-variable -fsanitize=address -DMSB_FILE_MS=10000 -I"$W/esp" -I"$W" -I"$D/../../lib/MsbWebServer/src" "$D/test_webparser.cpp" -o "$OUTW"
 "$OUTW"
 c++ -std=c++17 -g -Wall -Wno-unused-function -Wno-unused-variable -fsanitize=address -DWEBSERVER_MAX_POST_ARGS=4 -I"$W/esp" -I"$W" -I"$D/../../lib/MsbWebServer/src" "$D/test_webparser.cpp" -o "$OUTW.four"
 "$OUTW.four"
 
 # Every discovery template the tests above built.
 python3 -B "$D/check_templates.py" "$MSB_TPL_DUMP"
+
+# The cloud link.
+sh "$D/run_cloud.sh"
+
+# The two checks that need tools from outside this tree: a skip is named again here, at the end of the run.
+if [ -z "${MSB_PLAYWRIGHT:-}" ] || [ -z "${JINJAVA_CP:-}" ]; then
+  echo "SKIPPED CHECKS, this run does not cover them:"
+  [ -n "${MSB_PLAYWRIGHT:-}" ] || echo "  page rendering (check_render.js): MSB_PLAYWRIGHT is not set to a playwright-core folder"
+  [ -n "${JINJAVA_CP:-}" ] || echo "  discovery templates in Jinjava, as openHAB reads them (check_templates.py): JINJAVA_CP is not set"
+fi

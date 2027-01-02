@@ -192,6 +192,18 @@ uint32_t imageStagingStart(uint32_t beginSize) {
 }
 
 namespace {
+// The tables of the gzip walk, in flash: a word or half word is read from there by pgm_read_dword / pgm_read_word.
+// The CRC32 of gzip (RFC 1952 section 8), four bits at a time.
+const uint32_t GZ_CRC[16] PROGMEM = {0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4,
+                                     0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
+                                     0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
+// Deflate's length and distance bases (RFC 1951 section 3.2.5).
+const uint16_t GZ_LENGTH[29] PROGMEM = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                        31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+const uint16_t GZ_DISTANCE[30] PROGMEM = {1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+                                          33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+                                          1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+
 // The stored image byte by byte; flash reads take aligned words.
 class StoredBytes {
  public:
@@ -249,13 +261,9 @@ class Unpacked {
       head[made++] = c;
       return true;
     }
-    // The CRC32 of gzip (RFC 1952 section 8), four bits at a time.
-    static const uint32_t CRC[16] = {0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4,
-                                     0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
-                                     0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
     crc_ ^= c;
-    crc_ = (crc_ >> 4) ^ CRC[crc_ & 15];
-    crc_ = (crc_ >> 4) ^ CRC[crc_ & 15];
+    crc_ = (crc_ >> 4) ^ pgm_read_dword(&GZ_CRC[crc_ & 15]);
+    crc_ = (crc_ >> 4) ^ pgm_read_dword(&GZ_CRC[crc_ & 15]);
     reinterpret_cast<uint8_t *>(piece_)[made - flushed_] = c;
     made++;
     return made - flushed_ < sizeof(piece_) || flush();
@@ -410,11 +418,6 @@ class Inflate {
 
   // One block of the codes built, up to its end, or without whole to out.limit bytes.
   bool block(Unpacked &out, bool whole) {
-    static const uint16_t LENGTH[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
-                                        31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-    static const uint16_t DISTANCE[30] = {1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
-                                          33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
-                                          1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
     while (whole || out.made < out.limit) {
       const int symbol = decode(literal_);
       if (bad_ || symbol < 0 || symbol > 285) return false;
@@ -424,10 +427,10 @@ class Inflate {
         continue;
       }
       const int code = symbol - 257;
-      uint32_t count = LENGTH[code] + take(code < 8 || code == 28 ? 0 : (code - 4) / 4);
+      uint32_t count = pgm_read_word(&GZ_LENGTH[code]) + take(code < 8 || code == 28 ? 0 : (code - 4) / 4);
       const int far = decode(distance_);
       if (bad_ || far < 0 || far > 29) return false;
-      const uint32_t back = DISTANCE[far] + take(far < 4 ? 0 : (far - 2) / 2);
+      const uint32_t back = pgm_read_word(&GZ_DISTANCE[far]) + take(far < 4 ? 0 : (far - 2) / 2);
       if (bad_) return false;
       for (; count && (whole || out.made < out.limit); count--) {
         const int c = out.back(back);

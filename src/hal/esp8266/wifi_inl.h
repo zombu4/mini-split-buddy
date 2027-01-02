@@ -8,7 +8,16 @@ HAL_INLINE bool connected() { return WiFi.status() == WL_CONNECTED; }
 HAL_INLINE void persistent(bool on) { WiFi.persistent(on); }
 HAL_INLINE void autoReconnect(bool on) { WiFi.setAutoReconnect(on); }
 HAL_INLINE void hostname(const char *name) { WiFi.hostname(name); }
-HAL_INLINE void stationMode(bool withAp) { WiFi.mode(withAp ? WIFI_AP_STA : WIFI_STA); }
+// No power saving, for the strongest link: the radio never sleeps and the
+// transmit ceiling is the core's highest, 20.5 dBm (the PHY init data may still send some rates lower).
+HAL_INLINE void fullPower() {
+  if (WiFi.getSleepMode() != WIFI_NONE_SLEEP) WiFi.setSleepMode(WIFI_NONE_SLEEP);
+}
+HAL_INLINE void stationMode(bool withAp) {
+  WiFi.mode(withAp ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.setOutputPower(20.5f);
+}
 HAL_INLINE void staticAddress(const uint8_t *ip, const uint8_t *gateway, const uint8_t *netmask, const uint8_t *dns) {
   IPAddress a(ip), gw(gateway), mask(netmask), d(dns);
   WiFi.config(a, gw, mask, d);

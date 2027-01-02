@@ -20,6 +20,7 @@
 #include "boot.h"
 #include "bridge.h"
 #include "cleansched.h"
+#include "cloud.h"
 #include "config.h"
 #include "diag.h"
 #include "mqtt.h"
@@ -38,6 +39,17 @@
 #include "upload.h"
 #include "web.h"
 #include <memory>
+
+// ArduinoOTA calls Update.begin() before its onStart, so every Update.begin() comes this way (-Wl,--wrap,
+// platformio.ini): the cloud link gives its memory back before the update takes any.
+class UpdaterClass;
+extern "C" bool __real__ZN12UpdaterClass5beginEjiih(UpdaterClass *self, size_t size, int command, int ledPin,
+                                                    uint8_t ledOn);
+extern "C" bool __wrap__ZN12UpdaterClass5beginEjiih(UpdaterClass *self, size_t size, int command, int ledPin,
+                                                    uint8_t ledOn) {
+  cloudPause();
+  return __real__ZN12UpdaterClass5beginEjiih(self, size, command, ledPin, ledOn);
+}
 
 static uint32_t rebootAt = 0;
 static bool flashing = false;
@@ -94,6 +106,7 @@ void prepareForFlashWrite() {
   bridgeDropForUpdate();  // first: what its client has sent still goes to the unit
   detectStop();
   apiStop();
+  cloudPause();
   mqttRelease();
   bridgeStop();
   protoActivate(PROTO_NONE);  // ends the running module
@@ -150,6 +163,7 @@ static void buttonLoop() {
   if (now - buttonDownSince >= 10000) {
     onlineCancel("a factory reset was asked for");  // the reset's save needs the memory an online job holds
     discardUpdate();  // before any erase: eboot must hold no command for an image the reset could write into
+    cloudStop();      // nothing of the link is written back after the erase
     factoryReset();
     scheduleReboot(200);
     buttonDownSince = 0;
@@ -245,6 +259,7 @@ void setup() {
   diagBegin();                  // keeps the previous run's record, starts the loop-stall watchdog
   gBootMode = bootSettings(gBootMode);
   memcpy(appliedName, cfg.hostname, sizeof(appliedName));
+  cloudBegin();  // reads the link's record, and ends the link if the Wi-Fi network name has changed
   hal::tls::holdStack();  // before anything else takes from the heap: every update path then has its stack
   auxLogBegin();  // at a fixed point, at the low end of the heap, before the network code takes from it
   netBegin();
@@ -280,6 +295,7 @@ void loop() {
   mdnsLoop();
   diagSetPhase(PH_NET);
   netLoop();
+  auxSetNetworkUp(netStaConnected());
   diagSetPhase(PH_SAFE);
   safeModeLoop();
   if (gBootMode == BOOT_NORMAL && !flashing) {
@@ -292,6 +308,7 @@ void loop() {
     bridgeLoop();
     diagSetPhase(PH_MQTT);
     mqttLoop();
+    cloudLoop();
   }
   diagSetPhase(PH_BUTTON);
   buttonLoop();

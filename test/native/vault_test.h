@@ -22,8 +22,9 @@ static void blank() {
   memset(fakeFlash.touched, 0, sizeof(fakeFlash.touched));
   fakeFlash.erases = fakeFlash.writes = 0;
   fakeFlash.readFailSector = fakeFlash.eraseFailSector = -1;
-  fakeFlash.eraseFails = fakeFlash.writeFails = false;
+  fakeFlash.eraseFails = fakeFlash.eraseFailOnce = fakeFlash.writeFails = false;
   fakeFlash.writeLimit = -1;
+  fakeFlash.cutEraseByte = -1;
   fakeFlash.opsLeft = -1;
   fakeFlash.realSize = fakeFlash.physical = FAKE_FLASH_SIZE;
   fakeFlash.sketchSize = 0x58000;

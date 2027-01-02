@@ -43,11 +43,19 @@ function ready(){return !!(st&&st.protocol&&st.link&&st.valid&&!(dev&&dev.engine
 function alone(){return safeMode()||!!(st&&!st.protocol)}
 
 /* ---------- readout and scale ---------- */
-// The unit's own display unit decides how temperatures are shown; the API carries degrees Celsius.
-function F(){
-  var x=st&&st.extras;
-  if(x&&x.fahrenheit!=null)return !!x.fahrenheit;
-  return !!(dev&&dev.fahrenheit);
+// How temperatures are shown; the API carries degrees Celsius. Fahrenheit, unless Celsius is chosen on this page (kept
+// in this browser, never written to the unit). The unit's own display unit is not followed.
+var PREF="msb-unit";
+function chosen(){
+  try{var p=window.localStorage.getItem(PREF);return p==="f"||p==="c"?p:""}catch(_){return ""}
+}
+var pref=chosen();
+function F(){return pref?pref==="f":true}
+function choose(){
+  var s=$("tunit").value;pref=s==="f"||s==="c"?s:"";
+  // Without storage the choice lasts until the page is left.
+  try{window.localStorage.setItem(PREF,pref)}catch(_){}
+  draw();
 }
 function toF(c){return c*9/5+32}
 function unit(){return F()?"°F":"°C"}
@@ -83,7 +91,9 @@ function drawReadout(){
   else if(!st.link)txt($("state"),"The unit is not answering, last seen");
   else txt($("state"),DOING[st.mode]||"Set to");
   var r=st?st.room:null;txt($("room"),r==null?"--":show(r)+"°");
-  $("outbox").hidden=!(caps&&caps.outdoor_temperature);txt($("outdoor"),st&&st.outdoor!=null?show(st.outdoor)+"°":"--");
+  var kept=st&&st.protocol==="AUX"&&dev&&dev.big_last?dev.big_last.t_outdoor:null;
+  $("outbox").hidden=!(caps&&caps.outdoor_temperature);
+  txt($("outdoor"),st&&st.outdoor!=null?show(st.outdoor)+"°":kept!=null?show(kept)+"° (last known)":"--");
   var p=$("power");p.setAttribute("aria-pressed",on?"true":"false");txt(p,on?"Turn off":"Turn on");
   var ok=ready(),l=lims();
   $("dn").disabled=!ok||t==null||t<=l[0];$("up").disabled=!ok||t==null||t>=l[1];p.disabled=!ok;
@@ -157,7 +167,7 @@ function drawBanner(){
 }
 
 /* ---------- sent, waiting, confirmed, refused ---------- */
-// One model for every control (midea-props-design.md, Addendum 16 and 17 and their critique resolutions). A control's
+// One model for every control. A control's
 // key: "target", "mode", "fan", "swing", "power" or the key of a unit setting.
 // pend[k] = {want, sent, from, same, seq, timer, due, by, nope}: a command the unit has not reported yet. "sent" is
 // unset while a set point is still held back; "from": the state at the send, which confirms nothing; "same": that state
@@ -560,8 +570,14 @@ function cleanRow(c){
 function measure(v,u){return v!=null?v+" "+u:null}
 function drawLists(){
   var c=dev||{},n=c.stats,x=(st&&st.extras)||{},aux=!!(st&&st.protocol==="AUX");
+  // "big_last" of /api/state (src/web.cpp): an AUX unit is off and its long status is old. The readings it sent last are
+  // shown as that, with their age; key's own value wins where there is one.
+  var was=aux&&c.big_last||{},age=c.big_age_s<60?c.big_age_s+" s":Math.round(c.big_age_s/60)+" min";
+  var last=function(key,text){
+    return c[key]!=null?text(c[key]):was[key]!=null?text(was[key])+" (last known, "+age+" ago)":null};
+  var percent=function(v){return v+" %"};
   kv($("readings"),[
-    ["Indoor coil",degrees(c.t_inbound)],["Outdoor coil",degrees(c.t_outbound)],
+    ["Indoor coil",last("t_inbound",degrees)],["Outdoor coil",last("t_outbound",degrees)],
     ["Discharge pipe",degrees(c.t_discharge)],
     ["Compressor",c.compressor_hz!=null?c.compressor_hz+" Hz"+(c.compressor_target_hz!=null?
       " (target "+c.compressor_target_hz+" Hz)":""):null],
@@ -576,8 +592,8 @@ function drawLists(){
     ["Follow-Me",c.follow_me!=null?(c.follow_me?"on":"off"):null],
     // Numbers the unit sends whose meaning is not known: never an error and nothing on the banner.
     ["Unit code",st&&st.unit_codes?st.unit_codes.map(function(n){return "unit code "+n}).join(", ")||"none":null],
-    ["Compressor",degrees(c.t_compressor)],["Inverter",c.inverter===false?"no":null],
-    ["Inverter output",c.inverter?c.inverter_power+" %":null],
+    ["Compressor",last("t_compressor",degrees)],["Inverter",c.inverter===false?"no":null],
+    ["Inverter output",c.inverter===false?null:last("inverter_power",percent)],
     ["Indoor fan",c.real_fan!=null?"step "+c.real_fan:null],["Defrosting",c.defrost!=null?(c.defrost?"yes":"no"):null],
     ["Unit error",st&&st.error!=null?(st.error?"code "+st.error:"none"):null]]);
   $("readcard").hidden=!$("readings").children.length;
@@ -730,6 +746,7 @@ function start(){
   $("spin").onchange=typed;$("spin").onblur=function(){drawSpin(curT())};
   $("power").onclick=function(){begin("power",!(st&&st.mode!=="off"));send("power");drawSegs()};
   $("detect").onclick=detect;
+  $("tunit").value=pref==="c"?"c":"";$("tunit").onchange=choose;
   MSB.maintenance(why);
   draw();
   readAll().then(stream);

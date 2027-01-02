@@ -1,5 +1,5 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Differential test of the UART receivers (midea-props-design.md, Addendum 18 resolutions): each protocol's receiver
+// Differential test of the UART receivers: each protocol's receiver
 // in src/ takes the frames the receiver of commit 85064ba takes. The Ref* structs below carry that commit's frame
 // acceptance logic (from git show 85064ba), adapted to take bytes from the test instead of the UART. 300 seeded streams per protocol: whole, damaged and cut frames, stray bytes, a header inside a body, the
 // longest frame, split over passes of loop() with pauses below and above the gap, also with bytes left waiting.
@@ -136,12 +136,28 @@ struct RefAux {
 
   void receive(Bytes &in) {
     uint32_t now = millis();
+    size_t from = 0;
+    // Unlike 85064ba: a pass that comes late completes the held part with the waiting bytes where that gives a frame with
+    // a good CRC. Otherwise the part is given up, as before.
     if (rxActive && now - rxStart >= cfg.packet_timeout_ms) {
-      timeouts++;
-      record('E');
+      Bytes whole(rx, rx + rxLen);
+      whole.insert(whole.end(), in.begin(), in.end());
+      const size_t n = whole.size() >= 8 && whole[1] == 0x00 && whole[6] <= 25 ? 10 + whole[6] : 0;
+      const uint16_t c = n && whole.size() >= n ? auxCrc(whole.data(), n - 2) : 0;
+      if (n && whole.size() >= n && whole[n - 2] == (c >> 8) && whole[n - 1] == (c & 0xFF)) {
+        from = n - rxLen;
+        memcpy(rx, whole.data(), n);
+        rxLen = n;
+        frames++;
+        record('R');
+      } else {
+        timeouts++;
+        record('E');
+      }
       rxActive = false;
     }
-    for (uint8_t b : in) {
+    for (size_t at = from; at < in.size(); at++) {
+      const uint8_t b = in[at];
       if (!rxActive) {
         if (b != START) { junk++; continue; }
         rxActive = true;
@@ -228,7 +244,7 @@ static void testAux() {
     dropped += ref.timeouts + ref.crcErrors;
   }
   printf("receivers aux: %d of 300 streams alike, %u frames taken, %u dropped\n", same, taken, dropped);
-  expect(same == 300 && taken > 300 && dropped > 100, "aux receiver takes what 85064ba took");
+  expect(same == 300 && taken > 300 && dropped > 100, "aux receiver takes what 85064ba took, and a late whole frame");
 }
 
 // ---------------------------------------------------------------- Midea, TCL, Haier

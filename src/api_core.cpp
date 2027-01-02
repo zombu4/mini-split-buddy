@@ -197,10 +197,10 @@ std::string jinjaMap(const char *const *from, const char *const *to) {
 }
 
 // The value at path translated to its label by an if/elif chain, none for any other one: dict.get() is not parsed
-// by the Jinjava of openHAB 4 and older (openhab-critique.md B2). The texts are the firmware's own, as above.
+// by the Jinjava of openHAB 4 and older. The texts are the firmware's own, as above.
 // {{ none }} prints "None" in Python Jinja, which resets a Home Assistant select, and nothing in Jinjava
 // (test/native/JinjavaCheck.java), which openHAB takes as NULL: its select refuses the text "None" and keeps the old
-// option (openHAB 4.3.0 TextValue.parseMessage, read in addendum6-critique.md B3).
+// option (openHAB 4.3.0 TextValue.parseMessage).
 std::string jinjaChain(const std::string &path, const char *const *from, const char *const *to) {
   std::string o = "{% set v = " + path + " | string %}";
   for (size_t i = 0; from[i] && to[i]; i++)
@@ -308,7 +308,7 @@ struct Builder {
   // value is a path below value_json; temperature sensors are measurements in degrees C. A reading the unit does not
   // report is null in the state document (number()): the bare template prints "None" in Python Jinja and nothing in
   // Jinjava (test/native/JinjavaCheck.java), which openHAB takes as NULL; the text "None" is no number to openHAB up
-  // to 5.0 (NumberValue.parseMessage, round4-review.md).
+  // to 5.0 (NumberValue.parseMessage).
   void sensor(const char *key, const std::string &name, const std::string &value, const char *unit,
               bool temperature, bool present) const {
     if (!wanted()) return;
@@ -811,6 +811,8 @@ std::string apiCapabilitiesJson(const AcProtocol *p, const std::vector<JsonField
   j += "}";
   j += std::string(",\"outdoor_temperature\":") + boolText(caps & CAP_OUTDOOR);
   j += std::string(",\"self_clean\":") + boolText(caps & CAP_SELF_CLEAN);
+  // The command "clean_start" exists (firmware 2.6.0); "self_clean" above is also true on releases without it.
+  j += std::string(",\"clean_command\":") + boolText(caps & CAP_SELF_CLEAN);
   j += ",\"extras\":[";
   j.reserve(API_CAPABILITIES_RESERVE);  // one allocation for the whole document
   first = true;
@@ -834,6 +836,16 @@ bool apiParseCommand(const std::vector<JsonField> &in, const AcProtocol &p, cons
   out = ApiCommand();
   const uint32_t caps = p.caps();
   int power = -1;
+  // The start of a self clean names no setting: taken only alone and only as true (false would name a stop, and there
+  // is none).
+  for (const JsonField &f : in) {
+    if (f.key != "clean_start") continue;
+    if (in.size() != 1) { err = "clean_start only alone"; return false; }
+    if (f.type != J_BOOL && f.type != J_TEXT) { err = "wrong type: clean_start"; return false; }
+    if (switchValue(f.value) != 1) { err = "bad clean_start"; return false; }
+    out.cleanStart = true;
+    return true;
+  }
   for (const JsonField &f : in) {
     const std::string &k = f.key;
     const bool text = f.type == J_TEXT;
@@ -977,6 +989,8 @@ std::string apiDiscoverySignature(const DiscoveryInfo &d) {
   for (const JsonField &f : d.extras) {
     // last_error comes and goes; its entity does not depend on it.
     if (f.key == "last_error") continue;
+    // indoor_fan (AUX) is left out while the big status is old, and has no entity.
+    if (f.key == "indoor_fan") continue;
     sig += ' ';
     sig += f.key;
     // A setting that becomes available (AUX power limit, once the unit says it is an inverter) is announced then.
@@ -1012,7 +1026,8 @@ size_t apiDiscovery(const DiscoveryInfo &d, DiscoveryEmit emit, void *ctx, size_
   }
   // A key without a table entry still gets its entity, named by the key.
   for (const JsonField &f : d.extras) {
-    if (knownExtra(f.key)) continue;
+    // indoor_fan (AUX) is a reading of the state only: no Home Assistant entity.
+    if (knownExtra(f.key) || f.key == "indoor_fan") continue;
     const Known k{f.key.c_str(), f.key.c_str()};
     b.extra(k);
   }

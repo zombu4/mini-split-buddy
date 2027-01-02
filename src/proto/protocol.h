@@ -27,8 +27,8 @@ struct ClimateState {
   bool errorKnown;  // the module has read error from the unit's own status; false: reported as null, never as 0
 };
 
-// Readings of the unit beyond its neutral state, for the web page and GET /api/state only (midea-props-design.md,
-// Addendum 22 critique B4). NAN and -1 mean there is no reading, and the key is then left out.
+// Readings of the unit beyond its neutral state, for the web page and GET /api/state only.
+// NAN and -1 mean there is no reading, and the key is then left out.
 struct UnitReadings {
   float coilIndoor = NAN, coilOutdoor = NAN, discharge = NAN;  // degrees C
   int16_t compressorHz = -1, compressorTargetHz = -1, compressorAmps = -1, supplyVolts = -1;
@@ -55,12 +55,11 @@ struct ClimateCommand {
 };
 
 // A set point rounded to the step a module takes: 0.5 degree (half) or 1 degree. NAN stays NAN. A home automation
-// system set to Fahrenheit sends the converted value (72 F is 22.22 C), see
-// openhab-critique.md B3.
+// system set to Fahrenheit sends the converted value (72 F is 22.22 C).
 inline float setPointStep(float t, bool half) { return half ? std::round(t * 2.0f) / 2.0f : std::round(t); }
 
-// The setting names of the API's commands, as bits of AcProtocol::failedKeys() (midea-props-design.md, Addendum 17
-// critique B3 and S3). The order is that of the names in api_core.cpp. A power command of a module without a power
+// The setting names of the API's commands, as bits of AcProtocol::failedKeys().
+// The order is that of the names in api_core.cpp. A power command of a module without a power
 // extra is the mode. The keys of the further Midea controls are the last ones; the masks
 // have 64 bits.
 enum ApiKey : uint8_t {

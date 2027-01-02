@@ -114,12 +114,23 @@ static void testAuxListenAndSilence() {
   expect(protoActive() && protoActive()->id() == PROTO_AUX && sent.empty(), "zero bytes transmitted");
 
   // silence_redetect_listen_only
+  // The saved AUX module runs on and, as the Della's factory module, asks 20 01 without being pinged
+  // only those frames, and they are no probes.
+  auto onlyQueries = []() {
+    const std::vector<uint8_t> q = hx("BB 00 06 80 00 00 02 00 20 01 1C 7E");
+    bool only = sent.size() % q.size() == 0;
+    for (size_t at = 0; only && at < sent.size(); at += q.size()) only = std::equal(q.begin(), q.end(), sent.begin() + at);
+    sent.clear();
+    return only;
+  };
   advance(599000);
-  expect(!detectRunning(), "not before 10 min");
+  expect(!detectRunning() && onlyQueries(), "not before 10 min");
   advance(1100);
+  sent.clear();
+  advance(100);
   expect(detectRunning() && sent.empty(), "silence_redetect_listen_only");
   advance(41000);  // the whole sweep
-  expect(sent.empty() && detectProbeBytes() == 0, "no probe without the user");
+  expect(onlyQueries() && detectProbeBytes() == 0, "no probe without the user");
   expect(!detectRunning() && protoActive() && protoActive()->id() == PROTO_AUX, "the saved protocol runs on");
   expect(cfg.protocol == PROTO_AUX && saves == 1, "nothing rewritten");
   expect(!strcmp(detectStatus().c_str(), "nothing detected; using the saved AUX"), "status after the failed sweep");
@@ -675,7 +686,7 @@ static void testNoStaleAuxCommand() {
   protoActivate(PROTO_AUX);
   feed(PING);
   advance(100);
-  expect(sent.size() == 18 && sent[2] == 0x01, "only the ping reply: no command sequence");
+  expect(sent.size() == 12 && sent[2] == 0x01, "only the ping reply: no command sequence");
 }
 
 static void testProbes() {

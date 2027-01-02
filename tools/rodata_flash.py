@@ -14,13 +14,16 @@ Import("env")  # noqa: F821 (PlatformIO)
 
 # Strings and tables.
 TABLES = ("acaux.cpp", "api_core.cpp", "apiv1.cpp", "autoname.cpp", "boot.cpp", "bridge.cpp", "cleansched.cpp",
-          "main.cpp", "mqtt.cpp", "netmgr.cpp", "online.cpp", "onlineprefs.cpp", "protodetect.cpp", "settings.cpp",
+          "cloud.cpp", "cloud_enrol.cpp", "cloud_id.cpp", "cloudprefs.cpp", "cloudtls_engine.c", "main.cpp", "mqtt.cpp",
+          "netmgr.cpp",
+          "online.cpp", "onlineprefs.cpp", "protodetect.cpp", "settings.cpp",
           "signing.cpp", "tzrule.cpp", "web.cpp", "proto/haier_frame.cpp", "proto/midea_frame.cpp",
           "proto/proto_aux.cpp", "proto/proto_haier.cpp", "proto/proto_midea.cpp", "proto/proto_tcl.cpp",
           "proto/registry.cpp", "proto/tcl_frame.cpp", "hal/esp8266/acuart.cpp", "hal/esp8266/tls.cpp",
+          "hal/esp8266/cloudtls.cpp",
           "hal/esp8266/verify.cpp")
-# Strings only: these run while an update is written to flash, and their tables (the release keys, and the gzip walk's
-# code tables, read for every symbol of an image) stay in RAM.
+# Strings only: these run while an update is written to flash, and their tables stay in RAM (the release keys). The
+# gzip walk's tables of imagecheck.cpp are PROGMEM in the source itself.
 STRINGS = ("hal/esp8266/imagecheck.cpp", "hal/esp8266/upload.cpp")
 # Stay in RAM whole: diag.cpp and safemode.cpp run in the crash callback and the stall timer, where a trapped read
 # would be an exception inside an exception; config.cpp and vault.cpp make the settings' flash writes; p256_verify.c is

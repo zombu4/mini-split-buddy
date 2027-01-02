@@ -9,6 +9,7 @@
 // While no module is active (also during a detection sweep) the state says so and commands get HTTP 409.
 #pragma once
 #include "api_core.h"
+#include "apidoc.h"  // apiProtocol, climateJson, apiCapabilities, apiRunCommand
 #include <Arduino.h>
 #include "hal/http.h"
 
@@ -20,8 +21,6 @@ void apiStop();                      // close the event streams (before a flash 
 void apiMakeRoom();
 
 const char *apiBuildId();   // the git short hash of the build, else its date and time
-AcProtocol *apiProtocol();  // the running module; nullptr while there is none or a detection sweep runs
-String climateJson();       // the neutral state document
 
 // A command from the key / value pairs of POST /api/cmd and of MQTT <prefix>/set/<key>. Returns the HTTP status:
 // 200 queued, 400 not understood, 409 refused; err says why. With the AUX module all keys of parseCommandField()

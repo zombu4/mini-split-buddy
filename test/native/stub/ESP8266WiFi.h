@@ -88,6 +88,7 @@ class WiFiServer {
 
 // What hal/esp8266/wifi_inl.h and web.cpp call besides (libraries/ESP8266WiFi/src/ESP8266WiFi*.h).
 enum WiFiMode_t { WIFI_OFF, WIFI_STA, WIFI_AP, WIFI_AP_STA };
+enum WiFiSleepType_t { WIFI_NONE_SLEEP = 0, WIFI_LIGHT_SLEEP = 1, WIFI_MODEM_SLEEP = 2 };  // core ESP8266WiFiType.h
 enum wl_status_t { WL_IDLE_STATUS = 0, WL_CONNECTED = 3 };
 struct WiFiEventStationModeDisconnected { int reason = 0; };
 typedef void *WiFiEventHandler;
@@ -98,6 +99,11 @@ class WiFiStub {
   int8_t rssi = 0;
   IPAddress ip;
   bool isConnected() { return connected; }
+  WiFiSleepType_t sleep = WIFI_MODEM_SLEEP;  // the core's default
+  float outputPower = 0;
+  WiFiSleepType_t getSleepMode() { return sleep; }
+  bool setSleepMode(WiFiSleepType_t t) { sleep = t; return true; }
+  void setOutputPower(float dbm) { outputPower = dbm; }
   int8_t RSSI() { return rssi; }
   IPAddress localIP() { return ip; }
   IPAddress gateway, mask, dns[2];

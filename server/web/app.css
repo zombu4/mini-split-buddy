@@ -1,0 +1,88 @@
+/* Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). */
+/* The pages of the web app. Every value comes from tokens.css (written from design/tokens.json). */
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--msb-canvas);color:var(--msb-ink);font:var(--msb-body)/1.45 var(--msb-type-ui)}
+main{max-width:34rem;margin:0 auto;padding:16px 16px 48px}
+h1,h2,h3{font-family:var(--msb-type-display);font-weight:var(--msb-display-weight);margin:0}
+h1{font-size:var(--msb-large-title)}
+h3{font-size:var(--msb-title3)}
+p{margin:8px 0}
+a{color:var(--msb-lagoon)}
+button,input,select{font:inherit;color:inherit}
+
+/* Deep hero surface with the wave at its foot; dark in light and dark mode. */
+.hero{position:relative;overflow:hidden;background:linear-gradient(var(--msb-deepTop),var(--msb-deep));color:var(--msb-shell);padding:28px 16px 44px}
+.hero>div{max-width:34rem;margin:0 auto}
+.hero a{color:var(--msb-shell)}
+.wordmark{font:var(--msb-display-weight) var(--msb-title) var(--msb-type-display)}
+.eyebrow{font-size:var(--msb-eyebrow-size);font-weight:var(--msb-eyebrow-weight);letter-spacing:var(--msb-eyebrow-tracking);text-transform:uppercase}
+.wave{position:absolute;left:0;bottom:0;width:200%;height:26px;color:var(--msb-shell);opacity:.5;animation:drift var(--msb-wave-time) linear infinite}
+@keyframes drift{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+
+.topbar{display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.topbar nav{display:flex;gap:14px}
+.theme{background:transparent;border:1px solid currentColor;border-radius:999px;padding:4px 10px;cursor:pointer}
+
+.card{background:var(--msb-surface);border:var(--msb-card-border);border-radius:var(--msb-card-radius);box-shadow:var(--msb-card-shadow);padding:var(--msb-card-padding);margin:0 0 14px}
+.section{display:flex;align-items:baseline;justify-content:space-between;margin:22px 0 10px}
+.section h2{font-size:var(--msb-section-title);color:var(--msb-ink)}
+.action{background:none;border:0;padding:0;color:var(--msb-lagoon);font-size:var(--msb-subheadline);font-weight:var(--msb-section-action-weight);cursor:pointer;text-decoration:none}
+
+label{display:block;font-size:var(--msb-subheadline);color:var(--msb-inkSoft);margin:10px 0 4px}
+input,select{width:100%;min-height:44px;padding:8px 12px;background:var(--msb-surface);border:1px solid var(--msb-hairline);border-radius:12px}
+
+.primary{display:block;width:100%;min-height:var(--msb-button-height);margin-top:16px;border:0;border-radius:var(--msb-button-radius);background:var(--msb-coralFill);color:var(--msb-onCoral);font-weight:var(--msb-button-weight);cursor:pointer;transition:transform var(--msb-button-press-time)}
+.primary:active:not(:disabled){transform:scale(var(--msb-button-press))}
+.second{min-height:40px;padding:6px 14px;border:1px solid var(--msb-hairline);border-radius:12px;background:var(--msb-surface);cursor:pointer}
+button:disabled,input:disabled,select:disabled{background:var(--msb-disabled-fill);color:var(--msb-disabled-ink);cursor:default}
+
+.pill{display:inline-flex;align-items:center;gap:var(--msb-pill-gap);padding:var(--msb-pill-pad);border-radius:999px;font-size:var(--msb-caption);font-weight:var(--msb-pill-weight)}
+.pill.online{background:color-mix(in srgb,var(--msb-seafoam) var(--msb-pill-tint),transparent);color:var(--msb-seafoamText)}
+.pill.offline{background:color-mix(in srgb,var(--msb-inkSoft) var(--msb-pill-tint),transparent);color:var(--msb-inkSoftText)}
+.pill.blocked{background:color-mix(in srgb,var(--msb-coral) var(--msb-pill-tint),transparent);color:var(--msb-coralText)}
+.pill.needs{background:color-mix(in srgb,var(--msb-sun) var(--msb-pill-tint),transparent);color:var(--msb-sunText)}
+.pill.waiting{background:color-mix(in srgb,var(--msb-lagoon) var(--msb-pill-tint),transparent);color:var(--msb-lagoon)}
+.hero .pill{background:color-mix(in srgb,var(--msb-shell) var(--msb-pill-tint),transparent);color:var(--msb-shell)}
+
+.banner{display:flex;gap:10px;align-items:flex-start;padding:var(--msb-error-padding)}
+.banner svg{flex:none;width:20px;height:20px;color:var(--msb-coral)}
+.banner p{margin:0;flex:1;font-size:var(--msb-subheadline)}
+.note{font-size:var(--msb-subheadline);color:var(--msb-inkSoft)}
+
+.empty{text-align:center;padding:var(--msb-empty-padding)}
+.empty .circle{display:inline-flex;align-items:center;justify-content:center;width:var(--msb-empty-circle);height:var(--msb-empty-circle);border-radius:50%;background:color-mix(in srgb,var(--msb-lagoon) var(--msb-empty-circle-tint),transparent);color:var(--msb-lagoon)}
+.empty svg{width:var(--msb-empty-symbol);height:var(--msb-empty-symbol)}
+.empty h3{font-size:var(--msb-empty-title);margin-top:12px}
+
+.press{display:block;width:100%;text-align:left;text-decoration:none;color:inherit;cursor:pointer;transition:transform var(--msb-tile-press-time)}
+.press:active{transform:scale(var(--msb-tile-press))}
+.row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:6px 0}
+.number{font:var(--msb-number-weight) var(--msb-number-size) var(--msb-type-number)}
+.line{display:block;overflow-wrap:anywhere;background:var(--msb-surfaceSunk);border-radius:12px;padding:10px}
+
+.setpoint{display:flex;align-items:center;justify-content:center;gap:min(22px,4vw);margin:18px 0 8px}
+/* A fixed box for the number and fixed buttons: nothing moves when the number changes. "font" comes before
+   "font-variant-numeric", which it would reset. The size shrinks with a narrow screen. */
+.setpoint .value{width:4.5ch;flex:0 0 auto;text-align:center;white-space:nowrap;font:var(--msb-display-weight) min(calc(var(--msb-decorative) * 1.8),15vw) var(--msb-type-display);font-variant-numeric:tabular-nums}
+#room,#outdoor{display:inline-block;min-width:6ch}
+/* Read out, not shown. */
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+/* Always there, two lines high: a message moves nothing. */
+.status-line{min-height:3em;margin:8px 0;text-align:center;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.step{flex:none;width:54px;height:54px;border-radius:50%;border:1px solid var(--msb-shell);background:transparent;color:var(--msb-shell);font-size:28px;cursor:pointer}
+.hero .step:disabled,.hero .step[aria-disabled="true"]{background:transparent;color:var(--msb-shell);opacity:.45}
+
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.5rem,1fr));gap:8px;margin-top:8px}
+.tile{min-height:56px;border:1px solid var(--msb-hairline);border-radius:14px;background:var(--msb-surface);cursor:pointer;transition:transform var(--msb-tile-press-time)}
+.tile:active:not(:disabled){transform:scale(var(--msb-tile-press))}
+.tile[aria-pressed="true"]{background:var(--msb-coralFill);color:var(--msb-onCoral);border-color:var(--msb-coralFill)}
+.tile[aria-pressed="true"]:disabled{background:var(--msb-disabled-fill);color:var(--msb-disabled-ink)}
+
+/* Reduce motion: the wave stands still and nothing scales under the finger. */
+@media (prefers-reduced-motion:reduce){
+  .wave{animation:none}
+  .primary,.press,.tile{transition:none}
+  .primary:active:not(:disabled),.press:active,.tile:active:not(:disabled){transform:none}
+}

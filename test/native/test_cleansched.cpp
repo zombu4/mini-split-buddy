@@ -545,7 +545,7 @@ static void onAtSlotIsRestored() {
   expect(r.p.restoresSent == 1 && r.p.starts == 1, "once only");
 }
 
-// The snapshot bytes of the further Midea controls (midea-props-design.md 25.3) are kept with the record as they are.
+// The snapshot bytes of the further Midea controls are kept with the record as they are.
 static void snapshotBytesAreKept() {
   Rig r(true);
   r.p.more[0] = 0;
@@ -964,6 +964,32 @@ static void whichCommandsCancel() {
   }
 }
 
+// A start of a self clean by command (clean_start) counts as a command without power or mode, userCommand(false, taken):
+// idle and during the clean it changes nothing, while the settings are written back a taken one ends the run.
+static void commandStart() {
+  Rig idle;
+  idle.p.st.mode = CL_OFF;
+  idle.s.userCommand(false, true);
+  idle.begin();
+  idle.go(3);
+  expect(idle.restore() == RESTORE_NONE && idle.p.starts == 1, "idle: the weekly clean goes on as planned");
+  Rig during;
+  during.begin();
+  during.go(60);
+  during.s.userCommand(false, true);
+  during.go(2);
+  expect(during.s.running(), "during a run: it goes on");
+  Rig back;
+  back.p.restoreWorks = false;
+  back.begin();
+  back.go(31 * 60);
+  back.end();
+  back.go(3);
+  back.s.userCommand(false, true);
+  back.go(100);
+  expect(back.p.restoresSent == 1 && back.restore() == RESTORE_CANCELLED, "during a restore: the restore ends");
+}
+
 int main() {
   for (int i = 0; i < 4096; i++) fakeFlash.mem[i] = static_cast<uint8_t>(i * 7);  // sector 0 is never blank (vault.cpp)
   zone("UTC0");
@@ -997,6 +1023,7 @@ int main() {
   startsThatDoNotHappen();
   userCommandCancels();
   whichCommandsCancel();
+  commandStart();
   remoteAndEnds();
   restoreRetries();
   scheduleAndClock();

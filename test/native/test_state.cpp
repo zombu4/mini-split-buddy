@@ -1,5 +1,5 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Host-side test of the two senders of the longest state document (midea-props-design.md, Addendum 18 critique C7):
+// Host-side test of the two senders of the longest state document:
 // stateJson() of src/web.cpp (GET /api/state and the MQTT state) and the event stream writer of src/apiv1.cpp. run.sh
 // cuts both out of their files: the rest of those is the web server.
 // Writes the /api/state document to the file named in the first argument, for a JSON parser to read. With a second
@@ -195,6 +195,7 @@ static void connect(EventClient &s, TcpPeer &peer) {
 
 static void testStreams() {
   const std::string longest = eventOf(longestClimate()), small = eventOf("{}");
+  expect(longestClimate().size() <= tlsbudget::CLOUD_DOC, "the longest state fits what the cloud link makes room for");
   expect(longest.size() > 2 * TCP_MSS, "sse: the longest event is longer than the send buffer");
   TcpPeer peer, other;
   peer.waits = other.waits = true;  // a write of more than the room would wait, as the core does, and send it all
@@ -403,7 +404,7 @@ static void testEvents() {
   server.held = hal::net::TcpClient();
 }
 
-// No fake telemetry (midea-props-design.md, Addendum 22): an unknown error code is null, a reading a module does not
+// No fake telemetry: an unknown error code is null, a reading a module does not
 // have is left out, and so are the AUX readings of an old big status.
 static void testReadings() {
   Named module;
@@ -457,6 +458,30 @@ static void testReadings() {
             "\"t_compressor\":null,\"inverter_power\":null,\"real_fan\":null,\"defrost\":null,\"error_byte\":null,"),
          "state: older ones are null");
   expect(in("\"big_age_s\":21,") && !in("\"compressor_hz\":"), "state: the age stays");
+  // With the unit off the old readings are still given, in a member of their own.
+  const AcState kept = state;
+  state.small_valid = true;
+  state.power = false;
+  state.inverter = true;
+  state.t_inbound = 34;
+  state.t_outdoor = -7;
+  state.t_outbound = 12;
+  state.t_compressor = 44;
+  state.inverter_power = 0;
+  expect(in(",\"error_byte\":null,\"big_last\":{\"t_inbound\":34,\"t_outdoor\":-7,\"t_outbound\":12,"
+            "\"t_compressor\":44,\"inverter_power\":0},"),
+         "state: unit off, the last readings");
+  state.inverter = false;
+  expect(in("\"t_compressor\":44},"), "state: no inverter, no inverter power among them");
+  state.power = true;
+  expect(!in("\"big_last\""), "state: unit on, no last readings");
+  state.power = false;
+  state.small_valid = false;
+  expect(!in("\"big_last\""), "state: power not known, no last readings");
+  state.small_valid = true;
+  state.big_ms = fake_ms;
+  expect(!in("\"big_last\""), "state: a fresh status needs no last readings");
+  state = kept;
   cfg.poll_ms = poll;
   active = nullptr;
 }

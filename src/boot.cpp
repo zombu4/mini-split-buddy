@@ -2,6 +2,7 @@
 // boot.cpp - see boot.h.
 #include "boot.h"
 #include "autoname.h"
+#include "cloudprefs.h"
 #include "config.h"
 #include "hal/store.h"
 #include "onlineprefs.h"
@@ -30,7 +31,10 @@ bool factoryReset() {
   // Before the settings' reset, so that a switch left behind is reported with it.
   const bool prefs = onlinePrefsErase();  // "Require signed firmware" is on again
   signingForget();
-  if (!prefs) {
+  // The cloud link's record, both copies; nothing is written to it again before the restart.
+  cloudPrefsStop();
+  const bool cloud = cloudPrefsErase();
+  if (!prefs || !cloud) {
     configFactoryReset();
     return false;
   }

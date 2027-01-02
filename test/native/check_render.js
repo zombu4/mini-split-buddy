@@ -55,6 +55,8 @@ const api = {
     uptime_s: 8681, time: "2027-01-01 10:00", free_heap: 30000, reset_reason: "Software/System restart" },
   "/api/v1/settings": JSON.parse(fs.readFileSync(descriptionFile, "utf8")),
   "/api/config": Object.assign(JSON.parse(fs.readFileSync(configFile, "utf8")), { mqtt_enabled: 1 }),
+  "/api/cloud": { on: true, source: "public", server: "cloud.example.invalid", connected: true, status: "connected",
+    key: true, linked: true, account: "owner", net_changed: false, code: "", left: 0, web: "", last_error: "" },
   "/api/log": [{ ms: 8000000, dir: "rx", hex: "bb 00 07 00 00 00 00 00" },
     { ms: 8600000, dir: "tx", hex: "bb 00 06 80 00 00 02 00" }]
 };

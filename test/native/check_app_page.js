@@ -72,8 +72,11 @@ const AUX_LOUVER = choice("vertical_louver", [0, 1, 2, 3, 4, 5, 7],
 // dongle.busy answers as while an online check runs (src/busyweb.h): 503 to everything but the short /api/v1/info. An
 // accepted command is answered with a number as the dongle gives it (src/apiv1.cpp), dongle.seq the last one; a state
 // carries "cmd_seq" only where a check sets it.
-async function open(protocol, extras, values, caps) {
+// The checks read Celsius: the browser has that choice stored. "more" gives other device details and what the browser
+// has stored instead.
+async function open(protocol, extras, values, caps, more = {}) {
   const fixed = {};
+  const stored = more.stored || { "msb-unit": "c" };
   const body = new Element("body");
   for (const m of web("index.html").matchAll(/ id="([^"]+)"/g)) (fixed[m[1]] = new Element("div")).id = m[1];
   const ops = new Element("section");
@@ -91,7 +94,7 @@ async function open(protocol, extras, values, caps) {
   const state = { protocol, link: true, valid: true, mode: "cool", target: 23, room: 24,
     extras: Object.assign({}, values) };
   const replies = {
-    "/api/state": {}, "/api/v1/info": { name: "AC" }, "/api/v1/capabilities": Object.assign({ extras }, caps), "/api/v1/state": state
+    "/api/state": more.dev || { fahrenheit: false }, "/api/v1/info": { name: "AC" }, "/api/v1/capabilities": Object.assign({ extras }, caps), "/api/v1/state": state
   };
   const respond = (status, reply) => {
     const answer = JSON.stringify(reply);
@@ -137,14 +140,15 @@ async function open(protocol, extras, values, caps) {
   }
   // The page's own refreshes, by their interval: the checks run them by hand.
   const every = {};
-  const window = { EventSource };
+  const window = { EventSource, localStorage: { getItem: (k) => (k in stored ? stored[k] : null),
+    setItem: (k, v) => { stored[k] = v; } } };
   const context = vm.createContext({ document, window, EventSource, fetch, setTimeout, clearTimeout,
     setInterval: (f, ms) => { every[ms] = f; }, AbortController });
   for (const s of scripts) vm.runInContext(s, context);
   await settle();
   const row = (key) => fixed.extras.querySelector('[data-k="' + key + '"]');
   const page = {
-    document, dongle, row, state, replies,
+    stored, document, dongle, row, state, replies,
     async refresh(ms) { every[ms](); await settle(); },
     // The stream breaks, as when the dongle closes it.
     broken() { source.onerror(); },
@@ -669,6 +673,31 @@ async function unanswered() {
   expect(page.dongle.reads === reads + 1 && page.action() === quiet, "detection without an answer");
 }
 
+// How the page shows temperatures: Fahrenheit whatever the unit's own display shows, unless Celsius is chosen and kept
+// in the browser; the choice sends nothing to the dongle.
+async function temperatureUnit() {
+  const caps = { modes: ["off", "cool"], target: { min: 16, max: 30, step: 1 } };
+  const shows = (page, value, unit) => page.fixed.sp.textContent === value && page.fixed.unit.textContent === unit &&
+    page.fixed.spinunit.textContent === unit;
+  let page = await open("TCL", [], {}, caps, { dev: {}, stored: {} });
+  expect(shows(page, "73", "\u00B0F"), "no display flag: Fahrenheit");
+  page = await open("Midea", [], { fahrenheit: false }, caps, { dev: {}, stored: {} });
+  expect(shows(page, "73", "\u00B0F"), "the unit's flag off: still Fahrenheit");
+  page = await open("AUX", [], {}, caps, { dev: { fahrenheit: false }, stored: {} });
+  expect(shows(page, "73", "\u00B0F"), "the flag of /api/state is not followed either");
+  page = await open("TCL", [], {}, caps, { dev: {}, stored: { "msb-unit": "c" } });
+  expect(shows(page, "23", "\u00B0C") && page.fixed.tunit.value === "c", "a kept choice of Celsius");
+  page = await open("AUX", [], {}, caps, { stored: { "msb-unit": "f" } });
+  expect(shows(page, "73", "\u00B0F") && page.fixed.tunit.value === "", "a kept choice of Fahrenheit");
+  page.fixed.tunit.value = "c";
+  page.fixed.tunit.onchange();
+  expect(shows(page, "23", "\u00B0C") && page.stored["msb-unit"] === "c", "a choice is shown and kept");
+  page.fixed.tunit.value = "";
+  page.fixed.tunit.onchange();
+  expect(shows(page, "73", "\u00B0F") && page.stored["msb-unit"] === "", "back to Fahrenheit");
+  expect(page.dongle.posts.length === 0, "the choice is not sent to the dongle");
+}
+
 // M2: the 10 s of the set point and of mode, fan and swing are judged only on a state read after them, and the message
 // goes when the value arrives.
 async function notTaken() {
@@ -804,7 +833,7 @@ async function oldEntries() {
   expect(page.heading() === "" && page.err("level") === "", "detection takes the messages and their entries away");
 }
 
-// midea-props-design.md, Addendum 15 D1: one 10 s timer per control. A mode, fan or swing tapped again before the first
+// One 10 s timer per control. A mode, fan or swing tapped again before the first
 // answer is judged 10 s after the answer to the last tap, not after an earlier one.
 async function repeatTap() {
   const caps = { modes: ["off", "cool", "heat"], fan_modes: ["low", "high"], swing_modes: ["off", "vertical"] };
@@ -1129,7 +1158,7 @@ async function between() {
   expect(page.err("vertical_louver") === NONE, "letting go on no position leaves the sent command to resolve");
 }
 
-// midea-props-design.md, Addendum 17 and its critique resolutions: the number of a command and "error_keys".
+// The number of a command and "error_keys".
 async function numbers() {
   const flag = (key) => flagOf(key);
   const open1 = () => open("Midea", [flag("turbo")], { turbo: false });
@@ -1741,7 +1770,7 @@ async function others() {
   }
 }
 
-// The further Midea controls (midea-props-design.md 25.3): their names in the page, switches and lists.
+// The further Midea controls: their names in the page, switches and lists.
 async function further() {
   const flag = (key) => ({ key, type: "bool", writable: true });
   const extras = [choice("fresh_air", [0, 40, 60, 80, 100], ["Off", "Low", "Medium", "High", "Boost"]), flag("jet_cool"),
@@ -1755,6 +1784,33 @@ async function further() {
   expect(!!page.select("fresh_air") && !!page.select("gear"), "speed and level are lists");
   await page.tap("jet_cool");
   expect(sent(page) === '{"jet_cool":true}', "jet cool is a switch");
+}
+
+// GET /api/state of an AUX unit that is off with an old long status, as stateJson() of src/web.cpp sends it: the keys
+// of the long status are null and "big_last" holds what the unit sent last.
+async function lastKnown() {
+  const old = { power: false, big_valid: true, big_age_s: 300, inverter: null, ambient: null, t_inbound: null,
+    t_outdoor: null, t_outbound: null, t_compressor: null, inverter_power: null, real_fan: null, defrost: null,
+    error_byte: null, big_last: { t_inbound: 34, t_outdoor: 14, t_outbound: 12, t_compressor: 44, inverter_power: 0 } };
+  const rows = async (dev) => {
+    const page = await open("AUX", [], {}, { outdoor_temperature: true },
+      { dev: Object.assign({ fahrenheit: false }, dev) });
+    const cells = page.fixed.readings.children, map = {};
+    for (let i = 0; i + 1 < cells.length; i += 2) map[cells[i].textContent] = cells[i + 1].textContent;
+    return { map, outside: page.fixed.outdoor.textContent };
+  };
+  let got = await rows(old);
+  const mark = " (last known, 5 min ago)";
+  expect(got.map["Indoor coil"] === "34°" + mark && got.map["Outdoor coil"] === "12°" + mark &&
+    got.map.Compressor === "44°" + mark && got.map["Inverter output"] === "0 %" + mark, "last known: readings");
+  expect(got.outside === "14° (last known)", "last known: outside");
+  got = await rows(Object.assign({}, old, { big_age_s: 25 }));
+  expect(got.map["Indoor coil"] === "34° (last known, 25 s ago)", "last known: age under a minute");
+  got = await rows({ power: false, big_valid: true, big_age_s: 3, inverter: true, t_inbound: 30, inverter_power: 5 });
+  expect(got.map["Indoor coil"] === "30°" && got.map["Inverter output"] === "5 %", "last known: fresh, no mark");
+  got = await rows(Object.assign({}, old, { power: true, big_last: undefined }));
+  expect(got.map["Indoor coil"] === undefined && got.map["Inverter output"] === undefined && got.outside === "--",
+    "last known: unit on, old readings left out");
 }
 
 async function main() {
@@ -1786,6 +1842,8 @@ async function main() {
   await busyInstall();
   await others();
   await backupName();
+  await temperatureUnit();
+  await lastKnown();
   for (const what of fails) console.log("FAIL: " + what);
   console.log("control page: " + checks + " checks, " + fails.length + " failed");
   process.exit(fails.length ? 1 : 0);

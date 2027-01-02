@@ -24,6 +24,24 @@
   <p class="banner" id="banner" hidden></p>
   <form id="form" novalidate></form>
 
+  <section class="card" id="cloud" aria-labelledby="h-cloud" hidden>
+    <h2 id="h-cloud">Cloud</h2>
+    <p id="c-server"></p>
+    <p id="c-state" role="status"></p>
+    <p id="c-account"></p>
+    <p class="msg" id="c-fail" hidden></p>
+    <p class="help">Paste the line from your website's Add a dongle.</p>
+    <p class="num"><input type="text" id="c-line" aria-label="Paste the line from your website's Add a dongle" placeholder="msb2;..." maxlength="400" spellcheck="false" autocapitalize="off" autocomplete="off">
+      <button type="button" class="btn" id="c-use">Link</button></p>
+    <div class="acts">
+      <button type="button" class="btn quiet" id="c-on">Turn on</button>
+      <button type="button" class="btn quiet" id="c-cancel" hidden>Cancel linking</button>
+      <button type="button" class="btn quiet" id="c-forget">Forget this cloud link</button>
+    </div>
+    <div class="confirm" id="c-confirm" role="group" aria-label="Confirm" hidden></div>
+    <p class="msg" id="c-msg" role="status" hidden></p>
+  </section>
+
   <section class="card" id="maint" aria-labelledby="h-maint">
     <h2 id="h-maint">Maintenance</h2>
     <div class="acts">
@@ -46,6 +64,13 @@
     <button type="button" class="btn quiet" id="dismiss" hidden>Dismiss</button>
   </div>
 </main>
+<dialog class="card" id="c-pass" aria-label="Web password">
+  <p>A web password is optional. It keeps others on your home network from linking or unlinking this dongle.</p>
+  <div class="acts">
+    <button type="button" class="btn" id="c-setpass">Set one now</button>
+    <button type="button" class="btn quiet" id="c-nopass">Continue without</button>
+  </div>
+</dialog>
 <script src="common.js"></script>
 <script src="settings.js"></script>
 </body>

@@ -11,6 +11,12 @@ Sources (not copied into this repository; line numbers refer to these exact file
 The spec says what the code does. Where only the README describes something, the citation is the README. Where the
 two disagree, both are given. "AC" is the air conditioner; "dongle" is the Wi-Fi module (our firmware).
 
+From 2.5.0-rc4 the engine talks to the AC as the Della unit's factory Wi-Fi module does. Addresses of the form
+`0801....` are places in that module's code, as read from
+its flash dump. The GrKoR sources describe the frame layout and the status fields; where they
+describe what a dongle sends or when (sections 2.3 to 2.5, 3.1, 4.4, 4.5), they are not what the firmware does unless
+the text says so.
+
 Byte numbering: "packet byte N" counts from the start byte (0). "body[N]" = packet byte 8+N. This is the code's own
 convention (`aux.h:1156`, `aux.h:1313`, `aux.h:1897`).
 
@@ -43,8 +49,8 @@ vertical louvers is `0b00000111` (`aux.h:525`). The setpoint is written as `(T-8
 | 1    | `_unknown1`      | `0x00`    | `0x00`    | always 0 (`auxproto.md:49-50`). The code leaves it 0 from `memset` (`aux.h:1160`). |
 | 2    | `packet_type`    | type      | type      | see 1.3 |
 | 3    | `wifi`           | `0x00`    | `0x80`    | `AC_PACKET_ANSWER 0x80` is set on every outgoing packet (`aux.h:182`, `aux.h:1174`, `aux.h:1830`, `aux.h:1894`). AC→dongle is `0x00` (`auxproto.md:62-65`). |
-| 4    | `ping_answer_01` | `0x00`    | `0x01` for type 0x01 (and 0x09); `0x00` for 0x06 / 0x0B | the code sets `0x01` only in the ping reply (`aux.h:1385`). README: `auxproto.md:70-73`. |
-| 5    | `_unknown2`      | `0x00`    | `0x00`    | `auxproto.md:78-79` |
+| 4    | `ping_answer_01` | `0x00`    | `0x00`; `0x01` only in aux.h's ping reply (2.2) | the code sets `0x01` only in the ping reply (`aux.h:1385`). README: `auxproto.md:70-73`. |
+| 5    | `_unknown2`      | `0x00`    | `0x00`, `0x01` in frames of 2.2a and 2.2b | `auxproto.md:78-79`; the original module's frame builder writes `0x01` (2.2a, 2.2b). |
 | 6    | `body_length`    | LEN       | LEN       | number of body bytes, excluding header and CRC (`auxproto.md:84-96`) |
 | 7    | `_unknown3`      | `0x00`    | `0x00`    | `auxproto.md:102-103` |
 
@@ -135,6 +141,37 @@ BB 00 01 80 01 00 08 00 | 1C 27 00 00 00 00 00 00 | 1E 58
 - The body is `packet_ping_answer_body_t`: `1C 27` followed by six zeros (`aux.h:219-229`, `aux.h:1392-1393`).
 - The reply never varies (`auxproto.md:198`).
 
+### 2.2a What the firmware sends (from 2.5.0-rc4): the Della factory module's frames
+(rc2 and rc3 sent frames read from Broadlink AUX module images instead.) Source: the factory module's code,
+addresses given per frame.
+
+| frame (wire bytes) | when |
+|---|---|
+| `BB 00 01 80 00 00 02 00 04 01 3D 7E` | the ping answer: at once for each ping, outside the queue, while the setting "ping reply" is on (0801d31a..0801d32e, body at file 0x9EB78) |
+| `BB 00 06 80 00 00 02 00 20 01 1C 7E` | queued every `poll_ms` (default 4000 ms, 0801bb26), the first one period after sending became possible, with and without pings, the unit on or off (0801bb10..36) |
+| `BB 00 06 80 01 00 02 00 10 01 2B 7E` | queued after each AC 0x07 frame whose body is `01 2x` (0801cc4c..58) or `01 0x` (0801ccac..c6) |
+| `BB 00 06 80 00 00 0F 00 00 01 <13 bytes> <crc>` | a set command (section 4; 0801c658) |
+| `BB 00 0B 80 00 00 02 00 00 NN <crc>` | queued when the Wi-Fi state differs from what was last said: up `00 02` (`37 7D`) then `00 03` (`37 7C`), down after that `00 01` (`37 7E`); said again after a bridge pause or listen-only; a new state replaces the `0B` entries not yet sent, ours (0801bdf4..beac; which NN goes with which state is ours, the dump does not say) |
+| `BB 00 09 80 01 00 00 00 3A 7F` | at once, only as the answer to an AC type 09 frame (0801d332..d348); unlike the factory module the dongle does not reset its Wi-Fi setup |
+
+Never sent: `11 01`, `21 01`, `C1`, any type 0x0A frame. AC types 0x0A and 0x02 are ignored (0801d406). There is no
+start-up exchange and nothing depends on the unit's power state.
+
+The queue (0801b880, 0801b7cc): first in, first out, 15 entries. Every 80 ms the head is sent unless the reply timer
+runs, and the timer starts: `reply_timeout_ms` (default 800 ms). On the first and second expiry the head stays and is
+sent again; on the third it is given up: 3 transmissions. A reply removes the head early only when the head is the
+query it answers: `01 2x` removes `20 01`, `01 1x` removes `10 01` (0801b9b8, 0801cc24..2a); an acknowledge removes the
+set (section 4.5). A `0B` frame has no reply, so it is always sent 3 times. A set does not remove queued queries (the
+factory code that would, 0801b962, never matches).
+
+Ours, not the factory module's: a raw test frame is sent once when no reply timer runs; nothing is queued while the
+TCP bridge or protocol detection owns the line, and what waits is dropped then.
+
+### 2.2b AC answers
+`01 10` (15 body bytes) answers `10 01` and `01 20` (25 body bytes) answers `20 01` on the Della, with the unit on and
+off (frame log of 2026-12-30). Whether matching the factory module stops the unit from cutting the dongle's power in
+standby is checked on the unit, not here.
+
 ### 2.3 Rules around the ping (code behaviour)
 - The first valid ping sets `_has_connection = true` (`aux.h:1379`). Nothing in the code ever sets it back to false
   except `initAC()` (`aux.h:2373`). Every request and command function refuses to run while it is false, for example
@@ -149,6 +186,10 @@ BB 00 01 80 01 00 08 00 | 1C 27 00 00 00 00 00 00 | 1E 58
   whole sequence is cleared (`aux.h:1057-1062`). This is a weakness of the code, not a protocol rule. Our firmware
   should queue the ping reply rather than overwrite a pending request.
 - Sequence control steps ignore pings while waiting for a reply (`aux.h:2052`, `aux.h:2117`, `aux.h:2182`).
+
+The firmware (2.2a) differs: its queries do not wait for a ping, and a frame is sent whether or not a byte is waiting
+to be read. Pings only hold up the link: without one for 10 s the queued commands are dropped and no new one is built
+until a ping arrives.
 
 ### 2.4 Receive / send state machine (`aux.h:146-152`, `aux.h:1231-1647`, `aux.h:3946-3967`)
 - **IDLE** (`aux.h:1231-1284`):
@@ -173,6 +214,13 @@ BB 00 01 80 01 00 08 00 | 1C 27 00 00 00 00 00 00 | 1E 58
   - There is no explicit gap between packets in the code.
 
 ### 2.5 Timing constants
+The firmware: `20 01` every `poll_ms` (default 4000 ms), queue tick 80 ms, reply timer `reply_timeout_ms` (default
+800 ms), 3 transmissions (2.2a); receive timeout `packet_timeout_ms` as below. A small status older than 12 s (three
+periods of a `poll_ms` above 4000) no longer counts: the unit's state is reported as not valid and no set frame is built
+on it, self clean is neither reported nor started from it and the remote's minute counter is not read. The big status
+ages out at the same limit and stays old until the next one. A queued command waits that long for a status, and an acknowledged one 12 s for its confirmation. The table is
+the GrKoR code's:
+
 | constant | value | where |
 |----------|-------|-------|
 | status poll period `AC_STATES_REQUEST_INTERVAL` | 7000 ms (configurable, `set_period`) | `aux.h:121`, `aux.h:817`, `aux.h:3849`, `aux.h:3970-3978` |
@@ -349,6 +397,12 @@ body[2..14] use the same layout as small-status packet bytes 10..22 (`auxproto.m
 
 4. CRC over 23 bytes, written high byte first (`aux.h:2020-2021`).
 
+The firmware: body[0..1] are `00 01`, as in the factory module's set command (0801c658, builder 0801baac), and
+body[2..14] are the last status with the commands applied; no status is read first. Only what a command names changes,
+under the rules of 4.4. The factory module's own side effects are not applied: its clearing of sleep, turbo and mute on
+another mode and turning the automatic fan speed into low in fan mode (0801c3ce..c444), and its clearing of sleep,
+health, turbo and mute on power off.
+
 ### 4.4 Interdependencies the code applies (in `control()`, `aux.h:2969-3335`)
 | user action | fields set |
 |----|----|
@@ -382,6 +436,18 @@ body[2..14] use the same layout as small-status packet bytes 10..22 (`auxproto.m
 
 Each reply must come within 580 ms of its step starting, or the sequence is aborted.
 
+The firmware (2.2a; 0801c658):
+1. A queued command starts when a ping has arrived, the last status is fresh (2.5) and fewer than 14 frames are
+   queued; else after 12 s (three periods of a longer `poll_ms`) it is dropped and counted as failed.
+2. The set frame is built from that status, appended to the queue and sent up to 3 times. Commands given meanwhile wait
+   for the next one. The `poll_ms` timer starts again.
+3. An acknowledge `01 0x` with the frame's CRC removes it. With another CRC the frame stays and is sent again (the
+   factory module takes any acknowledge as done). Either way `10 01` is queued and the timer starts again (0801ccac..c6).
+4. The next `01 1x` status confirms the command. If `10 01` is given up, or nothing comes in 12 s, it has failed.
+   After any failed command (also a set given up after its last transmission) the unit may have applied the set, so
+   `10 01` is queued at once and no further set is built until a `01 1x` status arrives (ours).
+A link expiry, a bridge pause, listen-only or a stopped engine removes the set frame from the queue.
+
 ---
 
 ## 5. Other packet types
@@ -390,11 +456,14 @@ Each reply must come within 580 ms of its step starting, or the sequence is abor
 |----|----|----|
 | 0x07 CMD 0x2C (periodic) | same layout as the big status | decoded as big status (`aux.h:1528`) |
 | 0x07 CMD 0x20..0x2F except 0x2C | same layout as the big status (`auxproto.md:293-307`) | logged as unknown, ignored (`aux.h:1602-1604`) |
-| 0x07 CMD 0x01 (ack) arriving outside a sequence | | ignored (`aux.h:1592-1600`) |
+| 0x07 CMD 0x01 (ack) arriving outside a sequence | | ignored (`aux.h:1592-1600`); the firmware queues `10 01` after it (2.2a) |
+| 0x07 CMD 0x1x, 0x2x, 0x0x in the firmware | | `01 1x` with 15 body bytes is the small status, `01 2x` with 24 or 25 the big one, `01 0x` with 4 the acknowledge (the factory module goes by body[1]>>4, 0801cc00) |
 | 0x06 from the AC | | warning, dropped (`aux.h:1415-1423`) |
-| 0x09 init, AC→dongle | `BB 00 09 00 00 00 01 00 02 38 FF` | ignored (`aux.h:1610`) |
-| 0x09 reply, dongle→AC | `BB 00 09 80 01 00 00 00 3A 7F` (`auxproto.md:1204-1216`) | **the code never sends it** |
-| 0x0B, dongle→AC | `BB 00 0B 80 00 00 02 00 NN 00 CRC`, NN = 0..3, `CRC = (0x37-NN) 7F`; sent in bursts of three, ~24 ms apart (`auxproto.md:1224-1256`) | never sent; the AC does not react to it (`auxproto.md:1227`) |
+| 0x09 init, AC→dongle | `BB 00 09 00 00 00 01 00 02 38 FF` | ignored by `aux.h` (`aux.h:1610`); the firmware answers it (2.2a) |
+| 0x09 reply, dongle→AC | `BB 00 09 80 01 00 00 00 3A 7F` (`auxproto.md:1204-1216`) | `aux.h` never sends it; the firmware as the factory module (2.2a) |
+| 0x0B, dongle→AC | `auxproto.md:1224-1256` writes `NN 00`; the factory module and the firmware `00 NN` (2.2a) | `aux.h` never sends it, and the README sees no reaction of the AC (`auxproto.md:1227`) |
+| 0x0A, both ways | not sent | not in `aux.h`; ignored by the firmware, as by the factory module |
+| 0x06 CMD 0x10, 0x20 | the queries of 2.2a | not in `aux.h` |
 | display toggle | an ordinary 0x06/0x01 command with only `display` set (`aux.h:2261-2282`) | |
 | vertical louver position | an ordinary 0x06/0x01 command with only `louver_v` set (`aux.h:3808-3832`) | |
 | power on/off | an ordinary 0x06/0x01 command (`aux.h:3519-3540`) | |

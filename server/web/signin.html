@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><span class="wordmark">Mini Split Buddy</span><button type="button" id="theme" class="theme">Theme</button></div>
+    <p class="eyebrow">Your units, from anywhere</p>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="error" hidden></div>
+  <p id="made" class="card" hidden>Your account is made. Sign in.</p>
+  <form id="form" class="card" novalidate>
+    <label for="user">User name</label>
+    <input id="user" autocomplete="username" autocapitalize="none" maxlength="254" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" maxlength="128" required>
+    <label for="code" id="codelabel" hidden>Code from your authenticator, or a recovery code</label>
+    <input id="code" autocomplete="one-time-code" autocapitalize="none" maxlength="32" hidden>
+    <button id="submit" class="primary" type="submit">Sign in</button>
+  </form>
+  <p><a id="forgot" href="reset.html" hidden>Forgot password</a><span id="noreset" class="note" hidden>Password reset is not available on this server.</span></p>
+  <p id="signup" hidden><a href="signup.html">Sign up</a></p>
+</main>
+<script src="api.js"></script>
+<script src="signin.js"></script>
+</body>
+</html>

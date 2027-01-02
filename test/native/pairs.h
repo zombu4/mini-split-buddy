@@ -1,11 +1,11 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// The command sequence test of the protocol modules (midea-props-design.md, Addendum 18.5 and its resolutions): each
+// The command sequence test of the protocol modules: each
 // case is put into the module from one unit state, the frame it then sends is decoded, and "error_keys" and
 // "replaced_keys" are compared with what the case says.
 //
 // The sequences are chosen by hand, at most 300 runs over the four modules (each module's limit is at its table):
-// - every inventory entry of Addendum 18.1 (AUX A1-A13, Haier H1-H11, Midea M1-M8, TCL T1-T4) and the entries its
-//   resolutions add (C1, C2, C3, C9, C17), as two commands in both orders; an order the module refuses is a case that
+// - every entry of the inventory (AUX A1-A13, Haier H1-H11, Midea M1-M8, TCL T1-T4) and the entries added to
+//   it (C1, C2, C3, C9, C17), as two commands in both orders; an order the module refuses is a case that
 //   says so, and a Haier entry that hOn and smartAir2 share is run on both;
 // - three commands, and sequences that start with a fan value, where the loss depends on what came before;
 // - the two Haier faults fixed in c2f4dae (a fan flag switched on again; a power switch with no mode queued brings

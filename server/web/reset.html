@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Password and address - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><span class="wordmark">Mini Split Buddy</span><button type="button" id="theme" class="theme">Theme</button></div>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="error" hidden></div>
+  <p id="unavailable" class="card" hidden>Password reset is not available on this server.</p>
+  <p id="done" class="card" hidden></p>
+  <form id="ask" class="card" hidden novalidate>
+    <label for="email">E-mail address of your account</label>
+    <input id="email" type="email" autocomplete="email" maxlength="254" required>
+    <button class="primary" type="submit">Send the link</button>
+  </form>
+  <form id="set" class="card" hidden novalidate>
+    <label for="first">New password, at least 12 characters</label>
+    <input id="first" type="password" autocomplete="new-password" maxlength="128" required>
+    <label for="second">The same again</label>
+    <input id="second" type="password" autocomplete="new-password" maxlength="128" required>
+    <button class="primary" type="submit">Set the password</button>
+  </form>
+  <form id="confirm" class="card" hidden novalidate>
+    <p>Confirm this e-mail address for your account.</p>
+    <button class="primary" type="submit">Confirm</button>
+  </form>
+  <p><a href="signin.html">Sign in</a></p>
+</main>
+<script src="api.js"></script>
+<script src="reset.js"></script>
+</body>
+</html>

@@ -76,6 +76,28 @@ const uint32_t BRIDGE_SEND = 1280;
 const uint32_t BRIDGE_HELD = WEB_WINDOW + TCP_BLOCK + CONTEXT + BRIDGE_SEND;
 // What an update leaves of the bridge client it has closed: the control block that waits for the peer's answer.
 const uint32_t BRIDGE_CLOSING = TCP_BLOCK;
+// ---- the cloud link's connection (cloudtls.cpp, cloud.cpp)
+// Record buffers of 512 bytes each way: the client asks the server for that fragment length.
+const uint32_t CLOUD_IN = 512;
+const uint32_t CLOUD_OUT = 512;
+// The connection's four blocks of the second heap, each as the heap gives it (a 4 byte header, rounded up to 8;
+// cloudtls.cpp checks them): the TLS client context, the two record buffers with their overheads, the client object.
+const uint32_t CLOUD_TLS = 3416;
+const uint32_t CLOUD_IN_BLOCK = 848;
+const uint32_t CLOUD_OUT_BLOCK = 608;
+const uint32_t CLOUD_CONN = 72;
+// The second heap while the connection is opened and held: nothing else is allocated there for it.
+const uint32_t CLOUD_HELD_IRAM = CLOUD_TLS + CLOUD_IN_BLOCK + CLOUD_OUT_BLOCK + CLOUD_CONN;
+// The main heap while the link is held: what lwIP holds for the connection, the link's own block (cloud.cpp) and the
+// MQTT client's buffer of 512 bytes with its block header.
+const uint32_t CLOUD_LWIP = TCP_BLOCK + CONTEXT + WEB_WINDOW + BRIDGE_SEND;
+const uint32_t CLOUD_MODULE = 648;  // with the 400 byte record and the 33 byte login name; a waiting link line is held apart, while asked about
+const uint32_t CLOUD_MQTT = 520;
+const uint32_t CLOUD_HELD_DRAM = CLOUD_LWIP + CLOUD_MODULE + CLOUD_MQTT;
+// What a document to publish (state, capabilities) and a command may take on top of MARGIN.
+const uint32_t CLOUD_DOC = 4096;
+const uint32_t CLOUD_CMD = 3072;
+
 // The web server's upload object: HTTP_UPLOAD_BUFLEN bytes (platformio.ini, checked in upload.cpp) and its other members.
 const uint32_t UPLOAD_CHUNK = 1024;
 const uint32_t UPLOAD_EXTRA = 256;

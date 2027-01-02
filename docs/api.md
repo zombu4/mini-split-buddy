@@ -23,8 +23,8 @@ the update page's requests). This keeps out a page of another site whose DNS nam
 requests are answered under any name.
 
 In safe mode with default settings (after six crash resets) the compiled defaults run instead of the stored settings.
-`/api/config` (GET and POST) and the settings page then ask for the web login that is stored, if one is stored, and so
-do `POST /update` and the online update and signing requests; every other request goes by the login of the running
+`/api/config` and `/api/cloud` (GET and POST) and the settings page then ask for the web login that is stored, if one
+is stored, and so do `POST /update` and the online update and signing requests; every other request goes by the login of the running
 defaults.
 
 **TCP bridge and ArduinoOTA.** With a web user set, a client of the raw TCP bridge first sends the line
@@ -166,7 +166,11 @@ curl http://<dongle>/api/v1/state
 `link`: the unit is answering. `valid`: it has reported its state. A value it has not reported is `null`. `error` is
 the unit's error code (0 = none), and `null` where the dongle has not read one: TCL and Haier smartAir2 units; a Midea
 unit whose status does not reach the error code, or whose last status is old or lost with the link; and an AUX unit
-without a long status of the last three status intervals (`poll_ms`), where `room` and `outdoor` are `null` too. A Haier
+without a long status of the last 12 seconds (three status intervals where `poll_ms` is above 4000), where `room` and
+`outdoor` are `null` too. An
+AUX unit is asked for its status every `poll_ms`, on and off, as its factory module does (`20 01`, then `10 01` after
+each answer). Its `valid` is also `false` while the last short
+status is older than 12 seconds (three status intervals where `poll_ms` is above 4000). A Haier
 hOn unit reports it (and `null` once the link to it is lost), as do a Midea and an AUX unit with such a status. With no
 protocol active:
 
@@ -268,7 +272,7 @@ The extras depend on the protocol; `{}` until the unit has reported its status.
 
 | Protocol | Extras |
 |---|---|
-| AUX | `turbo`, `mute`, `sleep`, `health`, `clean`, `display`, `mildew`, `fahrenheit` (the unit's Fahrenheit display), `power_limit` (booleans), `power_limit_value` (percent; 30-100 when written), `vertical_louver` (0-5, 7). The two power limit keys are accepted on inverter units only |
+| AUX | `turbo`, `mute`, `sleep`, `health`, `clean`, `display`, `mildew`, `fahrenheit` (the unit's Fahrenheit display), `power_limit` (booleans), `power_limit_value` (percent; 30-100 when written), `vertical_louver` (0-5, 7), and `indoor_fan` (read-only number 0-7: the indoor fan's real speed, 0 off, 1 mute or clean, 2 low, 4 mid, 6 high, 7 turbo; only while the big status is current, otherwise left out; no Home Assistant entity). The two power limit keys are accepted on inverter units only |
 | Midea | `eco`, `turbo`, `sleep`, `freeze_protection` (heat mode only), `fahrenheit`, `beeper`; only on units that report the function: `self_clean` (read-only), `breeze_away` ("Keep air off people": cool, dry and fan only), `ionizer`, `swing_angle_v`, `swing_angle_h` (write 1, 25, 50, 75 or 100; 0 is only reported); also `fresh_air` (0, 40, 60, 80, 100: off, low, medium, high, boost), `jet_cool`, `outdoor_silent`, `ieco` (booleans) and `gear` (the power limit level: 100 is off; 75, 50 or 80, 60, 40, 20, 1 as the unit has them), all five untested; `last_error` (text, only while there is one) |
 | Haier | `power`, `turbo`, `quiet`, `health`, `heat_10c`, `display`; hOn also `sleep`, `beeper`, `fahrenheit`, `lock_remote` (disables the unit's remote control), `vertical_louver` (1, 2, 4, 6, 8, 10, 3), `horizontal_louver` (3, 4, 0, 5, 6), and `self_clean`, `sterilize_clean` (read-only); `last_error` (text, only while there is one) |
 | TCL | `eco`, `sleep`, `health`, `comfort`, `display`, `beeper`, `vertical_louver`, `horizontal_louver` (0-5), `vertical_swing_range` (1-3), `horizontal_swing_range` (1-4), `fan_step` (0, 1, 4, 2, 5, 3: auto, low, middle, medium, high, focus); `last_error` (text, only while there is one) |
@@ -304,6 +308,9 @@ back afterwards (see the README).
 A set point may carry any fraction: it is rounded to the unit's step (0.5 or 1 degree) before the limits are checked,
 so that a converted Fahrenheit value (72 °F is 22.22 °C) is accepted.
 
+The API is in degrees Celsius. A client showing Fahrenheit converts and sends the °C value on the unit's step;
+`extras.fahrenheit` is the unit's own display, not a unit of the API.
+
 Refusals that depend on the unit's state: `display` (Haier, TCL) and `fan_step` need the unit on; a Haier louver
 position needs the swing of its direction off; a TCL swing range needs the swing of its direction on. Some TCL units
 switch to auto when the display is turned off (not confirmed on hardware).
@@ -332,7 +339,7 @@ curl http://<dongle>/api/v1/capabilities
  "swing_modes":["off","vertical","horizontal","both"],
  "target":{"min":16.0,"max":32.0,"step":0.5,
   "modes":{"auto":[16.0,32.0],"cool":[16.0,32.0],"dry":[16.0,32.0],"heat":[16.0,32.0],"fan_only":[16.0,32.0]}},
- "outdoor_temperature":true,"self_clean":true,
+ "outdoor_temperature":true,"self_clean":true,"clean_command":true,
  "extras":[{"key":"turbo","type":"bool","writable":true,"name":"Turbo","kind":"bool","available":true},
   {"key":"power_limit_value","type":"number","writable":true,"name":"Power limit value","kind":"number",
    "available":true,"min":30,"max":100,"step":1,"unit":"%"},
@@ -354,6 +361,10 @@ curl http://<dongle>/api/v1/capabilities
 | `unit` | only if the value has one |
 | `help` | only if there is something to know before using it: the TCL `display`, the untried `fahrenheit` and `lock_remote` |
 
+`self_clean` is `true` where the protocol module can start a self clean (AUX, Haier hOn, and Midea units that report the
+function). `clean_command` (from firmware 2.6.0) is `true` for the same units and says that the command `clean_start`
+exists; older releases have no such member.
+
 `target.fixed_modes` lists the modes in which the dongle sends no set temperature.
 AUX units have `"fixed_modes":["auto"]` inside `target` while the setting `aux_auto_own` ("Unit holds its own
 temperature in AUTO") is on (default); the key is left out where there is no such mode. `modes` still lists every mode,
@@ -373,6 +384,26 @@ strings listed in `options`. A JSON body holds at most 64 keys.
 curl -H 'Content-Type: application/json' -d '{"mode":"cool","target":23.5,"fan":"low"}' http://<dongle>/api/v1/command
 curl -d power=off http://<dongle>/api/v1/command
 ```
+
+**Starting a self clean** (from firmware 2.6.0): `{"clean_start":true}`.
+
+```sh
+curl -H 'Content-Type: application/json' -d '{"clean_start":true}' http://<dongle>/api/v1/command
+```
+
+It is taken only alone and only as `true` (form value: `true`, `on`, `yes` or `1`), else HTTP 400
+(`clean_start only alone`, `wrong type: clean_start`, `bad clean_start`). The protocol module refuses with HTTP 409:
+`not supported` (TCL, Haier smartAir2, a Midea unit that has not reported the function), `already cleaning` or
+`self clean already queued` (Midea), `self clean only while the unit is off` (AUX, Haier hOn), `a cleaning cycle is
+running` or `a command is under way` (Haier hOn), and the general refusals below. Accepted means queued: the answer holds
+`seq`, but `cmd_seq` does not wait for the start to go out and `error_keys` does not name it; whether the unit cleans is
+seen in the extra `self_clean` (Midea, Haier hOn) of the state. There is no stop. The command is also taken over the
+cloud link and, with Midea and Haier, by `POST /api/cmd` and the MQTT topic `<prefix>/set/clean_start`; AUX units there
+have the key `clean`.
+
+- **Midea:** the start is sent as it is, with the unit on or off; a running MRCOOL unit took it and switched off. A
+  start from off is untried on a unit.
+- **Haier hOn:** **untested on a unit**; the frame is checked against host tests only.
 
 Accepted (HTTP 200): the change is queued for the unit; read the state to see it take effect. `seq` is the number of
 this command (see `cmd_seq` under `GET /api/v1/state`).
@@ -448,11 +479,17 @@ there is one. With a Midea unit that answers the group queries
 `follow_me` (booleans), and `filter_alert` (boolean) and `target_humidity` (percent) only when the unit's capability
 reply offers the filter reminder or a humidity setting. With AUX, the long status keys `inverter`, `ambient`,
 `t_inbound`, `t_outdoor`, `t_outbound`, `t_compressor`, `inverter_power`, `real_fan`, `defrost` and `error_byte` are
-`null` once that status is older than three status intervals (`poll_ms`).
+`null` once that status is older than 12 seconds (three status intervals where `poll_ms` is above 4000), whether the
+unit is on or off. `big_age_s` is the age of that status. While it is that old and the unit's last short status said off,
+`big_last` holds what the unit sent last: `t_inbound`, `t_outdoor`, `t_outbound`, `t_compressor` and, from an inverter
+unit, `inverter_power`. It is absent in every other case; the control page shows these values as "last known" with
+their age. It is held in memory only, so a restart or a power cut of the dongle ends it.
 
 `pins_ignored` is present only while a
 stored LED or button pin is left unused because the swapped UART takes over GPIO1 and GPIO3; it names the pin.
 `crash_count` (crash resets in a row) is present only while `boot_mode` is `safe` or `safe_defaults`.
+`cpu_mhz` is the CPU clock (160 from 2.5.0-rc5); `wifi_sleep_off` is `true` while the radio runs with no sleep mode
+(from 2.5.0-rc5 the dongle never uses Wi-Fi power saving, and sends with the highest transmit ceiling).
 `free_heap` is the free memory in bytes; `max_free_block` is the largest single free block
 of it.
 `detect` reads `listening only — TCP bridge connected, no probes sent` while a detection sweep runs with a bridge
@@ -467,6 +504,10 @@ Shortened:
  "small_valid":true,"power":true,"mode":"cool","setpoint":24.0,"big_valid":true,"ambient":25.5,
  "stats":{"rx_frames":1200,"tx_frames":900}}
 ```
+
+With AUX, `power`, `mode`, `setpoint` and the other short-status keys hold the unit's last report; `small_age_s` and
+`climate.valid` tell its age (`climate.valid` is `false` once it is older than 12 seconds, or three status intervals
+where `poll_ms` is above 4000).
 
 ### POST /api/cmd
 
@@ -547,6 +588,10 @@ there is something to say. `reboot`: a change takes effect after a restart. `liv
 kept from a static setup, which switching the static address on takes first. `safe_defaults`: the compiled defaults are
 running and the stored settings are shown.
 
+`poll_ms` and `reply_timeout_ms` start at 4000 and 800 in new settings and after a reset of all settings. An update does
+not change stored values: a dongle set up with an earlier release keeps its own (7000 and 580 were the defaults) until
+4000 and 800 are entered on the settings page (**AUX timing**).
+
 ### POST /update
 
 A multipart upload, field `firmware` (`vault` and `testbuild` are the query arguments read). The firmware keeps at
@@ -591,6 +636,99 @@ paused or on a receive-only wiring, and there is no search in safe mode.
 The plug of a Midea dongle carries 5 V logic, not USB: pin 1 5 V, pin 2 (the D- position) RX of the dongle, pin 3 (the
 D+ position) TX of the dongle, pin 4 GND. Crossed RX and TX are changed on the solder pads of the dongle; the firmware
 does not swap them.
+
+## Cloud link
+
+The switch and state of the [cloud link](../README.md#cloud-link) of this dongle. The server's own API is in
+[server/README.md](../server/README.md#api).
+
+> **Unconfirmed:** `/api/cloud` has not been built or tested, and no released firmware has it.
+
+### GET /api/cloud
+
+The web login is asked for when one is set. Every field is always present; an absent value is `""`, `false` or `0`.
+When the dongle has too little free memory to build the reply, GET and POST answer 503
+`{"error":"not enough free memory"}` (a POST's action may still have taken effect); try again a moment later.
+
+```sh
+curl http://<dongle>/api/cloud
+```
+
+```json
+{"on":true,"source":"own","server":"dongles.example.org","connected":false,"status":"linking","key":true,
+ "linked":false,"account":"","net_changed":false,"linking":true,"last_error":"","tls_error":0}
+```
+
+| Field | Value |
+|---|---|
+| `on` | the link is switched on |
+| `source` | `public` (the build's server), `own` (another server, named by a link line) or `none` (the stored record cannot be read) |
+| `server` | the server's name (of the waiting line, while one for another server waits); `""` with `none` |
+| `connected` | the connection to the server is up |
+| `status` | `connected`, or why not (below) |
+| `key` | the dongle holds a link, a secret waiting to be accepted or a waiting line |
+| `linked` | the server shown has bound the dongle to an account |
+| `account` | that account's user name |
+| `net_changed` | the link ended because the Wi-Fi network name changed |
+| `linking` | a pasted line is waiting for the server (up to 30 minutes) |
+| `last_error` | how the last line ended without a link, else why the last connection attempt failed, else `""` |
+| `tls_error` | the TLS library's error number of a failed handshake, else `0` |
+
+`last_error` is one of `This line was already used or is older than 30 minutes: press Add a dongle again`,
+`The server could not link the dongle now: see the website, then paste the line again`,
+`The line ran out: press Add a dongle again.`, `cannot reach <server> port <port>: the network here may block it` (the
+TCP connection did not open) or `secure connection to <server> port <port> failed (error <n>)` (it opened and the
+handshake failed).
+
+`status` is one of `connected`, `off`, `connecting`, `linking`,
+`not linked: paste a line from your website's Add a dongle`,
+`the Wi-Fi network changed: paste a new line from Add a dongle`, `removed from the account`,
+`the server no longer accepts this dongle: paste a new line from Add a dongle`, `not tried in safe mode`,
+`paused for an update`, `waiting after a restart from a fault`, `no network`, `waiting: TCP bridge client connected`,
+`waiting: a command for the unit is pending`, `the server ignores the fragment length`, `not enough free memory`,
+`this chip's identifier cannot be read`, `the cloud record cannot be read`, or one of the two connection failures of
+`last_error`.
+
+With too little memory to read the record the answer is `{"error":"not enough free memory"}` (status 200). While an
+update check or install runs, the request is answered 503 like the other requests (above).
+
+### POST /api/cloud
+
+Form fields, with the login, `Origin` and `Host` rules of every `POST`. `action` is required; `line` goes with
+`action=link` and with nothing else.
+
+| `action` | Does |
+|---|---|
+| `on` | switches the link on |
+| `off` | switches it off and ends a waiting line; the link is kept |
+| `link` | takes a link line from `line`, switches the link on and waits up to 30 minutes for the server; an earlier link is kept until the server answers "done" |
+| `cancel` | ends a waiting line (200 also when none waits) |
+| `forget` | tells a connected server to remove the dongle, erases the link and switches it off; the choice of server and the dongle's random login name stay (a factory reset erases them) |
+
+```sh
+curl -d action=link --data-urlencode 'line=msb2;dongles.example.org;8883;8884;<key>;;<token>' http://<dongle>/api/cloud
+```
+
+Accepted: 200 with the `GET` document. Refused: `{"error":"..."}` with 400 (`unknown field`, `no action`,
+`unknown action`, `a link line goes with the action link, and only with it`, or what is wrong with the line) or
+409 (`the dongle restarts`, `an update is running`, `not enough free memory`, `not in safe mode`,
+`this chip's identifier cannot be read`, `the cloud record cannot be read: paste a link line`,
+`the cloud record cannot be written`). A refused line changes nothing.
+
+A link line is `msb2;<name>;<broker port>;<sign-up port>;<key>;<spare key>;<token>`: seven parts, at most 400
+characters. The spare key may be empty; each key is the base64 of a P-256 public key; the name is a host name of at most
+64 characters, not an address; the token is 26 characters of base32 (`A`-`Z`, `2`-`7`, either case). Spaces and line
+breaks around the line are ignored, inside it they are refused. The website makes the line; it works once, for 30
+minutes.
+
+### Messages to the server
+
+The dongle publishes under `msb/d/<login name>/up/` at QoS 0 (`online`, `hello`, `caps`, `state`, `result`, `unlink`)
+and reads `msb/d/<login name>/down/#`. From firmware 2.6.0-rc2 its last will (`online` `0`) and the `online` `1` it
+sends after subscribing are retained; nothing else is. A server whose broker does not take a retained will still gets
+the dongle: when such a connect fails for a reason other than bad credentials (CONNACK 4), the dongle connects once
+more right away with neither of the two retained. "Not authorized" (CONNACK 5) counts against the login only when that
+plain connect is answered with it too.
 
 ## MQTT
 

@@ -10,7 +10,7 @@ enum AcMode : uint8_t { MODE_AUTO = 0x00, MODE_COOL = 0x20, MODE_DRY = 0x40, MOD
 enum AcFan : uint8_t { FAN_HIGH = 0x20, FAN_MEDIUM = 0x40, FAN_LOW = 0x60, FAN_AUTO = 0xA0 };
 
 struct AcState {
-  // small status (07/11)
+  // small status (07 `01 1x`)
   bool small_valid;
   uint32_t small_ms;
   bool power;
@@ -25,8 +25,9 @@ struct AcState {
   uint8_t powlim_val;  // percent
   uint8_t small_body[15];
 
-  // big status (07/21 or 07/2C)
+  // big status (07 `01 2x`)
   bool big_valid;
+  bool big_expired;       // older than auxStatusMaxAge(): stays so until the next one, whatever millis() reads then
   uint32_t big_ms;
   bool inverter;
   float ambient;
@@ -39,10 +40,14 @@ struct AcState {
   uint8_t big_body[25];
 };
 
-// Whether what the big status carries is still current: it is no older than three of the engine's polls, one every
-// pollMs (runSequencer() in acaux.cpp).
+// The oldest a status may be and still stand for the unit: 12000 ms, three query periods of the factory module, or three of a longer poll_ms, so that a slower poll does not leave the
+// status old most of the time.
+inline uint32_t auxStatusMaxAge(uint32_t pollMs) { return pollMs > 4000 ? 3 * pollMs : 12000; }
+
+// Whether what the big status carries is still current: it is no older than auxStatusMaxAge(). big_expired (set by
+// auxLoop() in acaux.cpp) keeps an old one old when millis() wraps.
 inline bool auxBigFresh(const AcState &s, uint32_t now, uint32_t pollMs) {
-  return s.big_valid && now - s.big_ms <= 3 * pollMs;
+  return s.big_valid && !s.big_expired && now - s.big_ms <= auxStatusMaxAge(pollMs);
 }
 
 // A change request; fields left at their "untouched" value are not changed.
@@ -83,7 +88,7 @@ bool auxLinkUp();                  // a ping arrived in the last 10 s
 uint32_t auxLastPingMs();
 const AcState &auxState();
 const AcStats &auxStats();
-bool auxBusy();                    // a command is queued, or its sequence has not ended
+bool auxBusy();                    // a command is queued, or the one sent is not confirmed yet
 // The settings (keyBit, proto/protocol.h) of commands that were taken and then not sent or not acknowledged. A bit is
 // cleared when a newer command for that setting is taken, and all of them by auxBegin().
 uint32_t auxFailedKeys();
@@ -97,15 +102,18 @@ bool auxQueueCommand(const AcCommand &cmd, String &err);
 CleanSend auxCleanOutcome();
 // auxState() with everything sent but not yet confirmed and everything queued applied to it.
 const AcState &auxPendingState();
-void auxRequestPoll();             // poll small + big status now
+// Whether the last small status is no older than auxStatusMaxAge(cfg.poll_ms): else it does not stand for the unit.
+bool auxStatusFresh();
+// The dongle's Wi-Fi state, given every loop. Going up queues 0B 00 02 and 0B 00 03, going down after that 0B 00 01.
+void auxSetNetworkUp(bool up);
 // Builds header + CRC (test packets); false, and nothing kept, while nothing may or can be sent.
 bool auxSendRaw(const uint8_t *body, uint8_t len, uint8_t type);
 void auxSetPaused(bool paused);    // bridge client connected: no transmissions at all
 void auxSetListenOnly(bool on);  // protocol detection: parse only, transmit nothing (no ping replies, no polls)
 uint16_t auxCrc(const uint8_t *data, size_t len);
-// The read-only small-status request (the first step of every poll), written into out; returns its
-// length, 0 if max is too small.
-size_t auxSmallStatusRequest(uint8_t *out, size_t max);
+// The read-only 20 01 query (the factory module's periodic one), written into out; returns its length, 0 if max is too
+// small.
+size_t auxProbeRequest(uint8_t *out, size_t max);
 
 // Frame log (newest last).
 struct AuxLogEntry {

@@ -30,7 +30,7 @@
     <div class="hero-top">
       <div>
         <p class="eyebrow" id="state">Connecting to the dongle</p>
-        <div class="sp"><output id="sp" class="fig" aria-live="polite">--</output><span class="deg" id="unit">°C</span></div>
+        <div class="sp"><output id="sp" class="fig" aria-live="polite">--</output><span class="deg" id="unit">°F</span></div>
         <p class="sending" id="sending" hidden>Sending</p>
       </div>
       <button type="button" class="btn ghost power" id="power" aria-pressed="false">Turn on</button>
@@ -50,7 +50,7 @@
         <button type="button" class="stepbtn" id="dn" aria-label="Lower the set point">−</button>
         <button type="button" class="stepbtn" id="up" aria-label="Raise the set point">+</button>
       </div>
-      <label class="spin">Set to <input type="number" id="spin" step="any" inputmode="decimal" disabled><span id="spinunit">°C</span></label>
+      <label class="spin">Set to <input type="number" id="spin" step="any" inputmode="decimal" disabled><span id="spinunit">°F</span></label>
       <dl class="air">
         <div><dt>Room</dt><dd id="room">--</dd></div>
         <div id="outbox"><dt>Outside</dt><dd id="outdoor">--</dd></div>
@@ -81,6 +81,11 @@
   <section class="card wide" aria-labelledby="h-dongle">
     <h2 id="h-dongle">Dongle</h2>
     <dl class="kv" id="dongle"></dl>
+    <p><label for="tunit">Temperatures on this page</label>
+      <select id="tunit">
+        <option value="">°F</option>
+        <option value="c">°C</option>
+      </select></p>
     <div class="acts">
       <button type="button" class="btn quiet" id="detect">Detect protocol</button>
       <button type="button" class="btn quiet" id="restart">Restart</button>

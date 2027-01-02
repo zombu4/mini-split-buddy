@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Automations - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="app-icon.png">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><nav><a href="dongles.html">Dongles</a><a href="account.html">Account</a></nav><button type="button" id="theme" class="theme">Theme</button></div>
+    <div class="row"><h1 id="name"></h1><a id="back" href="dongles.html">Controls</a></div>
+    <p class="eyebrow">Automations</p>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="error" hidden></div>
+  <p id="said" class="card" hidden></p>
+  <p id="needs" class="card" hidden></p>
+
+  <div class="section"><h2>Rules</h2><button type="button" id="new" class="action">New rule</button></div>
+  <div id="list"></div>
+  <button type="button" id="onoff" class="second">On and off times</button>
+
+  <form id="pair" class="card" hidden novalidate>
+    <h3>On and off times</h3>
+    <label for="ontime">Switch on at</label>
+    <input id="ontime" type="time">
+    <label for="offtime">Switch off at</label>
+    <input id="offtime" type="time">
+    <label>Days</label>
+    <div id="pairdays" class="tiles"></div>
+    <button type="submit" class="primary">Save both rules</button>
+    <button type="button" id="paircancel" class="action">Cancel</button>
+  </form>
+
+  <form id="editor" class="card" hidden novalidate>
+    <h3 id="editortitle">New rule</h3>
+    <label for="rulename">Name</label>
+    <input id="rulename" maxlength="64">
+    <label>When</label>
+    <div id="triggers" class="tiles"></div>
+    <div id="f-time"><label for="at">Time</label><input id="at" type="time"></div>
+    <div id="f-sun" hidden>
+      <label for="event">Event</label>
+      <select id="event"><option value="rise">Sunrise</option><option value="set">Sunset</option></select>
+      <label for="offset">Minutes later (a minus for earlier), at most 180</label>
+      <input id="offset" type="number" min="-180" max="180" step="1">
+    </div>
+    <div id="f-room" hidden>
+      <label for="op">Room temperature</label>
+      <select id="op"><option value="below">falls below</option><option value="above">rises above</option></select>
+      <label for="level" id="levellabel">Degrees</label>
+      <input id="level" type="number" step="0.5">
+    </div>
+    <div id="f-clean" hidden>
+      <label for="cleanevent">A self clean</label>
+      <select id="cleanevent"><option value="started">starts</option><option value="finished">finishes</option></select>
+    </div>
+    <p id="f-filter" class="note" hidden>When the filter has run the hours set below.</p>
+    <div id="f-days"><label>Days</label><div id="days" class="tiles"></div></div>
+
+    <label for="ifpower">Only if the unit is</label>
+    <select id="ifpower"><option value="">on or off</option><option value="on">on</option><option value="off">off</option></select>
+    <label for="iffrom">Only between (both or neither)</label>
+    <input id="iffrom" type="time">
+    <label for="ifto">and</label>
+    <input id="ifto" type="time">
+
+    <label>Then</label>
+    <p id="nocaps" class="note" hidden></p>
+    <div id="a-power"><label for="a-power-v">Power</label>
+      <select id="a-power-v"><option value="">leave</option><option value="on">switch on</option><option value="off">switch off</option></select></div>
+    <div id="a-mode"><label for="a-mode-v">Mode</label><select id="a-mode-v"></select></div>
+    <div id="a-target"><label for="a-target-v" id="targetlabel">Set temperature</label><input id="a-target-v" type="number" step="0.5"></div>
+    <div id="a-fan"><label for="a-fan-v">Fan</label><select id="a-fan-v"></select></div>
+    <div id="a-swing"><label for="a-swing-v">Swing</label><select id="a-swing-v"></select></div>
+    <div id="a-eco"><label for="a-eco-v">Eco</label><select id="a-eco-v"></select></div>
+    <div id="a-turbo"><label for="a-turbo-v">Turbo</label><select id="a-turbo-v"></select></div>
+    <div id="a-sleep"><label for="a-sleep-v">Sleep</label><select id="a-sleep-v"></select></div>
+    <div id="a-clean"><button type="button" id="selfclean" class="tile" aria-pressed="false">Self clean</button>
+      <p class="note">After a rule's clean has ended the unit is put back as it was before it: an AUX unit as soon as the end is seen (it cuts the dongle's power about 2 minutes after its fan stops), any other 10 minutes later. A setting that a rule made due meanwhile wins. A clean switches the unit itself, so a rule with it cannot also switch the unit on or off.</p></div>
+    <p id="cleannote" class="note" hidden></p>
+
+    <label>Notice</label>
+    <div class="tiles"><button type="button" id="tell" class="tile" aria-pressed="false">Notify me</button></div>
+    <div id="notifyfields" hidden>
+      <label for="channels">Send it by</label>
+      <select id="channels"><option value="">my account's choices</option><option value="own">these only</option></select>
+      <div id="channeltiles" class="tiles" hidden></div>
+      <label for="notifytext">Text (empty: the rule's name)</label>
+      <input id="notifytext" maxlength="120">
+    </div>
+    <button type="submit" class="primary">Save</button>
+    <button type="button" id="cancel" class="action">Cancel</button>
+  </form>
+
+  <div class="section"><h2>Waiting</h2></div>
+  <div class="card">
+    <div id="pending"></div>
+    <p class="note">A waiting change is sent when the dongle and the server are both there, however late: it is not dropped for its age, and it can arrive hours after its time. A newer value for the same setting takes its place. While the unit is off, temperature, fan, swing, eco, turbo and sleep wait and go with the next "on". Using the remote drops nothing.</p>
+    <p class="note">While a self clean runs, everything waits, and on units other than AUX for 10 minutes after it. A command sent by hand in that time ends the unit's restore after its weekly clean.</p>
+    <p class="note">Automations need the server, the internet connection and the dongle. They are not a freeze or overheat protection.</p>
+  </div>
+
+  <div class="section"><h2>Filter</h2></div>
+  <form id="filter" class="card" novalidate>
+    <p><span id="hours" class="number">0</span> hours run, counted while connected.</p>
+    <label for="filterhours">Remind me after this many hours (empty: no reminder, suggested 250)</label>
+    <input id="filterhours" type="number" min="20" max="5000" step="1">
+    <button type="submit" class="second">Save</button>
+    <button type="button" id="filterreset" class="second">I cleaned the filter</button>
+    <p class="note">The unit's own filter alert is shown on the dongle's page only, not here.</p>
+  </form>
+
+  <div class="section"><h2>Time and place of this dongle</h2></div>
+  <form id="where" class="card" novalidate>
+    <p id="effective" class="note"></p>
+    <label for="zone">Time zone (empty: the account's)</label>
+    <input id="zone" maxlength="64" autocapitalize="none">
+    <label for="latitude">Latitude (empty with longitude: the account's)</label>
+    <input id="latitude" type="number" min="-90" max="90" step="0.001">
+    <label for="longitude">Longitude</label>
+    <input id="longitude" type="number" min="-180" max="180" step="0.001">
+    <button type="button" id="locate" class="second">Use this device's location</button>
+    <button type="submit" class="second">Save</button>
+  </form>
+
+  <div id="copycard" class="card" hidden>
+    <h3>Copy rules from another of your dongles</h3>
+    <select id="from"></select>
+    <button type="button" id="copy" class="second">Copy</button>
+  </div>
+</main>
+<script src="api.js"></script>
+<script src="temp.js"></script>
+<script src="automations.js"></script>
+</body>
+</html>

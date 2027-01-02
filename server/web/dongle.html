@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dongle - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><nav><a href="dongles.html">Dongles</a><a href="account.html">Account</a></nav><button type="button" id="theme" class="theme">Theme</button></div>
+    <div class="row"><h1 id="name"></h1><span id="status"></span></div>
+    <div class="setpoint">
+      <button type="button" id="down" class="step" aria-label="Lower" disabled>&#8722;</button>
+      <span id="target" class="value" role="status"><span id="target-number">&#8211;</span><span id="target-unit" class="sr-only"></span></span>
+      <button type="button" id="up" class="step" aria-label="Higher" disabled>+</button>
+    </div>
+    <div class="row"><span>Room <span id="room" class="number">&#8211;</span></span><span>Outdoor <span id="outdoor" class="number">&#8211;</span></span></div>
+    <p id="status-line" class="status-line" role="status"></p>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="error" hidden></div>
+  <div id="controls"></div>
+  <p><a id="automations" class="action" href="dongles.html">Automations</a></p>
+  <div class="card">
+    <p id="blocked" hidden>This dongle sent too many messages and is blocked.</p>
+    <button type="button" id="unblock" class="second" hidden>Unblock</button>
+    <form id="rename" novalidate>
+      <label for="newname">Name</label>
+      <input id="newname" maxlength="64">
+      <button type="submit" class="second">Rename</button>
+    </form>
+    <p><button type="button" id="remove" class="action">Remove from the account</button></p>
+  </div>
+</main>
+<script src="api.js"></script>
+<script src="temp.js"></script>
+<script src="dongle.js"></script>
+</body>
+</html>

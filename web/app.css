@@ -183,6 +183,9 @@ input:focus,select:focus{outline:none;border-color:var(--lagoon);box-shadow:0 0 
 .kv dt{color:var(--inkSoft)}
 .kv dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .acts{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+dialog.card{color:var(--ink);max-width:min(92vw,26rem)}
+#c-line{flex:1;min-width:0;text-align:left}
+#c-code{font-variant-numeric:tabular-nums;white-space:nowrap}
 a.btn{text-decoration:none}
 .confirm{margin-top:14px;padding:12px 14px;border-radius:18px;background:color-mix(in srgb,var(--coral) 12%,var(--surface))}
 .confirm p{margin:0}

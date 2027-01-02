@@ -74,6 +74,7 @@ void netBegin() {
 
 void netLoop() {
   uint32_t now = millis();
+  hal::wifi::fullPower();  // the SDK's reconnects do not pass through stationMode()
   diagSetNet(static_cast<uint8_t>(phase), apOn);
   if (hal::wifi::connected()) {
     lastUp = now;

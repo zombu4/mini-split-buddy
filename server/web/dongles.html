@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your dongles - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="app-icon.png">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><span class="wordmark">Mini Split Buddy</span><button type="button" id="theme" class="theme">Theme</button></div>
+    <div class="topbar"><nav><a href="dongles.html">Dongles</a><a href="account.html">Account</a></nav><button type="button" id="signout" class="theme">Sign out</button></div>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div class="section"><h2>Your dongles</h2><button type="button" id="add" class="action">Add</button></div>
+  <div id="error" hidden></div>
+  <p id="said" class="card" hidden></p>
+  <div id="notecard" class="card" hidden>
+    <h3>Notices</h3>
+    <div id="notes"></div>
+    <button type="button" id="dismiss" class="second">Dismiss</button>
+  </div>
+  <form id="addcard" class="card" hidden novalidate>
+    <h3>Add a dongle</h3>
+    <div id="line"></div>
+    <p id="waiting" hidden><span class="pill waiting">waiting for the dongle</span></p>
+    <button id="submit" class="second" type="submit">New line</button>
+  </form>
+  <div id="list"></div>
+</main>
+<script src="api.js"></script>
+<script src="temp.js"></script>
+<script src="push.js"></script>
+<script src="dongles.js"></script>
+</body>
+</html>

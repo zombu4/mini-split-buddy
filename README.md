@@ -1,7 +1,8 @@
 # Mini Split Buddy
 
 Firmware (`minisplit-buddy`) for a DIY ESP8266 WiFi dongle with 4 MB of flash on a mini split air conditioner. It
-speaks the unit's UART protocol natively (AUX, Midea, Haier or TCL) and works on your own network without a cloud: a
+speaks the unit's UART protocol natively (AUX, Midea, Haier or TCL) and works on your own network without a cloud
+(an optional [cloud link](#cloud-link), off by default, is in the source): a
 web UI, a versioned local API, MQTT with Home Assistant discovery, a raw 1:1 TCP bridge and two independent
 over-the-air update paths. It has been run on DIY dongles only, not on the dongles that air conditioner makers ship.
 
@@ -9,6 +10,7 @@ It is source-available, not open source. Personal, non-commercial use only; see 
 
 - [docs/api.md](docs/api.md): HTTP API, event stream, MQTT topics and discovery
 - [docs/openhab.md](docs/openhab.md): openHAB setup, by discovery or with HTTP or MQTT files
+- [server/README.md](server/README.md): running your own cloud gateway server, and its API
 
 ## Supported units
 
@@ -53,6 +55,11 @@ On the control page both swing angles are sliders over those five positions (ver
 over its positions 1 to 5 (Top to Bottom), with Swing and Stop as buttons beside it. A slider sends when it is let go.
 While the unit reports no position, the thumb rests on one extra step left of the slider's first one. Home Assistant and
 openHAB keep their selects. The louvers of Haier and TCL units are lists.
+
+**Starting a self clean by command** (from firmware 2.6.0): `{"clean_start":true}` on `POST /api/v1/command` or over the
+cloud link, for AUX, Haier hOn and Midea units that report the function ([docs/api.md](docs/api.md)). AUX and Haier hOn
+take it only while the unit is off. **Untested:** the Haier hOn start has not been tried on any unit, and a Midea start
+with the unit off has not been tried either. Haier smartAir2 and TCL have no command.
 
 ## Protocol detection
 
@@ -116,6 +123,16 @@ pip install platformio
 pip install --require-hashes -r tools/requirements.txt   # into the Python that runs PlatformIO
 pio run
 ```
+
+A build of `esp8266_4m` takes the public cloud server's name and keys from `src/cloud_server.h`, which is in the
+source; `python3 tools/set_cloud_server.py '<connection line>'` writes it anew. The `*_testkeys` environments use made-up
+server values and are for tests only.
+
+**AUX timing on a dongle that already has settings.** New settings, and settings after a reset of all of them, start
+with a status interval (`poll_ms`) of 4000 ms and a reply timeout (`reply_timeout_ms`) of 800 ms, the figures of the
+Della's factory module. An update does not change stored settings: a dongle set up with an earlier release keeps what it
+has (7000 ms and 580 ms were the defaults). To use the new figures, enter 4000 and 800 on the settings page, under
+**AUX timing**.
 
 Site settings stay out of git. To compile in WiFi credentials, a hostname, an NTP server or a time zone, create `src/secrets.h`
 (ignored by git; the format is shown at the top of `src/build_defaults.h`):
@@ -308,6 +325,95 @@ both private keys means that later files can only be installed over a serial cab
 - **mDNS:** `<hostname>.local`; the service `_minisplitbuddy._tcp` (port 80) carries the TXT records `fw` (version)
   and `proto` (active protocol, or `none`).
 
+## Cloud link
+
+The cloud link lets you see and control the unit from anywhere through a server's website: state and temperatures, and
+the commands of `POST /api/v1/command`. It is **off by default**, and with it off the dongle looks up and sends nothing
+to a cloud server. It needs no inbound port and no router change. Firmware updates, settings changes, restarts, factory
+reset, raw frames and the frame log are not offered from the cloud.
+
+> **Release candidate:** the cloud link is in builds of `esp8266_4m` from this source, version 2.5.0-rc1 and later; no
+> published release has it yet. Release candidates of 2.5.0 have run it on two dongles, on an AUX unit and on a MRCOOL
+> (Midea) unit, against a live server: linking by the pasted line, staying connected, and on the website the unit's
+> state and temperatures and changes of the set temperature. Treat what is not named here as not yet tried on hardware.
+
+**Which server.** A link line names the server: its name, ports and public keys. The line comes from the website of the
+server you want, the public one (`nexus.northcaptiva.com`, whose name and keys are also built into the firmware) or
+your own (see [server/README.md](server/README.md)).
+
+**Linking.**
+
+1. On the website, sign in and press **Add a dongle** (or sign up: the account is made when your dongle links). It
+   shows one line starting with `msb2;`, with a **Copy** button. The line works once, for 30 minutes.
+2. On the dongle's settings page, section **Cloud**, paste the line and press **Link**, check the server it names, and
+   confirm with **Link**.
+3. The website shows the dongle, and the dongle's page shows the account it is linked to.
+
+A line that does not parse changes nothing, and a working link stays until the new one is made: if the new line is
+refused, has run out or is cancelled, the earlier link is used again. **Cancel linking** ends a waiting line. **Turn
+off** closes the link and keeps it for **Turn on**. A waiting line survives a restart.
+
+**Web password.** Turning the link on without a web password opens a popup, and the question before linking says so
+too. A web password is optional; it keeps others on your home network from linking or unlinking the dongle.
+
+**Wi-Fi changes.** Saving another Wi-Fi network name ends the cloud link (the settings page asks first; the API and a
+restored backup do not ask). After you change the dongle's Wi-Fi network, your account shows it as offline until you
+paste a new line from **Add a dongle** into it. A new Wi-Fi password alone changes nothing.
+
+**Before you give a dongle away**, press **Forget this cloud link**. A connected dongle also removes itself from the
+account; one that is not connected leaves an offline entry there, which you remove on the website. Then also do a
+**factory reset**: "Forget" keeps the dongle's random login name, and where the server did not hear of it, the next
+holder is answered "linked to another account". A factory reset erases the link and the name. A network with exactly the same name counts as the same network. Going back to older firmware and
+saving the online update switches, or doing a factory reset there, ends the link as well.
+
+**Updating to 2.5.0-rc7.** A linked dongle reconnects by itself under the name it had. It takes a random login name
+with the next link line you paste: the website then shows it as a new entry; remove the old, offline one (first, if the
+account already holds 20 dongles) and name the new one. Going back to 2.5.0-rc6 or earlier after that needs a new line,
+as that firmware does not know the random name.
+
+**A power cut while one of the online switches is being saved** (the link's on switch included) can lose it, and a new
+link line is then needed. The other settings are not touched.
+
+**Gaps in the link.**
+
+- It is closed while the dongle checks for an update (the daily check too) or installs one, and the website shows the
+  dongle offline meanwhile. It connects again afterwards.
+- No new connection is tried while a TCP bridge client is connected, while a unit command is pending, in safe mode, or
+  for the first 10 minutes after a restart from a fault.
+- After a failure it tries again after 5, 10, 20 seconds and so on up to 15 minutes, and hourly after ten failures.
+- While the link is on, the local MQTT connection uses a keep-alive of 60 seconds instead of 15, so your broker notices
+  a dead dongle later.
+
+The dongle needs outbound TCP to the server's two ports (the installer's defaults are 8883 and 8884); the page says
+when it cannot open a connection to one ("cannot reach ...") and, apart from that, when the connection opens but the
+secure handshake fails ("secure connection to ... failed (error n)", with the TLS library's error number). The other
+states it shows include "not linked: paste a line from your website's Add a dongle", "removed from the account",
+"the server no longer accepts this dongle: paste a new line from Add a dongle", "not enough free memory" and "the
+server ignores the fragment length". The connection is TLS, and the dongle checks the server's public key, not its
+certificate's name or dates.
+
+**What is sent and kept.**
+
+- Sent: a random login name made on the dongle (a dongle linked by firmware before 2.5.0-rc7 keeps, until its next
+  link line, a name made from the chip's factory MAC address: a hash, from which the address can be found by trying),
+  a password made on the dongle, the host name, firmware version, capabilities and the unit's state. The default host
+  name ends in the chip id.
+- Not sent: Wi-Fi name or password, home network addresses, web login, local MQTT settings, location, frame log.
+- The server sees your public IP address and when the dongle is online, which with the state can show when a home is in
+  use. Its operator can read what passes; behind a proxy such as Cloudflare the proxy can too (passwords, link lines,
+  commands and state of the website's traffic).
+- Kept there: your user name, e-mail address and password hash, and each dongle's name, firmware version, protocol,
+  last contact and identifier. The unit's state is held in memory only. Deleting the account deletes these; backups age
+  out after 30 days.
+- With automations also kept there: your time zone, your location if you give it, your rules and waiting settings, run
+  hours for the filter reminder, notices for 30 days and the push addresses of your browsers.
+
+**Automations.** A server of version 1.1.0-rc1 or later can set the unit by rules: at a time or at sunrise or sunset, at
+a room temperature, when a self clean starts or finishes, and after a number of run hours; it can also send a notice.
+The rules run on the server only, not on the dongle. After a rule's self clean the unit is put back as it was: an AUX
+unit as soon as the end of the clean is seen (it cuts the dongle's power shortly afterwards), any other 10 minutes
+later. See [server/README.md](server/README.md#automations).
+
 ## Recovery
 
 **Checked by host tests only:** what the firmware does after a broken-off download or upload, with too little memory
@@ -317,7 +423,7 @@ settings). These failure and fallback paths are checked against stubs on a compu
 - **Safe mode:**
   - It counts consecutive crash resets (watchdog, exception) in RTC memory.
   - After 3 in a row it boots into safe mode: WiFi, web UI, settings, update and ArduinoOTA only. The
-    AC link, bridge and MQTT stay off. ArduinoOTA asks for its password there too; without a web login and without an
+    AC link, bridge, MQTT and cloud link stay off. ArduinoOTA asks for its password there too; without a web login and without an
     update password it is open.
   - After 6 in a row it uses the compiled default settings. The stored ones stay in flash: the settings page shows and
     changes those, behind their own web login.
@@ -350,11 +456,15 @@ bridge. **Settings > Board pins** changes the pin and polarity or turns it off.
 | `/log` | Last 48 AUX frames (R from AC, T sent, B bridge bytes, E errors); send a raw AUX frame |
 | `/update` | Firmware upload, version, copyright and library notice |
 | `/api/v1/...` | Brand-neutral state, capabilities, commands and event stream |
+| `/api/cloud` | State of the [cloud link](#cloud-link) and its actions |
 | `/api/state`, `/api/cmd`, `/api/config`, `/api/log`, `/api/raw` | State, commands, settings, frame log |
 
 A settings backup downloaded from `/` or `/settings` is saved under the name in the heading of the control page, for
 example `midea-A1B2C3-settings.json` (`minisplit-settings.json` while the page has no name). Characters that a file name
 cannot hold, and dots or spaces at its ends, are left out.
+
+The control page shows temperatures in °F, whatever the unit's own display shows. **Temperatures on this page** in the
+Dongle card chooses °C instead; the choice is kept in the browser and is not written to the unit. The API stays in °C.
 
 Example: `curl -d mode=cool -d target=24 -d fan=auto http://<ip>/api/v1/command`
 
@@ -637,6 +747,9 @@ src/upload.h      what decides whether an uploaded file is installed (web and Ar
 src/relsig.h      release versions and the signature a release file carries
 src/release_key.h the public keys those signatures are checked with
 src/online.*      update check and download from the GitHub releases
+src/cloud*        the cloud link: state machine, stored record (flash `0x3F9000`, `0x3FA000`), login name and key,
+                  sign-up request
+server/           the cloud gateway server: installer, web app and pages (see server/README.md)
 src/onlineprefs.* the two switches of the online update
 third_party/      BearSSL, for the host tests
 lib/              changed copy of the web server library (LGPL 2.1 or later, not under LICENSE)
@@ -653,7 +766,9 @@ tools/            build_id.py (build id), web_embed.py (packs web/), gzip_fw.py 
                   make_release_keys.py and sign_release.py (keys and signed release files), release_key_guard.py
                   (no release build with test keys), relsign.py (the signed file's format), web_online.py (the update
                   page's signed-update parts), rodata_flash.py (constants to flash), heap_budget.py (heap check after the link),
-                  requirements.txt (Python packages of the build and the tests)
+                  requirements.txt (Python packages of the build and the tests),
+                  make_cloud_key.py, set_cloud_server.py, cloud_server_guard.py (keys and public values of the cloud
+                  server), make_server_key.py, pack_server.py, sign_server.py (server releases)
 hardware/case/    printable case
 ```
 

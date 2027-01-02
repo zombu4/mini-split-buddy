@@ -7,6 +7,7 @@
 namespace hal::station {
 HAL_INLINE bool isConnected();
 HAL_INLINE int rssi();      // dBm
+HAL_INLINE bool sleepOff();  // the radio runs with no sleep mode
 HAL_INLINE Ip localIp();    // four bytes by index
 HAL_INLINE String localIpText();
 }

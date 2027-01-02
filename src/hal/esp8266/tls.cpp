@@ -14,6 +14,7 @@
 #include <include/ClientContext.h>
 #include "../../acaux.h"
 #include "../../config.h"
+#include "inner_client.h"
 #include "p256_verify.h"
 #include "stack_hold.h"
 #include "tls_budget.h"
@@ -34,7 +35,7 @@ extern "C" void __wrap_br_ssl_engine_set_default_ecdsa(br_ssl_engine_context *en
 
 namespace hal::tls {
 namespace {
-WiFiClientSecure *client = nullptr;
+InnerClient *client = nullptr;
 bool tooLarge = false;
 bool reserved = false;  // this file holds a reference to the second stack
 bool closeSeen = false;  // of the open connection (tls_read.h)
@@ -125,12 +126,13 @@ bool open(const char *host) {
   if (!WiFi.hostByName(host, address)) return false;
   // Held over the handshake: the core allocates the buffers and contexts inside connect().
   HeapSelectIram iram;
-  client = new (std::nothrow) WiFiClientSecure;
+  client = new (std::nothrow) InnerClient;
   if (!client) return false;
   client->setInsecure();
   client->setSSLVersion(BR_TLS12, BR_TLS12);
   client->setBufferSizes(tlsbudget::IN, tlsbudget::OUT);
   client->setTimeout(10000);
+  client->innerTimeout(10000);  // the TCP connect: the outer object's time does not reach it
   if (client->connect(host, 443)) return true;
   tooLarge = client->getLastSSLError() == BR_ERR_TOO_LARGE;
   noteError();

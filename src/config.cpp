@@ -88,12 +88,12 @@ void configDefaults(Config &c) {
   c.proto_detected = 0;
   c.haier_variant = 0;  // smartAir2
 
-  // AUX defaults from GrKoR aux_ac.h: poll 7000 ms (line 121), reply timeout 580 ms (line 758),
-  // whole packet within 150 ms (comment lines 124-134).
+  // AUX defaults: 20 01 every 4000 ms (0801bb26) and a reply timeout of 800 ms (0801b7cc), the figures of the Della's
+  // factory module; whole packet within 150 ms (GrKoR aux_ac.h lines 124-134).
   c.aux_enabled = 1;
   c.ping_reply = 1;
-  c.poll_ms = 7000;
-  c.reply_timeout_ms = 580;
+  c.poll_ms = 4000;
+  c.reply_timeout_ms = 800;
   c.packet_timeout_ms = 150;
   c.display_inverted = 0;
   c.hlouver_off_value = 0xE0;

@@ -1,3 +1,6 @@
+# deployment files: the web app's environment and the broker's accounts
+web.env
+dynamic-security.json
 # build output
 .pio/
 # site values (WiFi credentials, hostname, NTP server)
@@ -12,7 +15,7 @@ reference/auxhw.md
 __pycache__/
 # the rendering check's playwright-core (test/native/render)
 test/native/render/node_modules/
-# signing keys never enter the repository (tools/make_release_keys.py); the two TEST keys are public throwaways
+# signing keys never enter the repository (tools/make_release_keys.py); the TEST keys are public throwaways
 *.pem
 *.key
 *.der
@@ -20,3 +23,7 @@ test/native/render/node_modules/
 *.p12
 !test/native/test_keys/TEST-ONLY-release.pem
 !test/native/test_keys/TEST-ONLY-backup.pem
+!test/native/test_keys/TEST-ONLY-cloud-main.pem
+!test/native/test_keys/TEST-ONLY-cloud-spare.pem
+# The public half of the server release key ships inside every gateway archive.
+!server/update_key.pem

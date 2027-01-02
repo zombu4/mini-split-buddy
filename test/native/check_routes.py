@@ -45,6 +45,13 @@ for file in ("web.cpp", "apiv1.cpp"):
         if not ok:
             fails += 1
             print("FAIL: %s: POST %s does not begin with a check" % (file, path))
+    # /api/cloud is answered from the not-found handler, which takes GET and POST: its function begins with the check.
+    if file == "web.cpp":
+        total += 1
+        if ('if (server.uri() == "/api/cloud"' not in source or
+                not body(source, "handleCloud").startswith("if (!settingsAuthOk()) return;")):
+            fails += 1
+            print("FAIL: %s: /api/cloud does not begin with a check" % file)
     named = sum(1 for line in source.split("\n") if ".on(" in line and "HTTP_POST" in line)
     total += routes
     if routes != named:

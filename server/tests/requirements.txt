@@ -1,0 +1,10 @@
+# Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
+# For the tests on the development machine only. The server uses the distribution's packages.
+aiohttp==3.13.3
+argon2-cffi==25.1.0
+aiomysql==0.3.2
+paho-mqtt==2.1.0
+# aiomysql 0.3.2 needs the PyMySQL the distribution ships with it; a later one can no longer send bytes through it.
+PyMySQL==1.1.1
+# msbweb/webpush.py; the server uses the distribution's python3-cryptography.
+cryptography

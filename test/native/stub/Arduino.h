@@ -15,6 +15,8 @@ typedef const char *PGM_P;
 #define PSTR(x) (x)
 #define FPSTR(x) (x)
 #define pgm_read_byte(p) (*reinterpret_cast<const uint8_t *>(p))
+#define pgm_read_word(p) (*reinterpret_cast<const uint16_t *>(p))
+#define pgm_read_dword(p) (*reinterpret_cast<const uint32_t *>(p))
 #define strlen_P strlen
 #define strcpy_P strcpy
 #define strcmp_P strcmp
@@ -44,6 +46,10 @@ class String {
     s = b;
   }
   String substring(size_t from) const { return String(s.substr(from).c_str()); }
+  void replace(char from, char to) {
+    for (char &c : s)
+      if (c == from) c = to;
+  }
   String &operator+=(const char *c) { s += c; return *this; }
   String &operator+=(char c) { s += c; return *this; }
   String &operator+=(const String &o) { s += o.s; return *this; }
@@ -109,9 +115,11 @@ struct FlashStub {
   int erases = 0, writes = 0;
   int readFailSector = -1;  // reads of this sector fail
   int eraseFailSector = -1;  // erases of this sector fail
+  bool eraseFailOnce = false;  // only the next one of them
   bool eraseFails = false;  // erase does nothing and reports failure
   bool writeFails = false;  // power lost after the erase: nothing is programmed
   long writeLimit = -1;     // >= 0: only this many bytes are programmed, and the write reports success
+  long cutEraseByte = -1;   // >= 0: an erase that is cut raises bit 1 of this byte of the sector and nothing else
   void (*onRead)() = nullptr;  // called for every read, so that a test can look at the state while flash is read
   FlashStub() { memset(mem, 0xFF, sizeof(mem)); }
 };
@@ -126,13 +134,20 @@ inline int fakePower() {
 
 struct EspStub {
   uint32_t getChipId() { return 0x123456; }
-  uint32_t getFreeHeap() { return 4294967295u; }
+  uint32_t freeNow = 4294967295u;  // the free heap, for the tests of memory gates
+  uint32_t getFreeHeap() { return freeNow; }
   uint32_t maxBlock = 4294967295u;  // the largest free block, for the test of the second stack
   uint32_t getMaxFreeBlockSize() { return maxBlock; }
+  uint8_t getCpuFreqMHz() { return 160; }
   uint32_t getFlashChipRealSize() { return fakeFlash.realSize; }
   uint32_t getFlashChipSize() { return fakeFlash.headerSize; }
   uint32_t getSketchSize() { return fakeFlash.sketchSize; }
-  uint32_t random() { return 0x1234567; }
+  uint32_t nextRandom = 0x1234567, randomStep = 0;  // a test that needs different numbers sets a step
+  uint32_t random() {
+    const uint32_t r = nextRandom;
+    nextRandom += randomStep;
+    return r;
+  }
   // As Esp.cpp:623-634: from the sketch, rounded to sectors, to the filesystem area (FS_start of flash_hal.h).
   uint32_t getFreeSketchSpace() { return 0x300000 - ((fakeFlash.sketchSize + 4095) & ~4095u); }
   uint8_t getFlashChipMode() { return 2; }
@@ -141,13 +156,19 @@ struct EspStub {
   void restart() {}
   bool flashEraseSector(uint32_t sector) {
     if (fakeFlash.eraseFails || sector >= flashchip->chip_size / 4096) return false;
-    if (static_cast<int>(sector) == fakeFlash.eraseFailSector) return false;
+    if (static_cast<int>(sector) == fakeFlash.eraseFailSector) {
+      if (fakeFlash.eraseFailOnce) fakeFlash.eraseFailSector = -1;
+      return false;
+    }
     if (++fakeYields.since > fakeYields.most) fakeYields.most = fakeYields.since;
     const int power = fakePower();
     if (!power) return false;
     sector %= fakeFlash.physical / 4096;
     fakeFlash.touched[sector] = true;
-    memset(fakeFlash.mem + sector * 4096, 0xFF, power == 1 ? 2048 : 4096);
+    if (power == 1 && fakeFlash.cutEraseByte >= 0)
+      fakeFlash.mem[sector * 4096 + fakeFlash.cutEraseByte] |= 2;
+    else
+      memset(fakeFlash.mem + sector * 4096, 0xFF, power == 1 ? 2048 : 4096);
     fakeFlash.erases++;
     return power == 2;
   }

@@ -189,6 +189,11 @@ int execute(AcProtocol &p, const std::vector<JsonField> &fields, String &err, St
     err = why.c_str();
     return 400;
   }
+  if (c.cleanStart) {
+    if (!p.startSelfClean(err)) return 409;
+    applied = F("clean_start");
+    return 200;
+  }
   if (c.hasCmd) {
     if (!p.apply(c.cmd, err)) return 409;
     applied = F("state");
@@ -233,14 +238,11 @@ void handleState() {
 }
 
 void handleCapabilities() {
-  if (!webAuthOk()) return;
-  const AcProtocol *p = apiProtocol();
-  sendJson(200, apiCapabilitiesJson(p, p ? extrasOf(*p) : std::vector<JsonField>()));
+  if (webAuthOk()) sendJson(200, apiCapabilities());
 }
 
 void handleCommand() {
   if (!webAuthOk()) return;
-  String err, applied;
   std::vector<JsonField> fields;
   // A body that starts with a brace is JSON, whatever content type it came with; else the form fields count.
   String body = web->arg(F("plain"));
@@ -257,27 +259,9 @@ void handleCommand() {
       fields.push_back(JsonField{web->argName(i).c_str(), J_TEXT, web->arg(i).c_str()});
     }
   }
-  int status = 409;
-  observeFailures();
-  AcProtocol *p = commandTarget(err);
-  if (p) {
-    p->numbered(0);  // Midea: tells this command's property writes from those already waiting
-    status = execute(*p, fields, err, applied);
-  }
-  noteUserCommand(fields, status == 200 || applied.length());
-  finish(status, err);
-  const KeyMask keys = apiKeysOf(fields);
-  if (status == 200) {
-    const uint16_t n = commandSeq.take();
-    p->numbered(n);
-    failedSettings.named(keys, n, true);
-    sendJson(200, apiQueuedJson(n));
-    return;
-  }
-  if (applied.length()) failedSettings.named(keys, 0, false);
-  std::string j = "{\"error\":\"" + apiEscape(err.c_str()) + "\"";
-  if (applied.length()) j += ",\"applied\":\"" + apiEscape(applied.c_str()) + "\"";
-  sendJson(status, j + "}");
+  std::string answer;
+  const int status = apiRunCommand(fields, answer);
+  sendJson(status, answer);
 }
 
 // The connection is kept: the slot takes a copy of the server's handle and the server's own is emptied, so that it drops
@@ -364,6 +348,37 @@ int runKeyCommand(const std::vector<JsonField> &fields, String &err, String &app
 }
 
 }  // namespace
+
+std::string apiCapabilities() {
+  const AcProtocol *p = apiProtocol();
+  return apiCapabilitiesJson(p, p ? extrasOf(*p) : std::vector<JsonField>());
+}
+
+int apiRunCommand(const std::vector<JsonField> &fields, std::string &body) {
+  String err, applied;
+  int status = 409;
+  observeFailures();
+  AcProtocol *p = commandTarget(err);
+  if (p) {
+    p->numbered(0);  // Midea: tells this command's property writes from those already waiting
+    status = execute(*p, fields, err, applied);
+  }
+  noteUserCommand(fields, status == 200 || applied.length());
+  finish(status, err);
+  const KeyMask keys = apiKeysOf(fields);
+  if (status == 200) {
+    const uint16_t n = commandSeq.take();
+    p->numbered(n);
+    failedSettings.named(keys, n, true);
+    body = apiQueuedJson(n);
+    return status;
+  }
+  if (applied.length()) failedSettings.named(keys, 0, false);
+  body = "{\"error\":\"" + apiEscape(err.c_str()) + "\"";
+  if (applied.length()) body += ",\"applied\":\"" + apiEscape(applied.c_str()) + "\"";
+  body += "}";
+  return status;
+}
 
 int apiKeyCommand(const std::vector<JsonField> &fields, String &err) {
   String applied;

@@ -4,6 +4,9 @@
 # releases before it writes, and the second heap has to hold a connection with an install's buffers
 # (src/hal/esp8266/tls_budget.h), with the firmware that was built. Static RAM takes from the main heap, code in IRAM
 # from the second heap. The build fails when either no longer fits.
+# The cloud link (design 8.5) gives all its heap back before an update, so it adds only static RAM to those paths. It
+# has its own two gates (the second heap beside the frame log while it connects, the main heap while it is held), and
+# the build also has to hold the wrap of Update.begin() and keep the link's and the gzip walk's tables in flash.
 import os
 import re
 import subprocess
@@ -11,6 +14,9 @@ import subprocess
 Import("env")  # noqa: F821 (PlatformIO)
 
 IRAM_START, IRAM_SIZE = 0x40100000, 0xC000
+FLASH_START = 0x40200000
+# Each has to be a symbol of the image that lies in flash.
+IN_FLASH = ("GZ_CRC", "GZ_LENGTH", "GZ_DISTANCE", "CLOUD_PUBLIC_NAME", "CLOUD_PUBLIC_KEY", "CLOUD_PUBLIC_SPARE")
 
 
 def constants(*paths):
@@ -49,6 +55,15 @@ def check(source, target, env):
     for name in ("__wrap_br_ssl_engine_set_default_ecdsa", "low_muladd"):
         if not any(l.endswith(" " + name) for l in symbols):
             raise SystemExit("heap budget: %s is not in the firmware (src/hal/esp8266/p256_verify.c, tls.cpp)" % name)
+    wrap = "__wrap__ZN12UpdaterClass5beginEjiih"
+    if not any(l.endswith(" " + wrap) for l in symbols):
+        raise SystemExit("heap budget: %s is not in the firmware (src/main.cpp, platformio.ini)" % wrap)
+    for name in IN_FLASH:
+        # A name may be mangled: the plain name stands in it, after its length.
+        found = [int(w[0], 16) for w in (l.split() for l in symbols)
+                 if len(w) == 3 and re.search(r"(^|[0-9])%s(E|$)" % name, w[2])]
+        if not found or min(found) < FLASH_START:
+            raise SystemExit("heap budget: %s is not in the firmware's flash" % name)
     idle = b["MEASURED_FREE"] - (static - b["MEASURED_STATIC"]) - b["MODULE_HEAP"]
     second = IRAM_SIZE - (text_end - IRAM_START) - 32
     left = second - b["JOB_BUFFERS"]
@@ -83,6 +98,18 @@ def check(source, target, env):
           (left, b["IRAM_NEED"], left - b["IRAM_NEED"]))
     if left < b["IRAM_NEED"]:
         short.append("the second heap beside the frame log")
+    # The cloud link: opening it beside the frame log, and holding it at both readings.
+    need = b["CLOUD_HELD_IRAM"]
+    left = second - b["LOG_BLOCK"]
+    print("heap budget: second heap %d with the frame log, %d needed to open the cloud link, %d over" %
+          (left, need, left - need))
+    if left < need:
+        short.append("the cloud link's connection in the second heap")
+    remain = idle - b["CLOUD_HELD_DRAM"]
+    print("heap budget: the cloud link holds %d, %d left (%d at the lower reading), %d wanted" %
+          (b["CLOUD_HELD_DRAM"], remain, remain - drop, b["SPARE"]))
+    if remain - drop < b["SPARE"]:
+        short.append("the held cloud link")
     if short:
         raise SystemExit("heap budget: no room left for %s, against the readings of %d and %d bytes free with %d of static "
                          "RAM; "

@@ -1,7 +1,7 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // The settings page: builds its form from GET /api/v1/settings and the values of GET /api/config, saves the changed
 // fields to POST /api/config, restores a downloaded backup through the same address and has the restart and reset
-// actions.
+// actions. The section "Cloud" shows GET /api/cloud and posts its actions there.
 (function(){
 "use strict";
 var $=MSB.$,get=MSB.get,el=MSB.el;
@@ -210,6 +210,7 @@ var RESTARTS=" in about 20 seconds. If it cannot join the Wi-Fi, it opens its se
 function stayed(j,done){
   var text=j.applied===false?done+", but not in use yet: "+(j.detail||"it takes effect after a restart")+".":done+" and in use.";
   outcome(text,true);
+  if(cloud)readCloud();
   return load().catch(function(e){outcome(text+" The values could not be read back: "+e.message,false)});
 }
 function save(e){
@@ -219,6 +220,15 @@ function save(e){
   // A "_clear" entry is a checkbox without a field of its own: nothing to check.
   sent.forEach(function(n){var r=rows[n];if(!r||!r.f)return;var m=check(r.f,v[n]),er=r.row.querySelector(".err");er.textContent=m;er.hidden=!m;if(m&&!bad)bad=r.ctl});
   if(bad){outcome("Not saved. Check the marked field.",false);bad.focus();return}
+  // Another Wi-Fi network name ends the cloud link: asked first.
+  if(cloud&&cloud.key&&sent.indexOf("wifi_ssid")>=0){
+    MSB.ask($("confirm"),{text:"Changing the Wi-Fi network ends the cloud link; you will need a new line from your website's Add a dongle.",
+      yes:"Save",back:$("save"),run:function(){send(v,sent)}});
+    return;
+  }
+  send(v,sent);
+}
+function send(v,sent){
   var p=new URLSearchParams();
   sent.forEach(function(n){if(/_clear$/.test(n))p.append(n,"1");else p.append(n,v[n])});
   $("save").disabled=true;
@@ -385,6 +395,65 @@ function restore(file){
   file.text().then(function(text){offer(parseBackup(text))}).catch(function(e){MSB.say(m,e.message)});
 }
 
+/* ---------- cloud ---------- */
+// The document of GET /api/cloud, the timer of its next reading, and what waits behind the web password popup.
+var cloud=null,timer=0,pending=null;
+function readCloud(){return get("/api/cloud").then(showCloud,function(){later()})}
+function later(){
+  clearTimeout(timer);
+  // While a line waits or the link is on, its state changes by itself.
+  if(cloud&&(cloud.on||cloud.linking))timer=setTimeout(readCloud,cloud.linking?3000:10000);
+}
+function serverName(){return cloud.server+" ("+(cloud.source==="own"?"a server entered on this dongle":"public server")+")"}
+// What the dongle and the server sent is shown as text only.
+function showCloud(c){
+  if(typeof c.on!=="boolean")return;
+  cloud=c;$("cloud").hidden=false;
+  $("c-server").textContent=c.server?"Server: "+serverName():"No server chosen.";
+  $("c-state").textContent=c.status;
+  $("c-account").textContent=c.linked?("Linked"+(c.account?" to "+c.account:"")):"Not linked";
+  $("c-cancel").hidden=!c.linking;
+  // The status line may say the same as the last failure: it is then shown once.
+  MSB.say($("c-fail"),c.last_error===c.status?"":c.last_error);
+  $("c-on").textContent=c.on?"Turn off":"Turn on";
+  later();
+}
+function cloudDo(action,line){
+  var p=new URLSearchParams();p.append("action",action);if(line)p.append("line",line);
+  MSB.say($("c-msg"),"");
+  return MSB.post("/api/cloud",p.toString(),"application/x-www-form-urlencoded").then(function(c){
+    if(line)$("c-line").value="";
+    showCloud(c);
+  }).catch(function(e){MSB.say($("c-msg"),e.message);return readCloud()});
+}
+function hasPassword(){return !!(cfg&&cfg.web_user&&cfg.web_pass_set)}
+// Without a web password, turning the link on opens the popup first.
+function guarded(go){
+  if(hasPassword())return go();
+  pending=go;$("c-pass").showModal();
+}
+$("c-nopass").onclick=function(){$("c-pass").close();pending()};
+$("c-setpass").onclick=function(){$("c-pass").close();if(rows.web_user)rows.web_user.ctl.focus()};
+$("c-on").onclick=function(){
+  if(cloud.on)cloudDo("off");else guarded(function(){cloudDo("on")});
+};
+// Asks before linking: the line decides which server, and whose account, gets control of the unit.
+$("c-use").onclick=function(){
+  var line=$("c-line").value.trim();if(!line)return;
+  var part=line.split(";");
+  // Anything else is not a link line: the dongle says why.
+  if(part[0]!=="msb2"||!part[1])return cloudDo("link",line);
+  var text="Link this dongle to "+part[1]+"?";
+  if(cloud.linked){
+    if(cloud.account&&cloud.server!==part[1])text+=" It is linked to "+cloud.account+" at "+cloud.server+" now.";
+    text+=" The link is down while this line waits, up to 30 minutes; Cancel linking brings it back.";
+  }
+  var extra=hasPassword()?[]:[el("p",null,"Anyone on your network can open this page and link the dongle elsewhere; set a web password under Settings to prevent it.")];
+  MSB.ask($("c-confirm"),{text:text,extra:extra,yes:"Link",back:$("c-use"),run:function(){cloudDo("link",line)}});
+};
+$("c-cancel").onclick=function(){cloudDo("cancel")};
+$("c-forget").onclick=function(){cloudDo("forget")};
+
 // The description first, then the values: the dongle serves one request at a time.
 function load(){
   return get("/api/v1/settings").then(function(s){
@@ -416,5 +485,5 @@ $("backup").onclick=function(e){
   readName().then(function(){named=true;$("backup").click()});
 };
 load().catch(function(e){var b=$("banner");b.hidden=false;b.className="banner bad";b.textContent="Settings could not be loaded. "+e.message})
-  .then(readName);
+  .then(readName).then(readCloud);
 })();

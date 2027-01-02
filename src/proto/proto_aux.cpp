@@ -103,7 +103,7 @@ class AuxProtocol : public AcProtocol {
     if (s.small_valid) {
       bool modeOk = mapMode(s, n.mode);
       bool fanOk = mapFan(s, n.fan);
-      n.valid = modeOk && fanOk;
+      n.valid = modeOk && fanOk && auxStatusFresh();  // an old status does not say what the unit does now
       n.swing = mapSwing(s);
       n.target = s.setpoint;
     }
@@ -129,7 +129,7 @@ class AuxProtocol : public AcProtocol {
   // again when it builds the set frame.
   int8_t selfCleanRunning() const override {
     const AcState &s = auxState();
-    if (!auxLinkUp() || !s.small_valid) return -1;
+    if (!auxLinkUp() || !s.small_valid || !auxStatusFresh()) return -1;
     return s.clean && !s.power ? 1 : 0;  // the clean bit with power off (AUX_SPEC.md 3.3)
   }
   bool restoreSupported() const override { return auxRestoreEnabled; }
@@ -144,13 +144,13 @@ class AuxProtocol : public AcProtocol {
   // do not reset it).
   int16_t remoteMinutes() const override {
     const AcState &s = auxState();
-    return s.small_valid ? static_cast<int16_t>(s.small_body[4] & 0x3F) : -1;
+    return s.small_valid && auxStatusFresh() ? static_cast<int16_t>(s.small_body[4] & 0x3F) : -1;
   }
 
   bool restoreSnapshot(RestoreSnap &out) const override {
     const AcState &s = auxState();
     ClMode mode = CL_OFF;
-    if (!auxLinkUp() || !s.small_valid || !s.power || !mapMode(s, mode)) return false;
+    if (!auxLinkUp() || !auxStatusFresh() || !s.power || !mapMode(s, mode)) return false;
     out = RestoreSnap{};
     out.proto = PROTO_AUX;
     out.mode = static_cast<int8_t>(mode);
@@ -206,7 +206,7 @@ class AuxProtocol : public AcProtocol {
 
   bool startSelfClean(String &err) override {
     const AcState &s = auxState();
-    if (!auxLinkUp() || !s.small_valid) { err = F("no status from the unit"); return false; }
+    if (!auxLinkUp() || !s.small_valid || !auxStatusFresh()) { err = F("no status from the unit"); return false; }
     if (s.power) { err = F("self clean only while the unit is off"); return false; }
     AcCommand a;
     a.clean = 1;
@@ -275,15 +275,22 @@ class AuxProtocol : public AcProtocol {
   void extrasJson(String &out) const override {
     const AcState &s = auxState();
     if (!s.small_valid) { out = "{}"; return; }
-    char buf[256];  // the longest form (all "false", three-digit percent) is under 210 characters
+    // "indoor_fan": the indoor fan's real speed of the big status (0 off .. 7), only while that status is current;
+    // otherwise the key is left out. A reading (extraReadOnly()).
+    char fan[20] = "";
+    if (auxBigFresh(s, millis(), cfg.poll_ms))
+      snprintf_P(fan, sizeof(fan), PSTR(",\"indoor_fan\":%u"), static_cast<unsigned>(s.real_fan));
+    char buf[256];  // the longest form (all "false", three-digit percent, indoor_fan) is 200 characters
     snprintf_P(buf, sizeof(buf),
              PSTR("{\"turbo\":%s,\"mute\":%s,\"sleep\":%s,\"health\":%s,\"clean\":%s,\"display\":%s,\"mildew\":%s,"
-             "\"fahrenheit\":%s,\"power_limit\":%s,\"power_limit_value\":%u,\"vertical_louver\":%u}"),
+             "\"fahrenheit\":%s,\"power_limit\":%s,\"power_limit_value\":%u,\"vertical_louver\":%u%s}"),
              jsonBool(s.turbo), jsonBool(s.mute), jsonBool(s.sleep), jsonBool(s.health), jsonBool(s.clean),
              jsonBool(s.display), jsonBool(s.mildew), jsonBool(s.fahrenheit), jsonBool(s.powlim_on),
-             static_cast<unsigned>(s.powlim_val), static_cast<unsigned>(s.vlouver));
+             static_cast<unsigned>(s.powlim_val), static_cast<unsigned>(s.vlouver), fan);
     out = buf;
   }
+
+  bool extraReadOnly(const char *key) const override { return !strcmp_P(key, PSTR("indoor_fan")); }
 
   bool extraInfo(const char *key, ExtraInfo &out) const override {
     // The louver values auxQueueCommand() takes (acaux.cpp: 0..7 without 6); names as AcState::vlouver (acaux.h).
@@ -348,7 +355,7 @@ class AuxProtocol : public AcProtocol {
     return auxQueueCommand(a, err);
   }
 
-  size_t probe(uint8_t *out, size_t max) const override { return auxSmallStatusRequest(out, max); }
+  size_t probe(uint8_t *out, size_t max) const override { return auxProbeRequest(out, max); }
   // The engine counts a received frame only after its CRC matched.
   bool frameSeen() const override { return auxStats().rx_frames != framesAtBegin_; }
   void setListenOnly(bool on) override { auxSetListenOnly(on); }

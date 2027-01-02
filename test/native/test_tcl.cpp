@@ -435,7 +435,7 @@ static bool reports(const char *lastError) {
   return strstr(ex.c_str(), (std::string("\"last_error\":\"") + lastError + "\"").c_str()) != nullptr;
 }
 
-// midea-props-design.md, Addendum 18 and its resolutions (T1..T4): what a later command replaces or rules out is
+// What a later command replaces or rules out is
 // named in replaced_keys and leaves no text; what only the unit's own state keeps out of a frame stays a last_error.
 struct Cmd {
   const char *key, *value;
@@ -534,10 +534,12 @@ static void testDropped() {
   const std::string j = apiCapabilitiesJson(&p, apiExtras(ex.c_str()));
   expect(j.find("\"help\":\"Some TCL units switch to auto") != std::string::npos, "help in the capabilities");
   expect(j.size() + 64 <= API_CAPABILITIES_RESERVE, "the capabilities fit the reserve");
+  expect(j.find("\"clean_command\":false") != std::string::npos, "no clean_start offered");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "not supported"), "clean_start refused");
   printf("  tcl capabilities: %u bytes\n", static_cast<unsigned>(j.size()));
 }
 
-// midea-props-design.md, Addendum 17 critique B1 and B3: busy() and failedKeys() of this module.
+// busy() and failedKeys() of this module.
 static void testCommandKeys() {
   AcProtocol &p = tclProtocol();
   String err;
@@ -787,7 +789,7 @@ static std::string codesOf(const std::vector<uint8_t> &f) {
 }
 
 static void testUnitCodes() {
-  // The table of errreg-research.md: the code of bits 0..7 of each byte, 0 = none.
+  // The error table: the code of bits 0..7 of each byte, 0 = none.
   static const struct { int at, code[8]; } TABLE[] = {
       {16, {56, 57, 0, 1, 54, 55, 52, 53}},   {41, {1, 2, 3, 4, 5, 6, 7, 8}},
       {42, {9, 10, 11, 12, 13, 14, 15, 16}},  {43, {17, 18, 19, 20, 21, 22, 23, 24}},

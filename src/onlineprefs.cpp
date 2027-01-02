@@ -10,6 +10,7 @@
 
 namespace {
 const uint32_t VERSION = 1;
+const uint8_t CLOUD_ON = 16, CLOUD_BELONGS = 32, CLOUD_BITS = CLOUD_ON | CLOUD_BELONGS;
 
 struct Record {
   char magic[4];
@@ -45,14 +46,32 @@ bool blank(const Record &r) {
     if (b[i] != 0xFF) return false;
   return true;
 }
+
+bool valid(const Record &r) {
+  return !memcmp(r.magic, "MSBO", 4) && r.version == VERSION && !r.zero[0] && !r.zero[1] &&
+         r.crc == crc32of(reinterpret_cast<const uint8_t *>(&r), offsetof(Record, crc));
+}
+
+// The switches of p and the cloud link's two bits, written and read back.
+bool write(const OnlinePrefs &p, uint8_t cloud) {
+  const uint8_t flags = (p.daily ? 1 : 0) | (p.offerPre ? 2 : 0) | (p.unsignedAllowed ? 4 : 0) |
+                        (p.offPending ? 8 : 0) | cloud;
+  Record r = {{'M', 'S', 'B', 'O'}, VERSION, flags, {0, 0}, p.offRequestedAt, 0};
+  r.crc = crc32of(reinterpret_cast<const uint8_t *>(&r), offsetof(Record, crc));
+  uint32_t words[sizeof(Record) / 4];
+  memcpy(words, &r, sizeof(r));
+  if (!hal::store::erase(hal::store::PREFS_OFFSET) ||
+      !hal::store::write(hal::store::PREFS_OFFSET, words, sizeof(words)))
+    return false;
+  Record stored;
+  return read(stored) && !memcmp(&stored, &r, sizeof(r));
+}
 }
 
 OnlinePrefs onlinePrefsLoad() {
   OnlinePrefs p;
   Record r;
-  if (!read(r) || memcmp(r.magic, "MSBO", 4) || r.version != VERSION || r.zero[0] || r.zero[1] ||
-      r.crc != crc32of(reinterpret_cast<const uint8_t *>(&r), offsetof(Record, crc)))
-    return p;
+  if (!read(r) || !valid(r)) return p;
   p.daily = r.flags & 1;
   p.offerPre = r.flags & 2;
   p.unsignedAllowed = r.flags & 4;
@@ -63,16 +82,26 @@ OnlinePrefs onlinePrefsLoad() {
 
 bool onlinePrefsSave(const OnlinePrefs &p) {
   if (!usable() || flashWriteActive()) return false;
-  const uint8_t flags = (p.daily ? 1 : 0) | (p.offerPre ? 2 : 0) | (p.unsignedAllowed ? 4 : 0) | (p.offPending ? 8 : 0);
-  Record r = {{'M', 'S', 'B', 'O'}, VERSION, flags, {0, 0}, p.offRequestedAt, 0};
-  r.crc = crc32of(reinterpret_cast<const uint8_t *>(&r), offsetof(Record, crc));
-  uint32_t words[sizeof(Record) / 4];
-  memcpy(words, &r, sizeof(r));
-  if (!hal::store::erase(hal::store::PREFS_OFFSET) ||
-      !hal::store::write(hal::store::PREFS_OFFSET, words, sizeof(words)))
-    return false;
-  Record stored;
-  return read(stored) && !memcmp(&stored, &r, sizeof(r));
+  Record old;
+  return write(p, read(old) && valid(old) ? old.flags & CLOUD_BITS : 0);
+}
+
+bool cloudBitsGet(bool &on, bool &belongs) {
+  on = belongs = false;
+  Record r;
+  if (!read(r)) return false;
+  if (!valid(r)) return true;
+  on = r.flags & CLOUD_ON;
+  belongs = r.flags & CLOUD_BELONGS;
+  return true;
+}
+
+bool cloudBitsSet(bool on, bool belongs) {
+  if (!usable() || flashWriteActive()) return false;
+  bool wasOn, wasBelonging;
+  if (!cloudBitsGet(wasOn, wasBelonging)) return false;
+  if (wasOn == on && wasBelonging == belongs) return true;
+  return write(onlinePrefsLoad(), (on ? CLOUD_ON : 0) | (belongs ? CLOUD_BELONGS : 0));
 }
 
 bool onlinePrefsErase() {

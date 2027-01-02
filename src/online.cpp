@@ -4,6 +4,7 @@
 #include <new>
 #include <string>
 #include "online.h"
+#include "cloud.h"
 #include "diag.h"
 #include "jsonout.h"
 #include "online_sizes.h"
@@ -678,6 +679,7 @@ bool start(Job what) {
 }
 
 const char *startCheck() {
+  cloudPause();  // the link's memory is free before the job looks for its own, and before it closes an event stream
   if (!start(CHECK)) return "not enough free memory";
   if (const char *why = hal::tls::reserve()) {  // with the run's own memory already taken
     finish();
@@ -833,6 +835,7 @@ int onlineInstall(const char *version, const char *&why) {
   else if (latestNumber <= releaseRunning()) why = "not newer than the running firmware";
   else if ((latestNumber & 0xFF) != REL_PRE_FINAL && !prefs.offerPre) why = "a pre-release, and \"Offer pre-releases\" is off";
   if (why) return 409;
+  cloudPause();
   if (!start(INSTALL)) {
     why = "not enough free memory";
     return 409;

@@ -68,7 +68,7 @@ static const uint16_t MIDEA_PROP_BUZZER = 0x001A;         // msmart-ng device.py
 static const uint16_t MIDEA_PROP_SELF_CLEAN = 0x0039;     // msmart-ng command.py:102; midea-local message.py:386
 static const uint16_t MIDEA_PROP_BREEZE_AWAY = 0x0042;    // msmart-ng command.py:143
 static const uint16_t MIDEA_PROP_ANION = 0x021E;          // msmart-ng command.py:83; capability only, see below
-// The further controls (midea-props-design.md 25.3, b1props-research.md), from the published sources only: none has
+// The further controls, from the published sources only: none has
 // been tried on a unit.
 static const uint16_t MIDEA_PROP_GEAR = 0x0048;            // msmart-ng command.py:41; the power limit in percent
 static const uint16_t MIDEA_PROP_FRESH_AIR = 0x004B;       // msmart-ng command.py:150-173; midea-local message.py:1206-1215

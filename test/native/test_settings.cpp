@@ -484,10 +484,10 @@ static void a_partial_save_leaves_the_rest() {
   c.mqtt_enabled = 1;
   strcpy(c.mqtt_host, "broker");
   c.ping_reply = 1;
-  const SettingsResult r = apply(c, n, {{"poll_ms", "4000"}});
+  const SettingsResult r = apply(c, n, {{"poll_ms", "5000"}});
   expect(r.error.empty() && !r.reboot, "one field saved");
   Config want = c;
-  want.poll_ms = 4000;
+  want.poll_ms = 5000;
   expect(!memcmp(&n, &want, sizeof(n)), "nothing else changed");
 }
 
@@ -611,7 +611,7 @@ static void aux_auto_setting() {
   // A request that lacks the key leaves the stored value, the form's too: an older form cannot know the field.
   for (const Config &before : {c, off})
     for (bool form : {false, true}) {
-      const SettingsResult r = apply(before, n, {{"poll_ms", "4000"}}, form);
+      const SettingsResult r = apply(before, n, {{"poll_ms", "5000"}}, form);
       expect(r.error.empty() && auxAutoOwn(n) == auxAutoOwn(before), "auto: unsent stays");
     }
 }

@@ -46,11 +46,17 @@ bool netStaConnected() { return connected; }
 uint32_t safeModeCrashCount() { return crashes; }
 bool flashWriteActive() { return flashing; }
 void scheduleReboot(uint32_t) { reboots++; }
+// The cloud link (cloud.h): how often it was told to give its memory back, and to stop for a factory reset.
+static int pauses = 0, stops = 0;
+void cloudPause() { pauses++; }
+void cloudStop() { stops++; }
+static int pausesWhenFreed = 0;  // as many as had been told when the event streams were looked at
 static int freed = 0, connectionsWhenFreed = -1;
 static void noteFreed();
 // What apiMakeRoom() reports with the job: none while there is no event stream open.
 static struct { uint32_t free, block; size_t open, kept; } look = {};
 void freeForOnlineJob() {
+  pausesWhenFreed = pauses;
   freed++;
   noteFreed();
   if (look.open) onlineNoteRoom(look.free, look.block, look.open, look.kept);
@@ -349,13 +355,19 @@ static void fresh(bool keepPrefs = false) {
 
 static int check() {
   const char *why = nullptr;
+  const int before = pauses;
   const int status = onlineCheck(why);
+  if (status == 200)
+    expect(pauses == before + 1 && pausesWhenFreed == pauses,
+           "the cloud link gives its memory back before a check looks at the event streams");
   if (status == 200) run();
   return status;
 }
 static int install(const char *version) {
   const char *why = nullptr;
+  const int before = pauses;
   const int status = onlineInstall(version, why);
+  if (status == 200) expect(pauses == before + 1, "and before an install");
   if (status == 200) run();
   return status;
 }
@@ -975,6 +987,7 @@ static void holdButton(const char *what) {
   up.discards = 0;
   up.storedAtDiscard = false;
   hal::gpio::pressed = true;
+  const int stopped = stops;
   buttonLoop();
   fake_ms += 9999;
   buttonLoop();
@@ -986,6 +999,7 @@ static void holdButton(const char *what) {
   Config s;
   expect(configReadStored(s) && !s.wifi_ssid[0] && !s.wifi_pass[0] && !s.web_pass[0] && !s.mqtt_pass[0], what);
   expect(up.discards == 1 && up.storedAtDiscard, "the staged update is given up before the settings are erased");
+  expect(stops == stopped + 1, "the cloud link stops before the settings are erased");
   expect(reboots > before && !onlineBusy() == !onlineActive(), "a restart");
 }
 static void storePasswords() {

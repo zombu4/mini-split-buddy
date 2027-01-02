@@ -1,6 +1,7 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
-// Host-side test of what src/mqtt.cpp does while an online job runs: onMessage() and mqttLoop() are cut out by run.sh,
-// the client records what reaches it. Build and run: sh test/native/run.sh
+// Host-side test of what src/mqtt.cpp does while an online job runs, and of the keep-alive it takes with the cloud
+// link on, and of how long one pass publishes to a slow broker: onMessage(), mqttBegin(), mqttLoop(), emitDiscovery()
+// and discoveryLoop() are cut out by run.sh, the client records what reaches it. Build and run: sh test/native/run.sh
 #include <Arduino.h>
 #include <memory>
 #include <string>
@@ -23,13 +24,37 @@ struct Client {
   int loops = 0, connects = 0;
   bool connected() const { return up; }
   void loop() { loops++; }
+  uint32_t connectMs = 0;  // what a connect takes
   bool connect(const char *, const char *, const char *, const char *, int, bool, const char *) {
+    fake_ms += connectMs;
     connects++;
     up = true;
     return true;
   }
   void subscribe(const char *) {}
+  // What mqttBegin() sets.
+  uint16_t keepAlive = 15;
+  void setServer(const char *, uint16_t) {}
+  void setBufferSize(uint16_t) {}
+  void setCallback(void (*)(char *, uint8_t *, unsigned int)) {}
+  void setSocketTimeout(uint16_t) {}
+  void setKeepAlive(uint16_t seconds) { keepAlive = seconds; }
 } mq;
+static struct {
+  void setTimeout(int) {}
+} net;
+static int stops = 0;
+static void mqttStop() {
+  stops++;
+  mq.up = false;
+}
+static bool cloudOn = false;
+static bool cloudBitsGet(bool &on, bool &belongs) {
+  on = cloudOn;
+  belongs = false;
+  return true;
+}
+void mqttBegin();
 
 namespace hal::wifi { static bool connected() { return true; } }
 namespace hal::sys { static uint32_t chipId() { return 1; } }
@@ -37,7 +62,35 @@ static void diagFeed() {}
 
 static bool busy = false;
 static bool onlineBusy() { return busy; }
-static const AcProtocol *apiProtocol() { return nullptr; }  // no module runs
+// A module with one extra, so that there is something to discover; none runs while unit is null.
+struct Unit : AcProtocol {
+  ClimateState st{};
+  ProtoId id() const override { return PROTO_AUX; }
+  const char *name() const override { return "aux"; }
+  LineSettings line() const override { return LineSettings{}; }
+  void begin() override {}
+  void end() override {}
+  void loop() override {}
+  bool linkUp() const override { return true; }
+  bool busy() const override { return false; }
+  void numbered(uint16_t) override {}
+  uint16_t unfinished() const override { return 0; }
+  KeyMask failedKeys() const override { return 0; }
+  const ClimateState &state() const override { return st; }
+  uint32_t caps() const override { return 0; }
+  void targetRange(ClMode, float &lo, float &hi) const override { lo = 16; hi = 32; }
+  bool apply(const ClimateCommand &, String &) override { return true; }
+  void extrasJson(String &out) const override { out = String("{\"display\":true}"); }
+  bool applyExtra(const String &, const String &, String &) override { return true; }
+  size_t probe(uint8_t *, size_t) const override { return 0; }
+  bool frameSeen() const override { return true; }
+  void setListenOnly(bool) override {}
+  void setPaused(bool) override {}
+  uint32_t trafficCount() const override { return 0; }
+};
+static Unit *unit = nullptr;
+static const AcProtocol *apiProtocol() { return unit; }
+const char *settingsDiscoveryPrefix(const Config &) { return "homeassistant"; }
 static struct { uint32_t big_ms; } aux = {0};
 static decltype(aux) &auxState() { return aux; }
 static int climates = 0;
@@ -69,11 +122,18 @@ static const size_t REFUSAL_MAX = 200;
 static String topic(const char *suffix) { return String("dongle/") + suffix; }
 static String prefixStatus() { return String("homeassistant/status"); }
 static std::vector<std::string> published;  // "topic payload"
-static void publishShort(const char *t, const char *payload, bool) { published.push_back(std::string(t) + " " + payload); }
-static void publishRetained(const char *t, const char *payload, size_t) {
+static uint32_t publishMs = 0;              // what a publish to a slow broker takes
+static void publishShort(const char *t, const char *payload, bool) {
+  fake_ms += publishMs;
   published.push_back(std::string(t) + " " + payload);
 }
-static void discoveryLoop(bool) {}
+static void publishRetained(const char *t, const char *payload, size_t) {
+  fake_ms += publishMs;
+  published.push_back(std::string(t) + " " + payload);
+}
+static size_t discNext = 0;
+static bool availDue = false;
+static uint32_t passStart = 0;
 void mqttLoop();
 
 #include "msb_mqtt.inc"
@@ -137,6 +197,68 @@ int main() {
   busy = false;
   pass();
   expect(mq.connects == 1, "then it connects");
+
+  // The keep-alive follows the cloud link's switch, and switching it reconnects once.
+  cfg.mqtt_enabled = 1;
+  strcpy(cfg.mqtt_host, "broker");
+  for (bool on : {true, false}) {
+    cloudOn = on;
+    const int connects = mq.connects, before = stops;
+    mqttBegin();
+    for (int i = 0; i < 100; i++) pass();
+    expect(mq.keepAlive == (on ? 60 : 15), on ? "60 s with the cloud link on" : "15 s with it off");
+    expect(mq.connects == connects + 1 && stops == before + 1, "one reconnect");
+  }
+
+  // A slow broker: a pass publishes nothing more once it has taken PASS_MS, and the rest follows, each message once.
+  Unit module;
+  unit = &module;
+  cfg.mqtt_discovery = 1;
+  mq.up = true;
+  enabled = true;
+  published.clear();
+  lastDiscovery = String();
+  pubSoon = true;
+  for (int i = 0; i < 100; i++) pass();
+  std::vector<std::string> quick;  // the discovery messages a quick broker gets
+  for (const std::string &p : published)
+    if (p.rfind("homeassistant/", 0) == 0) quick.push_back(p);
+  expect(quick.size() > DISCOVERY_PER_PASS && !discPending, "discovery goes out");
+
+  published.clear();
+  lastDiscovery = String();
+  pubSoon = true;
+  refusal = "swing: refused";
+  publishMs = 2000;
+  std::vector<std::string> slow;
+  bool bounded = true;
+  bool stateWaited = false;
+  for (int i = 0; i < 100; i++) {
+    const uint32_t before = fake_ms;
+    pass();
+    if (fake_ms - before - 1000 > PASS_MS + publishMs) bounded = false;
+    if (i == 0) stateWaited = !sent("dongle/state {\"state\":1}") && pubSoon;
+  }
+  for (const std::string &p : published)
+    if (p.rfind("homeassistant/", 0) == 0) slow.push_back(p);
+  expect(bounded, "slow broker: a pass ends soon after PASS_MS");
+  expect(slow == quick && !discPending, "slow broker: every discovery message once, in order");
+  expect(stateWaited && sent("dongle/state {\"state\":1}") && !pubSoon, "slow broker: the state waits and follows");
+  expect(sent("dongle/error swing: refused"), "slow broker: the refusal goes out");
+
+  // A connect that used up the pass: "online" waits for the next one.
+  publishMs = 0;
+  published.clear();
+  mq.up = false;
+  lastTry = 0;
+  mq.connectMs = PASS_MS;
+  pass();
+  expect(mq.up && published.empty(), "slow connect: nothing published in that pass");
+  pass();
+  expect(sent("dongle/availability online"), "slow connect: online on the next pass");
+  published.clear();
+  pass();
+  expect(!sent("dongle/availability online"), "online once");
 
   printf("mqtt during an online job: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

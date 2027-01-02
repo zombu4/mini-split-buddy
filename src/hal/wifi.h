@@ -9,7 +9,8 @@ HAL_INLINE bool connected();  // the station has joined and has an address
 HAL_INLINE void persistent(bool on);
 HAL_INLINE void autoReconnect(bool on);
 HAL_INLINE void hostname(const char *name);
-HAL_INLINE void stationMode(bool withAp);  // the access point runs beside the station, or does not
+HAL_INLINE void stationMode(bool withAp);  // the access point runs beside the station, or does not; radio at full power
+HAL_INLINE void fullPower();               // puts the no-sleep mode back if anything changed it
 HAL_INLINE void staticAddress(const uint8_t *ip, const uint8_t *gateway, const uint8_t *netmask, const uint8_t *dns);
 HAL_INLINE void dhcp();
 HAL_INLINE void disconnect();

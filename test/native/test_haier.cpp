@@ -728,6 +728,46 @@ static void testSelfClean() {
   p.end();
 }
 
+// "clean_start" as a command: capability, the frame byte for byte, the reading, the refusals.
+static void testCleanStartCommand() {
+  AcProtocol &p = haierProtocol();
+  String err, ex;
+  std::vector<JsonField> in;
+  std::string why;
+  ApiCommand c;
+  startHonOff();
+  expect(apiParseObject("{\"clean_start\":true}", in, why) && apiParseCommand(in, p, {}, -1, c, why) && c.cleanStart,
+         "clean_start understood");
+  expect(apiCapabilitiesJson(&p, {}).find("\"clean_command\":true") != std::string::npos, "hOn: offered");
+  expect(p.startSelfClean(err), "queued");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "a command is under way"), "not twice");
+  later(400);
+  expect(sentIs(HON_SELF_CLEAN_SET), "group frame 60 01, byte for byte");
+  answer(HON_CLEANING);
+  p.extrasJson(ex);
+  expect(strstr(ex.c_str(), "\"self_clean\":true") != nullptr, "reported running");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "self clean only while the unit is off"), "unit on");
+  p.end();
+
+  // Off with the cleaning bit set: HON_STATUS_OFF with HON_CLEANING's data byte 11.
+  startHonOff();
+  const std::vector<uint8_t> off = hx(HON_STATUS_OFF);
+  std::vector<uint8_t> data(off.begin() + HAIER_OFS_DATA, off.begin() + HAIER_OFS_DATA + 34);
+  data[11] = 0x10;
+  uint8_t frame[HAIER_WIRE_MAX];
+  const size_t n = haierBuild(HAIER_T_STATUS, data.data(), data.size(), true, frame);
+  fromAc.insert(fromAc.end(), frame, frame + n);
+  run();
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "a cleaning cycle is running"), "already cleaning");
+  p.end();
+
+  cfg.haier_variant = 0;
+  p.begin();
+  expect(apiCapabilitiesJson(&p, {}).find("\"clean_command\":false") != std::string::npos, "smartAir2: not offered");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "not supported"), "smartAir2: refused");
+  p.end();
+}
+
 // Receive-only wiring: commands and self clean are refused and nothing is written. An echo of the module's own frame
 // does not count as the unit's.
 static void testSendRules() {
@@ -913,7 +953,7 @@ static void testDropped() {
   p.end();
 }
 
-// midea-props-design.md, Addendum 17 critique B1 and B3: busy() and failedKeys() of this module.
+// busy() and failedKeys() of this module.
 static void testCommandKeys() {
   AcProtocol &p = haierProtocol();
   String err;
@@ -1126,7 +1166,7 @@ static void testFanBesideSwitch() {
   p.end();
 }
 
-// midea-props-design.md, Addendum 18 and its resolutions: every place where one setting turns another off (inventory
+// Every place where one setting turns another off (inventory
 // H1..H11, C2). The frame of the commands has to be the frame of the commands that stand, and the others are named.
 struct Cmd {
   const char *key, *value;
@@ -1582,6 +1622,7 @@ int main() {
   testErrorKnownWithTheLink();
   testUnitCodes();
   testSelfClean();
+  testCleanStartCommand();
   testSendRules();
   testSmartair2Display();
   testHonSettings();

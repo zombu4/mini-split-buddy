@@ -64,8 +64,8 @@ std::string apiClimateJson(const char *protocol, bool link, const ClimateState *
                            );
 
 // ---------------------------------------------------------------- command identity
-// Every accepted POST /api/v1/command gets a 16 bit number (midea-props-design.md, Addendum 17 and its critique B1,
-// B2). done is the newest number up to which the module has finished every command: the number before the oldest one it
+// Every accepted POST /api/v1/command gets a 16 bit number.
+// done is the newest number up to which the module has finished every command: the number before the oldest one it
 // still holds, or last when it holds none. So commands merged into one frame finish together, a held write keeps done
 // below its own number, and an unbroken stream of commands does not stop it. 0 is never a number.
 struct CommandSeq {
@@ -115,9 +115,11 @@ struct ApiCommand {
   ClimateCommand cmd;
   bool hasCmd = false;                                       // cmd holds at least one field
   std::vector<std::pair<std::string, std::string>> extras;  // for AcProtocol::applyExtra(), in the order given
+  bool cleanStart = false;  // "clean_start": for AcProtocol::startSelfClean(); nothing else is set then
 };
 // Turn key / value pairs into a command for module p. Keys: mode, target (also temperature, setpoint), fan, swing,
-// power, and the module's extras. extras is apiExtras() of the module now; lastMode is the last ClMode other than
+// power, and the module's extras. "clean_start" with the value true, only alone, sets cleanStart; whether the unit can
+// is for the module to say. extras is apiExtras() of the module now; lastMode is the last ClMode other than
 // CL_OFF the unit was seen in, -1 if none. Power on without a mode: a module with a power extra or powerDirect()
 // gets it as it is; else the mode is the module's storedMode(), else lastMode, else the command is refused.
 // False with a reason in err: unknown or read-only key, wrong type, unknown value, set point outside the module's

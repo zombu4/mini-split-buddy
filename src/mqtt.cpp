@@ -2,6 +2,7 @@
 // mqtt.cpp - MQTT state publishing, command topics, Home Assistant discovery.
 #include "mqtt.h"
 #include "online.h"
+#include "onlineprefs.h"
 #include "acaux.h"
 #include "apiv1.h"
 #include "config.h"
@@ -29,11 +30,18 @@ static uint32_t lastBigMs = 0;    // time of the AUX big status at the last publ
 static String refusal;        // a refused command still to be reported on <prefix>/error
 static DiscoveryRepublish republish;
 static bool missed = false;   // a message came during an online job and was not read
+static bool availDue = false; // "online" of a new connection is still to be published
+static uint32_t passStart = 0;  // when the running pass of mqttLoop() began
 // The birth topic openHAB's Home Assistant binding publishes to, and Home Assistant's default
 // (https://www.home-assistant.io/integrations/mqtt/, "Birth and last will").
 static const char HA_STATUS[] = "homeassistant/status";  // also matched by apiBirthMessage()
 
 static const size_t DISCOVERY_PER_PASS = 4;  // each may wait on the socket
+
+// A broker that is slow but alive makes each publish wait on the socket, and while loop() is held the cloud link sends
+// nothing: its server drops it after 15 s of that in the worst case (keep-alive 30 s, cloud.cpp). Once a pass has
+// taken this long it publishes nothing more, and what is left goes out on a later pass.
+static const uint32_t PASS_MS = 5000;
 
 static const uint32_t LOOK_MS = 500;  // how often the state and the module are compared with what was published
 
@@ -62,6 +70,8 @@ static void publishRetained(const char *t, const char *payload, size_t len) {
 static void publishShort(const char *t, const char *payload, bool retained) {
   if (mq.connected() && !mq.publish(t, payload, retained)) net.stop();
 }
+
+static bool passSpent() { return millis() - passStart >= PASS_MS; }
 
 // <discovery prefix>/status, where the prefix is not "homeassistant".
 static String prefixStatus() { return String(settingsDiscoveryPrefix(cfg)) + "/status"; }
@@ -107,8 +117,12 @@ static void onMessage(char *t, uint8_t *payload, unsigned int len) {
   pubSoon = true;
 }
 
-static void emitDiscovery(void *, const std::string &t, const std::string &payload) {
+// sent counts the messages of this pass that went to publishRetained(). Once the pass is spent it stays spent, so they
+// are the first of those asked for.
+static void emitDiscovery(void *sent, const std::string &t, const std::string &payload) {
+  if (passSpent()) return;
   publishRetained(t.c_str(), payload.c_str(), payload.size());
+  ++*static_cast<size_t *>(sent);
 }
 
 // Discovery describes the active module; it is published again when the module, its capabilities, its set point
@@ -154,8 +168,9 @@ static void discoveryLoop(bool look) {
   d.base = settingsMqttBase(cfg);
   d.discPrefix = settingsDiscoveryPrefix(cfg);
   d.auxSensors = p->id() == PROTO_AUX;
-  const size_t total = apiDiscovery(d, emitDiscovery, nullptr, discNext, DISCOVERY_PER_PASS);
-  discNext += DISCOVERY_PER_PASS;
+  size_t sent = 0;
+  const size_t total = apiDiscovery(d, emitDiscovery, &sent, discNext, DISCOVERY_PER_PASS);
+  discNext += sent;
   discPending = discNext < total;
 }
 
@@ -168,6 +183,11 @@ void mqttBegin() {
   mq.setCallback(onMessage);
   mq.setSocketTimeout(2);   // broker reply wait (PubSubClient default 15 s blocks loop())
   net.setTimeout(2000);
+  // With the cloud link on, one of its connection attempts may hold loop() for up to 34 s: the longer keep-alive lets
+  // this connection live through it. Switching the link on or off calls this again, which connects anew.
+  bool cloudOn = false, belongs = false;
+  cloudBitsGet(cloudOn, belongs);
+  mq.setKeepAlive(cloudOn ? 60 : 15);
   lastTry = 0;
 }
 
@@ -194,7 +214,7 @@ bool mqttConnected() { return enabled && mq.connected(); }
 
 void mqttLoop() {
   if (!enabled || !hal::wifi::connected()) return;
-  uint32_t now = millis();
+  uint32_t now = passStart = millis();
   if (!mq.connected()) {
     if (onlineBusy()) return;  // no connect and no topic strings during a job
     if (lastTry && now - lastTry < 60000) return;
@@ -207,7 +227,7 @@ void mqttLoop() {
     bool ok = mq.connect(cid.c_str(), user, pass, avail.c_str(), 0, true, "offline");
     diagFeed();
     if (!ok) return;
-    publishShort(avail.c_str(), "online", true);
+    availDue = true;
     mq.subscribe(topic("set/#").c_str());
     if (cfg.mqtt_discovery) {
       mq.subscribe(HA_STATUS);
@@ -219,6 +239,10 @@ void mqttLoop() {
     pubSoon = true;
   }
   mq.loop();  // the keep-alive: the connection stays
+  if (availDue && !passSpent()) {
+    publishShort(availTopic.c_str(), "online", true);
+    availDue = false;
+  }
   if (onlineBusy()) return;  // state, discovery and refusals wait until the job has ended
   if (missed) {
     // It may have been a command or Home Assistant's "online": say so, and publish everything again.
@@ -227,13 +251,13 @@ void mqttLoop() {
     lastDiscovery = String();
     pubSoon = true;
   }
-  if (refusal.length()) {
+  if (refusal.length() && !passSpent()) {
     publishShort(topic("error").c_str(), apiClip(refusal.c_str(), REFUSAL_MAX).c_str(), false);
     refusal = String();
   }
   const bool look = pubSoon || now - lastLook >= LOOK_MS;
   if (cfg.mqtt_discovery) discoveryLoop(look);
-  if (!look || !mq.connected()) return;
+  if (!look || !mq.connected() || passSpent()) return;
   lastLook = now;
   const AcProtocol *p = apiProtocol();
   uint32_t stateMs = p ? p->state().ms : 0;

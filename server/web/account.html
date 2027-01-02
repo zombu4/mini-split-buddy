@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Account - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="app-icon.png">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><span class="wordmark">Mini Split Buddy</span><button type="button" id="theme" class="theme">Theme</button></div>
+    <div class="topbar"><nav><a href="dongles.html">Dongles</a><a href="account.html">Account</a></nav><button type="button" id="signout" class="theme">Sign out</button></div>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="notices"></div>
+  <div id="error" hidden></div>
+  <p id="said" class="card" hidden></p>
+
+  <div class="section"><h2 id="who">Account</h2></div>
+  <form id="mail" class="card" novalidate>
+    <h3>E-mail</h3>
+    <p id="address" class="number"></p>
+    <p id="unconfirmed" class="note" hidden>This address is not confirmed.</p>
+    <button type="button" id="resend" class="second" hidden>Send the confirmation again</button>
+    <label for="newemail">New address</label>
+    <input id="newemail" type="email" maxlength="254">
+    <label for="mailpassword">Your password</label>
+    <input id="mailpassword" type="password" autocomplete="current-password" maxlength="128">
+    <button type="submit" class="second">Change address</button>
+  </form>
+  <form id="secret" class="card" novalidate>
+    <h3>Password</h3>
+    <label for="oldpassword">Present password</label>
+    <input id="oldpassword" type="password" autocomplete="current-password" maxlength="128">
+    <label for="newpassword">New password, at least 12 characters</label>
+    <input id="newpassword" type="password" autocomplete="new-password" maxlength="128">
+    <button type="submit" class="second">Change password</button>
+  </form>
+  <div class="card">
+    <h3>Temperatures</h3>
+    <label for="unit">Show temperatures in</label>
+    <select id="unit">
+      <option value="F">&#176;F</option>
+      <option value="C">&#176;C</option>
+    </select>
+  </div>
+  <div class="section"><h2>Time, place and notices</h2></div>
+  <form id="timeplace" class="card" novalidate>
+    <label for="zone">Your time zone</label>
+    <input id="zone" maxlength="64" autocapitalize="none">
+    <p id="zonenote" class="note" hidden>Taken from this browser. Press Save to keep it.</p>
+    <label for="latitude">Latitude (for sunrise and sunset)</label>
+    <input id="latitude" type="number" min="-90" max="90" step="0.001">
+    <label for="longitude">Longitude</label>
+    <input id="longitude" type="number" min="-180" max="180" step="0.001">
+    <button type="button" id="locate" class="second">Use this device's location</button>
+    <button type="submit" class="second">Save</button>
+  </form>
+  <div class="card">
+    <h3>Notices</h3>
+    <div class="tiles">
+      <button type="button" id="notify_web" class="tile" aria-pressed="false">Website</button>
+      <button type="button" id="notify_push" class="tile" aria-pressed="false">Push</button>
+      <button type="button" id="notify_mail" class="tile" aria-pressed="false">E-mail</button>
+    </div>
+    <p id="mailnote" class="note" hidden></p>
+    <button type="button" id="allowpush" class="second">Allow on this device</button>
+    <button type="button" id="testpush" class="second">Send a test</button>
+    <p class="note">Push text shows on lock screens. On an iPhone or iPad, add this site to the Home Screen first (iOS 16.4 or later) and allow it there. Alerts to this device stop 12 hours after your last visit to this site on it, because your sign-in ends then (30 days after signing in at the latest). Sign in here again to get them back. "Allow on this device" also switches Push on for your account.</p>
+    <div id="subscriptions"></div>
+  </div>
+  <div class="card"><h3>App tokens</h3><div id="tokens"></div></div>
+  <form id="delete" class="card" hidden novalidate>
+    <h3>Delete account</h3>
+    <p class="note">The account and its dongles are deleted at once.</p>
+    <label for="deletepassword">Your password</label>
+    <input id="deletepassword" type="password" autocomplete="current-password" maxlength="128">
+    <button type="submit" class="second">Delete my account</button>
+  </form>
+
+  <div id="admin" hidden>
+    <div class="section"><h2>Second factor</h2></div>
+    <div class="card">
+      <p id="totpnote"></p>
+      <label for="totppassword">Your password</label>
+      <input id="totppassword" type="password" autocomplete="current-password" maxlength="128">
+      <button type="button" id="totpstart" class="second" hidden>Turn on</button>
+      <div id="totpsetup" hidden>
+        <p class="note">Type this secret into your authenticator, or open the link on the phone that has it.</p>
+        <code id="totpsecret" class="line number"></code>
+        <p><a id="totplink">Open in an authenticator</a></p>
+      </div>
+      <label for="totpcode" id="totpcodelabel" hidden>Code from the authenticator</label>
+      <input id="totpcode" autocomplete="one-time-code" autocapitalize="none" maxlength="32" hidden>
+      <button type="button" id="totpconfirm" class="second" hidden>Confirm</button>
+      <button type="button" id="totpoff" class="second" hidden>Turn off</button>
+      <div id="recovery" hidden>
+        <p class="note">Recovery codes, shown only now. Each works once in place of a code. Keep them somewhere safe.</p>
+        <div id="recoverycodes"></div>
+      </div>
+    </div>
+    <div class="section"><h2>Sign-up</h2></div>
+    <div class="card">
+      <p id="signupstate"></p>
+      <button type="button" id="signupswitch" class="second"></button>
+    </div>
+    <div class="section"><h2>Accounts</h2></div>
+    <div class="card">
+      <label for="adminpassword">Your password, needed to delete an account</label>
+      <input id="adminpassword" type="password" autocomplete="current-password" maxlength="128">
+      <div id="accounts"></div>
+      <button type="button" id="moreaccounts" class="action" hidden>More</button>
+    </div>
+    <div class="section"><h2>Blocked dongles</h2></div>
+    <div id="blocked" class="card"></div>
+    <div class="section"><h2>What administrators did</h2></div>
+    <div class="card"><div id="audit"></div><button type="button" id="older" class="action" hidden>Older</button></div>
+  </div>
+</main>
+<script src="api.js"></script>
+<script src="push.js"></script>
+<script src="account.js"></script>
+</body>
+</html>

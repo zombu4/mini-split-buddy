@@ -90,8 +90,8 @@ constexpr PropMask propBit(uint8_t i) { return static_cast<PropMask>(1u << i); }
 const PropMask PROP_ALL = (1u << PI_COUNT) - 1;
 // A routine property read takes the place of one request after this many status polls.
 const uint8_t PROP_EVERY = 5;
-// The group queries (midea_frame.h) take routine read slots in turn with the properties (midea-props-design.md,
-// Addendum 22 critique B5). A group that misses this many answers in a row is not asked again before the link is lost
+// The group queries (midea_frame.h) take routine read slots in turn with the properties.
+// A group that misses this many answers in a row is not asked again before the link is lost
 // or the module starts again.
 const uint8_t GROUP_MISSES = 3;
 // Breeze away on the wire: 02 on, 01 off (msmart-ng command.py:143-144, 166-167; midea-local message.py:1159-1165).

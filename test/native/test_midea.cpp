@@ -1541,6 +1541,41 @@ static void testSelfClean() {
   p.end();
 }
 
+// "clean_start" as a command: capability, the frame byte for byte, the reading, the refusals.
+static void testCleanStartCommand() {
+  AcProtocol &p = mideaProtocol();
+  String err;
+  std::vector<JsonField> in;
+  std::string why;
+  ApiCommand c;
+  expect(apiParseObject("{\"clean_start\":true}", in, why) && apiParseCommand(in, p, {}, -1, c, why) && c.cleanStart,
+         "clean_start understood");
+  unit = Unit();
+  p.begin();
+  expect(apiCapabilitiesJson(&p, {}).find("\"clean_command\":false") != std::string::npos, "not offered unreported");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "not supported"), "refused without the capability");
+  p.end();
+
+  bringUpRead(false);  // from off: the start goes out as it is
+  expect(apiCapabilitiesJson(&p, {}).find("\"clean_command\":true") != std::string::npos, "offered");
+  expect(has("\"self_clean\":false"), "not running");
+  expect(p.startSelfClean(err), "queued while off");
+  const Bytes f = next();
+  expect(f.size() > 12, "a frame went out");
+  const MideaProp start[] = {{MIDEA_PROP_SELF_CLEAN, 1, {1}}, {MIDEA_PROP_BUZZER, 1, {0}}};
+  uint8_t want[MIDEA_FRAME_MAX];
+  // The message id is the module's running number, the byte before the CRC-8 and the checksum.
+  const size_t n = mideaBuildPropertySet(want, f[f.size() - 3], 0, start, 2);
+  expect(f == Bytes(want, want + n), "property 0x0039 = 01, byte for byte");
+  unit.clean = 1;
+  feed(CAP_B0_ACK);
+  run();
+  expect(p.selfCleanOutcome() == CSEND_SENT && has("\"self_clean\":true") && p.selfCleanRunning() == 1,
+         "reported running");
+  expect(!p.startSelfClean(err) && !strcmp(err.c_str(), "already cleaning"), "already cleaning");
+  p.end();
+}
+
 static void testBreezeAndAngles() {
   AcProtocol &p = mideaProtocol();
   String err;
@@ -1829,8 +1864,8 @@ static void testNoProperties() {
   p.end();
 }
 
-// ---- The further controls (midea-props-design.md 25.3). No unit here has them: the replies are built from the
-// layouts of the published sources (b1props-research.md).
+// ---- The further controls. No unit here has them: the replies are built from the
+// layouts of the published sources.
 // A capability reply with all five; silent and gear are the values of 00CD and 0048, ieco the start value of 00E3.
 static Bytes furtherCaps(uint8_t silent, uint8_t gear, uint8_t ieco) {
   return unitFrame(3, {0xB5, 5, 0x4B, 0x00, 1, 1, 0x67, 0x00, 1, 1, 0xCD, 0x00, 1, silent, 0xE3, 0x00, 1, ieco,
@@ -2147,6 +2182,7 @@ static void testFurtherDocuments() {
   expect(fields.size() == 17, "seventeen extras, a whole document");
   const std::string caps = apiCapabilitiesJson(&p, fields);
   expect(caps.size() < API_CAPABILITIES_RESERVE, "capabilities within the reserve");
+  printf("  midea capabilities: %u bytes\n", static_cast<unsigned>(caps.size()));
   for (const char *name : {"Fresh air", "Jet cool", "Quiet outdoor unit", "iECO", "Gear"})
     expect(caps.find(std::string("\"name\":\"") + name + "\"") != std::string::npos, name);
   tplDumpModule(p);
@@ -2327,7 +2363,7 @@ static void testScheduledRestore() {
   p.end();
 }
 
-// What the review of the second round found (round2-review.md).
+// Further cases of the property frames, second set.
 static void testRound2Findings() {
   AcProtocol &p = mideaProtocol();
   String err;
@@ -2380,7 +2416,7 @@ static void testRound2Findings() {
   }
 }
 
-// What the review of the first round found (midea-props-review.md).
+// Further cases of the property frames, first set.
 static void testReviewFindings() {
   AcProtocol &p = mideaProtocol();
   String err;
@@ -2472,7 +2508,7 @@ static std::string stateDoc(const CommandSeq &q) {
 }
 static bool stateHas(const CommandSeq &q, const std::string &part) { return stateDoc(q).find(part) != std::string::npos; }
 
-// midea-props-design.md, Addendum 17 and its critique B1, B3, S6: "cmd_seq" follows the last number only while the
+// "cmd_seq" follows the last number only while the
 // module has nothing outstanding, and "error_keys" names every setting that was taken and then not sent or refused.
 static void testCommandIdentity() {
   AcProtocol &p = mideaProtocol();
@@ -2725,7 +2761,7 @@ static void testCommandIdentity() {
   p.end();
 }
 
-// midea-props-design.md, Addendum 18 and its resolutions: the presets, fan and swing one setting turns off (M1..M8,
+// The presets, fan and swing one setting turns off (M1..M8,
 // C4, C9, Q5). The set frame has to be that of the settings that stand, and the others are named.
 struct Cmd {
   const char *key, *value;
@@ -3002,7 +3038,7 @@ static void testPairs() {
   mideaProtocol().end();
 }
 
-// ---- Group queries (midea-props-design.md, Addendum 22).
+// ---- Group queries.
 
 // The frames the MRCOOL answered (captured on an MRCOOL unit, 2026-12-28): message id and group.
 static const struct { uint8_t group, msgId; const char *tx; } GROUP_TX[] = {
@@ -3393,6 +3429,7 @@ int main() {
   testPropertyFrames();
   testPropertyReading();
   testSelfClean();
+  testCleanStartCommand();
   testBreezeAndAngles();
   testExclusions();
   testIonizer();

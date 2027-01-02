@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<!-- Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign up - Mini Split Buddy</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="hero">
+  <div>
+    <div class="topbar"><span class="wordmark">Mini Split Buddy</span><button type="button" id="theme" class="theme">Theme</button></div>
+    <p class="eyebrow">Sign up with your dongle</p>
+  </div>
+  <svg class="wave" viewBox="0 0 800 26" preserveAspectRatio="none" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" d="M0 13q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path fill="none" stroke="currentColor" stroke-width="1" d="M0 20q50-9 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></svg>
+</header>
+<main>
+  <div id="error" hidden></div>
+  <p id="closed" class="card" hidden>Sign-up is closed on this server. Ask its administrator to open it.</p>
+  <form id="form" class="card" novalidate hidden>
+    <label for="user">User name</label>
+    <input id="user" autocomplete="username" autocapitalize="none" maxlength="32" required>
+    <p class="note">A name that is already used is reported by this page after the dongle links; the dongle's own page does not say why.</p>
+    <label for="email">E-mail address</label>
+    <input id="email" type="email" autocomplete="email" maxlength="254" required>
+    <label for="password">Password, at least 12 characters</label>
+    <input id="password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required>
+    <button id="submit" class="primary" type="submit">Sign up</button>
+  </form>
+  <div id="linkcard" class="card" hidden>
+    <h3>Now link your dongle</h3>
+    <div id="line"></div>
+    <p><span class="pill waiting">waiting for the dongle</span></p>
+    <p class="note">Your account becomes usable when a dongle links with this line.</p>
+    <button type="button" id="again" class="second">Start again</button>
+  </div>
+  <div class="card note">
+    <p id="operator">This server is run by whoever operates it.</p>
+    <p>Kept: your user name and e-mail address, a hash of your password, and for each dongle its name, firmware version and an identifier the dongle makes at random (for a dongle linked by earlier firmware, one made from its hardware address). The climate state of a unit is held in memory only. If you use automations: your time zone, your location if you give it (three decimals), your rules and the settings still waiting to be sent, hours of operation for the filter reminder, notices for 30 days, and the address of each browser you allow push notices on. Push notices go through the push service of that browser (Google, Mozilla, Apple or Microsoft), encrypted. Refused sign-ins are kept with their address for 7 days, and the address a new account was made from for one day.</p>
+    <p>The server sees your public IP address and when the dongle is online, which together with the state can show when a home is in use. Your Wi-Fi name and password are not sent.</p>
+    <p>Deleting your account deletes it and its dongles at once; backups age out after 30 days. If an administrator of this server disables, enables, unblocks or deletes your account, a record of that with your user name is kept for 365 days, also after the account is gone.</p>
+  </div>
+  <p><a href="signin.html">Already have an account? Sign in</a></p>
+</main>
+<script src="api.js"></script>
+<script src="signup.js"></script>
+</body>
+</html>

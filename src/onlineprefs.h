@@ -20,3 +20,10 @@ OnlinePrefs onlinePrefsLoad();
 // False if flash writes are held (an update is running) or the write failed.
 bool onlinePrefsSave(const OnlinePrefs &p);
 bool onlinePrefsErase();  // the factory reset: false if the sector may still hold a record
+
+// Two bits of the same record that belong to the cloud link (cloudprefs.h). on (bit 16): the link is switched on.
+// belongs (bit 32): the stored cloud record belongs to these settings. Older firmware drops both when it saves a
+// switch or resets the settings. onlinePrefsSave() keeps them.
+// False if the sector could not be read; with no record, or a damaged one, both are false.
+bool cloudBitsGet(bool &on, bool &belongs);
+bool cloudBitsSet(bool on, bool belongs);  // false if flash writes are held or the write failed

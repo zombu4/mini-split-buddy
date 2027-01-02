@@ -89,7 +89,7 @@ void cleanRunSeal(CleanRun &r);
 bool cleanRunValid(const CleanRun &r);
 
 static const uint32_t CLEAN_OFF_WAIT_MS = 60000;      // for a status that says off
-// The Della indoor unit closes its lid after switching off and takes the clean only then (owner, 2026-12-27).
+// The Della indoor unit closes its lid after switching off and takes the clean only then.
 static const uint32_t CLEAN_SETTLE_MS = 20000;
 static const uint32_t CLEAN_SEND_WAIT_MS = 120000;    // for the module to send the start
 static const uint32_t CLEAN_RUN_WAIT_MS = 120000;     // for the unit to report the clean running

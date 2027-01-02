@@ -25,7 +25,8 @@ uint32_t stackUsed();  // most bytes of the TLS stack used since reserve(), 0 if
 // the main one stays free. nullptr if there is no room; release() takes it back, and nullptr.
 void *scratch(size_t size);
 void release(void *block);
-bool open(const char *host);     // TCP connection and handshake with SNI, at most 10 s each; closes an open one
+// TCP connection at most 10 s, handshake with SNI at most 15 s (the core's); closes an open one.
+bool open(const char *host);
 bool write(const uint8_t *data, size_t len);
 int read(uint8_t *to, size_t n);  // the bytes read, 0 none yet, -1 closed by the server or failed
 bool fatal();                     // failed in a way another try cannot mend (a record larger than the buffer)

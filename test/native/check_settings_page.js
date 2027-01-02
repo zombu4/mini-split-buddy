@@ -1,7 +1,7 @@
 // Mini Split Buddy - Copyright (c) 2026 the Mini Split Buddy authors. Licensed under the Mini Split Buddy Firmware License 1.0 (see LICENSE).
 // web/settings.js with web/common.js, run on the host against a stub page and a stub dongle: it loads the settings
 // description test_settings.cpp wrote, edits fields, presses Save, restores backups and looks at what was posted and
-// shown.
+// shown. Also the section "Cloud": what it shows of GET /api/cloud and what it posts there.
 // Use: node check_settings_page.js <settings description file> <directory of the unpacked pages (check_web.py)>
 "use strict";
 const fs = require("fs");
@@ -35,6 +35,9 @@ class Element {
   setAttribute() {}
   addEventListener(type, f) { (this.listeners[type] = this.listeners[type] || []).push(f); }
   focus() { this.focused = true; }
+  removeAttribute(name) { delete this[name]; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   all() { return this.children.reduce((out, c) => out.concat(c, c.all()), []); }
   querySelectorAll(selector) {
     return this.all().filter((e) => e.className.split(" ").indexOf(selector.slice(1)) >= 0);
@@ -48,12 +51,11 @@ const said = (e) => e.text + e.children.map((c) => " " + said(c)).join("");
 const wait = () => new Promise((resolve) => setImmediate(resolve));
 async function settle() { for (let i = 0; i < 20; i++) await wait(); }
 
-const IDS = ["form", "savebar", "savetext", "save", "undo", "msg", "banner", "dismiss", "restart", "safemode",
-  "reset", "restorefile", "confirm", "actmsg", "backup"];
+const IDS = ["form", "savebar", "savetext", "save", "undo", "msg", "banner", "dismiss", "restart", "safemode", "reset", "restorefile", "confirm", "actmsg", "backup", "cloud", "c-server", "c-state", "c-account", "c-fail", "c-line", "c-use", "c-on", "c-cancel", "c-forget", "c-confirm", "c-msg", "c-pass", "c-setpass", "c-nopass"];
 
 // One page: config is what GET /api/config gives, reply what a POST answers, edit changes the description, info is what
-// GET /api/v1/info gives (null: no answer).
-async function open(config, reply, edit, info = {}) {
+// GET /api/v1/info gives (null: no answer), link what GET /api/cloud gives ({}: nothing the page shows).
+async function open(config, reply, edit, info = {}, link = {}) {
   const root = new Element("body");
   const fixed = {};
   for (const id of IDS) {
@@ -78,9 +80,10 @@ async function open(config, reply, edit, info = {}) {
       if (reply.lost) return Promise.reject(new Error("connection lost"));
       sentTo.push(url);
       body = reply;
-      status = reply.status || 200;
+      status = typeof reply.status === "number" ? reply.status : 200;  // a cloud document has a "status" text
     } else {
       gets.push(url);
+      if (url === "/api/cloud") body = link;
       if (url === "/api/v1/info") {
         if (!info || infoFails) return Promise.reject(new Error("unreachable"));
         body = info;
@@ -88,7 +91,11 @@ async function open(config, reply, edit, info = {}) {
     }
     return Promise.resolve({ ok: status === 200, status, json: () => Promise.resolve(body) });
   };
-  const context = vm.createContext({ document, fetch, URLSearchParams, AbortController, setTimeout, clearTimeout });
+  fixed.cloud.hidden = true;  // as settings.html has it
+  // A request's time limit (common.js, 8 s) runs as it is; the page's next reading of the cloud link is only noted.
+  const timers = [];
+  const later = (f, ms) => (ms === 8000 ? setTimeout(f, ms) : (timers.push(ms), 0));
+  const context = vm.createContext({ document, fetch, URLSearchParams, AbortController, setTimeout: later, clearTimeout });
   for (const s of scripts) vm.runInContext(s, context);
   await settle();
   const fire = (e, type, event) => (e.listeners[type] || []).forEach((f) => f(event));
@@ -97,6 +104,7 @@ async function open(config, reply, edit, info = {}) {
     posts,
     sentTo,
     gets,
+    timers,
     // From now on GET /api/v1/info gets no answer.
     failInfo() { infoFails = true; },
     fixed,
@@ -513,7 +521,7 @@ async function backupNameChecks() {
     expect((await saved(info)) === "minisplit-settings.json", "without a name: " + JSON.stringify(info));
   const info = { name: "midea-A1B2C3" };
   const page = await open(config(), {}, undefined, info);
-  expect(page.gets.join() === "/api/v1/settings,/api/config,/api/v1/info", "the name is read behind the settings");
+  expect(page.gets.join() === "/api/v1/settings,/api/config,/api/v1/info,/api/cloud", "the name is read behind the settings");
   // Renamed while the page is open: the link reads the name before it is followed.
   info.name = "bedroom";
   let got = await use(page);
@@ -528,7 +536,124 @@ async function backupNameChecks() {
   expect(got.followed === 1 && page.fixed.backup.download === "attic-settings.json", "without an answer: the name before");
 }
 
+// GET /api/cloud of a dongle with the link off, and with the given changes.
+function cloudDoc(changes) {
+  return Object.assign({ on: false, source: "public", server: "cloud.example.invalid", connected: false, status: "off",
+    key: false, linked: false, account: "", net_changed: false, linking: false, last_error: "", tls_error: 0 }, changes);
+}
+
+async function cloudChecks() {
+  const withPassword = config({ web_user: "me", web_pass_set: true });
+  const opened = (cfg, doc, reply) => open(cfg, reply || doc, undefined, {}, doc);
+  const form = (page) => Object.fromEntries(new URLSearchParams(page.posts[page.posts.length - 1]));
+  const text = (page, id) => page.byId(id).textContent;
+  const NOPASS = "Anyone on your network can open this page and link the dongle elsewhere; set a web password under " +
+    "Settings to prevent it.";
+  const LINE = "msb2;other.example.invalid;8883;8884;KEY;;ABCDEFGHIJKLMNOPQRSTUVWXY4";
+
+  let page = await opened(config(), {});
+  expect(page.byId("cloud").hidden, "no section without a document");
+
+  page = await opened(config(), cloudDoc({}));
+  expect(!page.byId("cloud").hidden && text(page, "c-server") === "Server: cloud.example.invalid (public server)" &&
+    text(page, "c-state") === "off" && text(page, "c-account") === "Not linked", "off: server, state, account");
+  expect(page.byId("c-cancel").hidden && page.byId("c-fail").hidden && text(page, "c-on") === "Turn on" &&
+    !page.timers.length, "off: nothing waits, no timer");
+
+  page = await opened(config(), cloudDoc({ source: "own", server: "<b>x</b>", on: true, status: "connected",
+    linked: true, account: "<i>a</i>" }));
+  expect(text(page, "c-server") === "Server: <b>x</b> (a server entered on this dongle)" &&
+    text(page, "c-account") === "Linked to <i>a</i>" && text(page, "c-on") === "Turn off",
+    "an own server, linked; what it sent is text");
+  expect(page.timers[0] === 10000, "read again while on");
+
+  page = await opened(config(), cloudDoc({ source: "none", server: "", status: "the cloud record cannot be read" }));
+  expect(text(page, "c-server") === "No server chosen.", "no server");
+
+  page = await opened(config(), cloudDoc({ on: true, key: true, linking: true, status: "linking" }));
+  expect(!page.byId("c-cancel").hidden && page.byId("c-fail").hidden && page.timers[0] === 3000, "a waiting line");
+  const failed = "secure connection to cloud.example.invalid port 8884 failed (error 62)";
+  page = await opened(config(), cloudDoc({ on: true, linking: true, status: "linking", last_error: failed }));
+  expect(!page.byId("c-fail").hidden && text(page, "c-fail") === failed, "the last failure");
+  page = await opened(config(), cloudDoc({ on: true, linking: true, status: failed, last_error: failed }));
+  expect(page.byId("c-fail").hidden, "and not twice");
+
+  // A pasted line: the question names the line's server; Cancel posts nothing; Link posts the line.
+  page = await opened(withPassword, cloudDoc({}), cloudDoc({ on: true, linking: true }));
+  page.byId("c-line").value = "  " + LINE + "  ";
+  await page.click("c-use");
+  expect(said(page.byId("c-confirm")).indexOf("Link this dongle to other.example.invalid?") >= 0 &&
+    said(page.byId("c-confirm")).indexOf(NOPASS) < 0 && !page.posts.length, "the question before linking");
+  await page.click("confirmno");
+  expect(!page.posts.length && page.byId("c-line").value !== "", "cancelled, the line stays");
+  await page.click("c-use");
+  await page.click("confirmyes");
+  expect(page.sentTo[0] === "/api/cloud" && same(form(page), { action: "link", line: LINE }) &&
+    !page.byId("c-pass").open && page.byId("c-line").value === "", "linked with one click");
+
+  page = await opened(config(), cloudDoc({ linked: true, account: "owner", key: true }));
+  page.byId("c-line").value = LINE;
+  await page.click("c-use");
+  expect(said(page.byId("c-confirm")).indexOf(NOPASS) >= 0, "without a web password the page says so");
+  expect(said(page.byId("c-confirm")).indexOf("It is linked to owner at cloud.example.invalid now") >= 0,
+    "another server than the linked one is named");
+  const DOWN = "The link is down while this line waits, up to 30 minutes; Cancel linking brings it back.";
+  expect(said(page.byId("c-confirm")).indexOf(DOWN) >= 0 && said(page.byId("c-confirm")).indexOf("ends when") < 0,
+    "a linked dongle is told that its link is down meanwhile");
+  page = await opened(config(), cloudDoc({ linked: true, account: "owner", key: true, server: "other.example.invalid" }));
+  page.byId("c-line").value = LINE;
+  await page.click("c-use");
+  expect(said(page.byId("c-confirm")).indexOf(DOWN) >= 0 && said(page.byId("c-confirm")).indexOf("It is linked to") < 0,
+    "the same server too");
+  page = await opened(withPassword, cloudDoc({}));
+  page.byId("c-line").value = LINE;
+  await page.click("c-use");
+  expect(said(page.byId("c-confirm")).indexOf("The link is down") < 0, "not without a link");
+
+  // What is no link line goes to the dongle without a question: it says why.
+  page = await opened(withPassword, cloudDoc({}), { status: 400, error: "not a link line" });
+  page.byId("c-line").value = "msb1;a.example;1;2;K+/=";
+  await page.click("c-use");
+  expect(same(form(page), { action: "link", line: "msb1;a.example;1;2;K+/=" }) && text(page, "c-msg") === "not a link line" &&
+    page.byId("c-line").value !== "", "refused by the dongle, the line stays");
+
+  // No web password: the popup before turning on.
+  page = await opened(config(), cloudDoc({}), cloudDoc({ on: true }));
+  await page.click("c-on");
+  expect(page.byId("c-pass").open && !page.posts.length, "the popup first");
+  await page.click("c-nopass");
+  expect(!page.byId("c-pass").open && form(page).action === "on", "without one");
+  page = await opened(config(), cloudDoc({}));
+  await page.click("c-on");
+  await page.click("c-setpass");
+  expect(!page.byId("c-pass").open && !page.posts.length && page.el("web_user").focused, "set one now");
+
+  for (const [id, action] of [["c-on", "off"], ["c-cancel", "cancel"], ["c-forget", "forget"]]) {
+    page = await opened(config(), cloudDoc({ on: true, source: "own" }));
+    await page.click(id);
+    expect(page.sentTo[0] === "/api/cloud" && same(form(page), { action }) && !page.byId("c-pass").open, id);
+  }
+  page = await opened(config(), cloudDoc({ on: true }), { status: 409, error: "not in safe mode" });
+  await page.click("c-forget");
+  expect(!page.byId("c-msg").hidden && text(page, "c-msg") === "not in safe mode", "a refusal is shown");
+
+  // Another Wi-Fi name: asked while there is a link, and only then.
+  page = await opened(config(), cloudDoc({ on: true, key: true }), { saved: true, reboot: true });
+  page.set("wifi_ssid", "cafe");
+  expect((await page.save()) === null && said(page.fixed.confirm).indexOf("Changing the Wi-Fi network ends the cloud " +
+    "link; you will need a new line from your website's Add a dongle.") >= 0, "asked before the save");
+  await page.click("confirmyes");
+  expect(form(page).wifi_ssid === "cafe", "then saved");
+  page = await opened(config(), cloudDoc({ on: true, key: true }), { saved: true, reboot: true });
+  page.set("hostname", "other");
+  expect(same(await page.save(), { hostname: "other" }), "another field: not asked");
+  page = await opened(config(), cloudDoc({}), { saved: true, reboot: true });
+  page.set("wifi_ssid", "cafe");
+  expect(same(await page.save(), { wifi_ssid: "cafe" }), "without a link: not asked");
+}
+
 async function main() {
+  await cloudChecks();
   await backupNameChecks();
   await saveChecks();
   await autoOwnChecks();
